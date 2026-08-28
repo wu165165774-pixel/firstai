@@ -155,6 +155,11 @@ export function planningPayload(target, editor, { revision = null } = {}) {
 }
 
 export function plannerGeneratePayload(target, editor, instruction) {
+  const maxTokensByTarget = {
+    novel_plan: 4500,
+    story_arc: 3200,
+    chapter_plan: 3000,
+  };
   const payload = {
     target,
     instruction: String(instruction || "").trim(),
@@ -163,7 +168,7 @@ export function plannerGeneratePayload(target, editor, instruction) {
     use_memory: true,
     reasoning_effort: "medium",
     temperature: 0.2,
-    max_tokens: 2600,
+    max_tokens: maxTokensByTarget[target] || 3000,
   };
   if (!payload.instruction) throw new Error("请填写 Planner 指令");
   if (target === "story_arc") {

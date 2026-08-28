@@ -8,9 +8,16 @@ import zipfile
 
 from dataclasses import dataclass
 from typing import Any, Callable, TypeVar
+from xml.sax.saxutils import escape as xml_escape
 
 from app.manuscripts.service import ManuscriptService
 from app.manuscripts.storage import ManuscriptNotFoundError
+from app.book_edition.schemas import BookEdition
+from app.book_edition.storage import (
+    BookEditionNotFoundError,
+    BookEditionStorage,
+    book_edition_payload_digest,
+)
 from app.novels.service import NovelProjectService
 from app.novels.storage import NovelProjectNotFoundError
 from app.version import APP_VERSION
@@ -43,6 +50,9 @@ class NovelExportBundle:
     manifest_sha256: str
     file_count: int
     accepted_chapter_count: int
+    edition_id: str | None = None
+    edition_number: int | None = None
+    media_type: str = "application/zip"
 
 
 def _json_bytes(value: Any) -> bytes:
@@ -83,9 +93,544 @@ class NovelExportService:
         self,
         novel_service: NovelProjectService | None = None,
         manuscript_service: ManuscriptService | None = None,
+        edition_storage: BookEditionStorage | None = None,
     ) -> None:
         self.novel_service = novel_service or NovelProjectService()
         self.manuscript_service = manuscript_service or ManuscriptService()
+        self.edition_storage = edition_storage or BookEditionStorage(
+            self.novel_service.storage.db_path
+        )
+
+    @staticmethod
+    def _edition_filename(novel_id: str, edition_number: int) -> str:
+        safe_id = _SAFE_FILENAME.sub("-", novel_id).strip(".-")
+        if not safe_id:
+            safe_id = "novel"
+        return (
+            f"novelforge-{safe_id[:110]}-edition-"
+            f"{edition_number}.zip"
+        )
+
+    @staticmethod
+    def _edition_chapter_index(edition: BookEdition) -> list[dict[str, Any]]:
+        chapters = sorted(edition.chapters, key=lambda item: item.chapter_number)
+        if len(chapters) != edition.chapter_count:
+            raise NovelExportIntegrityError(
+                "Book Edition chapter count does not match its frozen payload."
+            )
+        numbers = [item.chapter_number for item in chapters]
+        if len(set(numbers)) != len(numbers):
+            raise NovelExportIntegrityError(
+                "Book Edition contains duplicate chapter coordinates."
+            )
+        review_chapters = edition.review.get("chapters")
+        if isinstance(review_chapters, list):
+            frozen_coordinates = [
+                (
+                    item.chapter_number,
+                    item.chapter_plan_id,
+                    item.chapter_plan_revision,
+                    item.arc_id,
+                    item.manuscript_chapter_id,
+                    item.manuscript_revision,
+                )
+                for item in chapters
+            ]
+            try:
+                review_coordinates = sorted(
+                    (
+                        int(item.get("chapter_number", 0)),
+                        str(item.get("chapter_plan_id") or ""),
+                        int(item.get("chapter_plan_revision", 0)),
+                        str(item.get("arc_id") or ""),
+                        str(item.get("manuscript_chapter_id") or ""),
+                        int(item.get("accepted_revision", 0)),
+                    )
+                    for item in review_chapters
+                    if isinstance(item, dict) and item.get("accepted") is True
+                )
+            except (TypeError, ValueError) as exc:
+                raise NovelExportIntegrityError(
+                    "Book Edition frozen Book Review coordinates are invalid."
+                ) from exc
+            if frozen_coordinates != review_coordinates:
+                raise NovelExportIntegrityError(
+                    "Book Edition chapters do not match its frozen Book Review."
+                )
+        result: list[dict[str, Any]] = []
+        for chapter in chapters:
+            content_bytes = chapter.content.encode("utf-8")
+            if _sha256(content_bytes) != chapter.content_hash:
+                raise NovelExportIntegrityError(
+                    "Book Edition content hash mismatch: "
+                    f"{edition.edition_id}:{chapter.chapter_number}"
+                )
+            result.append(
+                {
+                    "chapter_number": chapter.chapter_number,
+                    "title": chapter.title,
+                    "chapter_plan_id": chapter.chapter_plan_id,
+                    "chapter_plan_revision": chapter.chapter_plan_revision,
+                    "arc_id": chapter.arc_id,
+                    "arc_revision": chapter.arc_revision,
+                    "manuscript_chapter_id": chapter.manuscript_chapter_id,
+                    "manuscript_revision": chapter.manuscript_revision,
+                    "content_path": (
+                        "manuscript/chapters/"
+                        f"{chapter.chapter_number:06d}.md"
+                    ),
+                    "raw_content_path": (
+                        "manuscript/content/"
+                        f"{chapter.chapter_number:06d}.txt"
+                    ),
+                    "content_sha256": chapter.content_hash,
+                    "source_workflow_run_id": chapter.source_workflow_run_id,
+                    "source_workflow_version_id": chapter.source_workflow_version_id,
+                }
+            )
+        if edition._payload_digest is not None:
+            current_digest = book_edition_payload_digest(
+                novel_id=edition.novel_id,
+                title=edition.title,
+                snapshot_token=edition.snapshot_token,
+                project_revision=edition.project_revision,
+                story_bible_revision=edition.story_bible_revision,
+                novel_plan_revision=edition.novel_plan_revision,
+                chapters=edition.chapters,
+                review=edition.review,
+                publication=edition.publication,
+            )
+            if current_digest != edition._payload_digest:
+                raise NovelExportIntegrityError(
+                    "Book Edition frozen payload digest mismatch."
+                )
+        return result
+
+    def _load_edition(self, novel_id: str, edition_id: str) -> BookEdition:
+        try:
+            return self.edition_storage.get(novel_id, edition_id)
+        except BookEditionNotFoundError as exc:
+            raise NovelExportNotFoundError(
+                f"Book Edition not found: {edition_id}"
+            ) from exc
+        except (KeyError, TypeError, ValueError) as exc:
+            raise NovelExportIntegrityError(
+                "Book Edition frozen payload cannot be decoded."
+            ) from exc
+
+    def _edition_payload_files(self, edition: BookEdition) -> dict[str, bytes]:
+        index = self._edition_chapter_index(edition)
+        chapters = sorted(
+            edition.chapters,
+            key=lambda item: item.chapter_number,
+        )
+        files: dict[str, bytes] = {
+            "edition.json": _json_bytes(_model(edition)),
+            "book.json": _json_bytes(
+                {
+                    "title": edition.title,
+                    "novel_id": edition.novel_id,
+                    "edition_id": edition.edition_id,
+                    "edition_number": edition.edition_number,
+                    "status": edition.status,
+                    "review_status": edition.review_status,
+                   "snapshot_token": edition.snapshot_token,
+                    "publication": _model(edition.publication),
+                   "project_revision": edition.project_revision,
+                    "story_bible_revision": edition.story_bible_revision,
+                    "novel_plan_revision": edition.novel_plan_revision,
+                    "chapter_count": edition.chapter_count,
+                }
+            ),
+            "planning/edition_chapters.json": _json_bytes(index),
+        }
+        publication = edition.publication
+        combined = [f"# {edition.title}"]
+        if publication.subtitle:
+            combined.append(f"## {publication.subtitle}")
+        if publication.author:
+            combined.append(f"作者：{publication.author}")
+        copyright_lines = self._publication_copyright_lines(edition)
+        if copyright_lines:
+            combined.append("## 版权信息\n\n" + "\n\n".join(copyright_lines))
+        for chapter in chapters:
+            path = (
+                "manuscript/chapters/"
+                f"{chapter.chapter_number:06d}.md"
+            )
+            markdown = (
+                f"# 第 {chapter.chapter_number} 章 {chapter.title}\n\n"
+                f"{chapter.content.strip()}\n"
+            )
+            files[path] = markdown.encode("utf-8")
+            files[
+                "manuscript/content/"
+                f"{chapter.chapter_number:06d}.txt"
+            ] = chapter.content.encode("utf-8")
+            combined.append(markdown.rstrip())
+        files["manuscript/index.json"] = _json_bytes(index)
+        files["manuscript/accepted.md"] = (
+            "\n\n".join(combined).rstrip() + "\n"
+        ).encode("utf-8")
+        return files
+
+    @staticmethod
+    def _edition_manifest(
+        edition: BookEdition,
+        files: dict[str, bytes],
+    ) -> dict[str, Any]:
+        return {
+            "format": EXPORT_FORMAT,
+            "format_version": EXPORT_FORMAT_VERSION,
+            "application_version": APP_VERSION,
+            "novel": {
+                "novel_id": edition.novel_id,
+                "title": edition.title,
+                "project_revision": edition.project_revision,
+                "story_bible_revision": edition.story_bible_revision,
+                "novel_plan_revision": edition.novel_plan_revision,
+            },
+            "edition": {
+                "edition_id": edition.edition_id,
+                "edition_number": edition.edition_number,
+                "status": edition.status,
+                "review_status": edition.review_status,
+                "snapshot_token": edition.snapshot_token,
+                "publication": _model(edition.publication),
+                "created_at": edition.created_at,
+            },
+            "selection": {
+                "source": "book_edition",
+                "manuscript": "frozen_accepted_only",
+                "planning": "frozen_revision_references",
+            },
+            "counts": {
+                "accepted_manuscript_chapters": edition.chapter_count,
+            },
+            "files": [
+                {
+                    "path": path,
+                    "bytes": len(content),
+                    "sha256": _sha256(content),
+                }
+                for path, content in sorted(files.items())
+            ],
+        }
+
+    def _edition_core_manifest(self, edition: BookEdition) -> dict[str, Any]:
+        has_copyright_page = bool(
+            self._publication_copyright_lines(edition)
+        )
+        return {
+            "format": EXPORT_FORMAT,
+            "format_version": EXPORT_FORMAT_VERSION,
+            "edition_id": edition.edition_id,
+            "edition_number": edition.edition_number,
+            "novel_id": edition.novel_id,
+           "title": edition.title,
+            "publication": _model(edition.publication),
+           "snapshot_token": edition.snapshot_token,
+            "project_revision": edition.project_revision,
+            "story_bible_revision": edition.story_bible_revision,
+            "novel_plan_revision": edition.novel_plan_revision,
+            "chapter_count": edition.chapter_count,
+            "layout": {
+                "title_page": True,
+                "copyright_page": has_copyright_page,
+            },
+            "chapters": self._edition_chapter_index(edition),
+        }
+
+    @staticmethod
+    def _publication_copyright_lines(edition: BookEdition) -> list[str]:
+        publication = edition.publication
+        return [
+            line
+            for line in (
+                f"作者：{publication.author}" if publication.author else "",
+                f"出版社：{publication.publisher}" if publication.publisher else "",
+                publication.copyright_notice or "",
+                publication.description or "",
+            )
+            if line
+        ]
+
+    def _edition_markdown(self, edition: BookEdition) -> bytes:
+        self._edition_chapter_index(edition)
+        chapters = sorted(
+            edition.chapters,
+            key=lambda item: item.chapter_number,
+        )
+        publication = edition.publication
+        parts = [f"# {edition.title}", ""]
+        if publication.subtitle:
+            parts.extend([f"## {publication.subtitle}", ""])
+        if publication.author:
+            parts.extend([f"作者：{publication.author}", ""])
+        copyright_lines = self._publication_copyright_lines(edition)
+        if copyright_lines:
+            parts.extend(["## 版权信息", "", *copyright_lines, ""])
+        for chapter in chapters:
+            parts.extend(
+                [
+                    f"## 第 {chapter.chapter_number} 章 {chapter.title}",
+                    "",
+                    chapter.content,
+                    "",
+                ]
+            )
+        return "\n".join(parts).rstrip().encode("utf-8") + b"\n"
+
+    @staticmethod
+    def _docx_paragraph(text: str, *, style: str | None = None) -> str:
+        style_xml = (
+            f'<w:pPr><w:pStyle w:val="{style}"/></w:pPr>'
+            if style
+            else ""
+        )
+        escaped = xml_escape(text)
+        return (
+            "<w:p>"
+            f"{style_xml}<w:r><w:t xml:space=\"preserve\">{escaped}</w:t></w:r>"
+            "</w:p>"
+        )
+
+    @staticmethod
+    def _docx_page_break() -> str:
+        return '<w:p><w:r><w:br w:type="page"/></w:r></w:p>'
+
+    def _edition_docx_files(self, edition: BookEdition) -> tuple[dict[str, bytes], bytes]:
+        core_manifest = _json_bytes(self._edition_core_manifest(edition))
+        publication = edition.publication
+        copyright_lines = self._publication_copyright_lines(edition)
+        chapters = sorted(
+            edition.chapters,
+            key=lambda item: item.chapter_number,
+        )
+        body = [
+            self._docx_paragraph(edition.title, style="Title"),
+        ]
+        if publication.subtitle:
+            body.append(self._docx_paragraph(publication.subtitle, style="Subtitle"))
+        if publication.author:
+            body.append(self._docx_paragraph(publication.author))
+        body.append(self._docx_page_break())
+        if copyright_lines:
+            body.append(self._docx_paragraph("版权信息", style="Heading1"))
+            body.extend(self._docx_paragraph(line) for line in copyright_lines)
+            body.append(self._docx_page_break())
+        for chapter in chapters:
+            body.append(
+                self._docx_paragraph(
+                    f"第 {chapter.chapter_number} 章 {chapter.title}",
+                    style="Heading1",
+                )
+            )
+            for paragraph in chapter.content.splitlines() or [chapter.content]:
+                body.append(self._docx_paragraph(paragraph))
+        document = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            f"<w:body>{''.join(body)}<w:sectPr>"
+            '<w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>'
+            "</w:sectPr></w:body></w:document>"
+        ).encode("utf-8")
+        creator = (
+            f"<dc:creator>{xml_escape(publication.author)}</dc:creator>"
+            if publication.author
+            else ""
+        )
+        description = (
+            f"<dc:description>{xml_escape(publication.description)}</dc:description>"
+            if publication.description
+            else ""
+        )
+        content_types = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Default Extension="json" ContentType="application/json"/>'
+            '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+            '<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>'
+            '<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>'
+            '<Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>'
+            "</Types>"
+        ).encode("utf-8")
+        files = {
+            "[Content_Types].xml": content_types,
+            "_rels/.rels": (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+                '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/>'
+                '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/>'
+                "</Relationships>"
+            ).encode("utf-8"),
+            "word/document.xml": document,
+            "word/_rels/document.xml.rels": (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+                "</Relationships>"
+            ).encode("utf-8"),
+            "word/styles.xml": (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                '<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>'
+                '<w:style w:type="paragraph" w:styleId="Title"><w:name w:val="Title"/><w:basedOn w:val="Normal"/><w:uiPriority w:val="1"/></w:style>'
+                '<w:style w:type="paragraph" w:styleId="Subtitle"><w:name w:val="Subtitle"/><w:basedOn w:val="Normal"/><w:uiPriority w:val="2"/></w:style>'
+                '<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:uiPriority w:val="9"/></w:style>'
+                "</w:styles>"
+            ).encode("utf-8"),
+            "docProps/core.xml": (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/">'
+                f"<dc:title>{xml_escape(edition.title)}</dc:title>"
+                f"{creator}"
+                f"{description}"
+                f"<dc:identifier>{xml_escape(edition.edition_id)}</dc:identifier>"
+                "<dcterms:created xmlns:dcterms=\"http://purl.org/dc/terms/\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"dcterms:W3CDTF\">2000-01-01T00:00:00Z</dcterms:created>"
+                "</cp:coreProperties>"
+            ).encode("utf-8"),
+            "docProps/app.xml": (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">'
+                "<Application>NovelForge</Application>"
+                f"<Pages>{max(1, edition.chapter_count + 1 + int(bool(copyright_lines)))}</Pages>"
+                "</Properties>"
+            ).encode("utf-8"),
+            "docProps/edition-manifest.json": core_manifest,
+        }
+        return files, core_manifest
+
+    def _edition_epub_files(self, edition: BookEdition) -> tuple[dict[str, bytes], bytes]:
+        core_manifest = _json_bytes(self._edition_core_manifest(edition))
+        publication = edition.publication
+        copyright_lines = self._publication_copyright_lines(edition)
+        epub_metadata = "".join(
+            item
+            for item in (
+                (
+                    f"<dc:creator>{xml_escape(publication.author)}</dc:creator>"
+                    if publication.author
+                    else ""
+                ),
+                (
+                    f"<dc:publisher>{xml_escape(publication.publisher)}</dc:publisher>"
+                    if publication.publisher
+                    else ""
+                ),
+                (
+                    f"<dc:description>{xml_escape(publication.description)}</dc:description>"
+                    if publication.description
+                    else ""
+                ),
+                (
+                    f"<dc:rights>{xml_escape(publication.copyright_notice)}</dc:rights>"
+                    if publication.copyright_notice
+                    else ""
+                ),
+            )
+        )
+        chapters = sorted(
+            edition.chapters,
+            key=lambda item: item.chapter_number,
+        )
+        chapter_items: list[str] = []
+        chapter_refs: list[str] = []
+        files: dict[str, bytes] = {
+            "mimetype": b"application/epub+zip",
+            "META-INF/container.xml": (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+                '<rootfiles><rootfile full-path="OEBPS/package.opf" media-type="application/oebps-package+xml"/></rootfiles>'
+                "</container>"
+            ).encode("utf-8"),
+            "OEBPS/edition-manifest.json": core_manifest,
+            "OEBPS/title.xhtml": (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<html xmlns="http://www.w3.org/1999/xhtml"><head>'
+                f"<title>{xml_escape(edition.title)}</title></head><body>"
+                f"<h1>{xml_escape(edition.title)}</h1>"
+                + (
+                    f"<h2>{xml_escape(publication.subtitle)}</h2>"
+                    if publication.subtitle
+                    else ""
+                )
+                + (
+                    f"<p>{xml_escape(publication.author)}</p>"
+                    if publication.author
+                    else ""
+                )
+                + "</body></html>"
+            ).encode("utf-8"),
+        }
+        front_items = [
+            '<item id="title-page" href="title.xhtml" media-type="application/xhtml+xml"/>'
+        ]
+        front_refs = ['<itemref idref="title-page"/>']
+        nav_items = ['<li><a href="title.xhtml">书名页</a></li>']
+        if copyright_lines:
+            files["OEBPS/copyright.xhtml"] = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<html xmlns="http://www.w3.org/1999/xhtml"><head>'
+                '<title>版权信息</title></head><body><h1>版权信息</h1>'
+                + "".join(
+                    f"<p>{xml_escape(line)}</p>" for line in copyright_lines
+                )
+                + "</body></html>"
+            ).encode("utf-8")
+            front_items.append(
+                '<item id="copyright-page" href="copyright.xhtml" media-type="application/xhtml+xml"/>'
+            )
+            front_refs.append('<itemref idref="copyright-page"/>')
+            nav_items.append(
+                '<li><a href="copyright.xhtml">版权信息</a></li>'
+            )
+        for chapter in chapters:
+            item_id = f"chapter-{chapter.chapter_number:06d}"
+            href = f"{item_id}.xhtml"
+            chapter_items.append(
+                f'<item id="{item_id}" href="{href}" media-type="application/xhtml+xml"/>'
+            )
+            chapter_refs.append(f'<itemref idref="{item_id}"/>')
+            paragraphs = "".join(
+                f"<p>{xml_escape(line)}</p>"
+                for line in (chapter.content.splitlines() or [chapter.content])
+            )
+            files[f"OEBPS/{href}"] = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<html xmlns="http://www.w3.org/1999/xhtml"><head>'
+                f"<title>{xml_escape(chapter.title)}</title></head><body>"
+                f"<h1>第 {chapter.chapter_number} 章 {xml_escape(chapter.title)}</h1>"
+                f"{paragraphs}</body></html>"
+            ).encode("utf-8")
+        files["OEBPS/nav.xhtml"] = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head>'
+            f"<title>{xml_escape(edition.title)}</title></head><body><nav epub:type=\"toc\"><ol>"
+            + "".join(nav_items)
+            + "".join(
+                f'<li><a href="chapter-{chapter.chapter_number:06d}.xhtml">第 {chapter.chapter_number} 章 {xml_escape(chapter.title)}</a></li>'
+                for chapter in chapters
+            )
+            + "</ol></nav></body></html>"
+        ).encode("utf-8")
+        files["OEBPS/package.opf"] = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid">'
+            f'<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="bookid">{xml_escape(edition.edition_id)}</dc:identifier><dc:title>{xml_escape(edition.title)}</dc:title><dc:language>{xml_escape(publication.language)}</dc:language>{epub_metadata}<meta property="dcterms:modified">2000-01-01T00:00:00Z</meta></metadata>'
+            '<manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>'
+            '<item id="edition-manifest" href="edition-manifest.json" media-type="application/json"/>'
+            + "".join(front_items)
+            + "".join(chapter_items)
+            + "</manifest><spine>"
+            + "".join(front_refs)
+            + "".join(chapter_refs)
+            + "</spine></package>"
+        ).encode("utf-8")
+        return files, core_manifest
 
     def _load_snapshot(self, novel_id: str) -> dict[str, Any]:
         try:
@@ -328,6 +873,31 @@ class NovelExportService:
         return buffer.getvalue()
 
     @staticmethod
+    def _zip_epub(files: dict[str, bytes]) -> bytes:
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(
+            buffer,
+            mode="w",
+            compression=zipfile.ZIP_DEFLATED,
+            compresslevel=9,
+        ) as archive:
+            mimetype = zipfile.ZipInfo(
+                "mimetype",
+                date_time=_ZIP_TIMESTAMP,
+            )
+            mimetype.compress_type = zipfile.ZIP_STORED
+            mimetype.external_attr = 0o100644 << 16
+            archive.writestr(mimetype, files["mimetype"])
+            for path, content in sorted(files.items()):
+                if path == "mimetype":
+                    continue
+                info = zipfile.ZipInfo(path, date_time=_ZIP_TIMESTAMP)
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.external_attr = 0o100644 << 16
+                archive.writestr(info, content, compresslevel=9)
+        return buffer.getvalue()
+
+    @staticmethod
     def _filename(novel_id: str) -> str:
         safe_id = _SAFE_FILENAME.sub("-", novel_id).strip(".-")
         if not safe_id:
@@ -353,4 +923,73 @@ class NovelExportService:
             manifest_sha256=_sha256(manifest_bytes),
             file_count=len(archive_files),
             accepted_chapter_count=len(snapshot["accepted"]),
+        )
+
+    def export_edition(
+        self,
+        novel_id: str,
+        edition_id: str,
+    ) -> NovelExportBundle:
+        edition = self._load_edition(novel_id, edition_id)
+
+        payload_files = self._edition_payload_files(edition)
+        manifest_bytes = _json_bytes(
+            self._edition_manifest(edition, payload_files)
+        )
+        archive_files = {"manifest.json": manifest_bytes, **payload_files}
+        return NovelExportBundle(
+            content=self._zip(archive_files),
+            filename=self._edition_filename(
+                novel_id,
+                edition.edition_number,
+            ),
+            manifest_sha256=_sha256(manifest_bytes),
+            file_count=len(archive_files),
+            accepted_chapter_count=edition.chapter_count,
+            edition_id=edition.edition_id,
+            edition_number=edition.edition_number,
+        )
+
+    def export_edition_format(
+        self,
+        novel_id: str,
+        edition_id: str,
+        export_format: str,
+    ) -> NovelExportBundle:
+        edition = self._load_edition(novel_id, edition_id)
+
+        normalized = export_format.casefold()
+        if normalized == "docx":
+            files, manifest_bytes = self._edition_docx_files(edition)
+            content = self._zip(files)
+            media_type = (
+                "application/vnd.openxmlformats-officedocument."
+                "wordprocessingml.document"
+            )
+            filename = self._edition_filename(
+                novel_id,
+                edition.edition_number,
+            ).removesuffix(".zip") + ".docx"
+        elif normalized == "epub":
+            files, manifest_bytes = self._edition_epub_files(edition)
+            content = self._zip_epub(files)
+            media_type = "application/epub+zip"
+            filename = self._edition_filename(
+                novel_id,
+                edition.edition_number,
+            ).removesuffix(".zip") + ".epub"
+        else:
+            raise NovelExportIntegrityError(
+                f"Unsupported Edition export format: {export_format}"
+            )
+
+        return NovelExportBundle(
+            content=content,
+            filename=filename,
+            manifest_sha256=_sha256(manifest_bytes),
+            file_count=len(files),
+            accepted_chapter_count=edition.chapter_count,
+            edition_id=edition.edition_id,
+            edition_number=edition.edition_number,
+            media_type=media_type,
         )

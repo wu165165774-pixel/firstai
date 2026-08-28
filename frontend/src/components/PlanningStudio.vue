@@ -50,7 +50,7 @@ const isNew = computed(
     (target.value === "chapter_plan" && !selectedChapter.value),
 );
 const plannerAvailable = computed(
-  () => target.value === "novel_plan" || isNew.value,
+  () => target.value === "story_bible" || target.value === "novel_plan" || isNew.value,
 );
 const plannerGate = computed(() => {
   if (target.value === "story_arc") {
@@ -140,7 +140,12 @@ async function saveEntity() {
     });
     let saved;
     if (target.value === "story_bible") {
-      saved = await api.updateBible(props.novelId, payload);
+      const updated = await api.updateBible(props.novelId, payload);
+      const alignment = await api.alignStoryBibleEntities(props.novelId, {
+        expected_revision: updated.revision,
+        create_missing: true,
+      });
+      saved = alignment.story_bible;
     } else if (target.value === "novel_plan") {
       saved = await api.updatePlan(props.novelId, payload);
     } else if (target.value === "story_arc") {
@@ -169,12 +174,26 @@ async function generateCandidate() {
     announce(plannerGate.value, "warning");
     return;
   }
+  if (target.value === "story_bible" && !instruction.value.trim()) {
+    announce("请填写 Story Bible 生成指令", "warning");
+    return;
+  }
   busy.value = "generate";
   try {
-    const result = await api.generatePlanCandidate(
-      props.novelId,
-      plannerGeneratePayload(target.value, editor, instruction.value),
-    );
+    const result = target.value === "story_bible"
+      ? await api.generateStoryBibleCandidate(props.novelId, {
+          instruction: String(instruction.value || "").trim(),
+          provider: "qwen_local",
+          model: "qwen3:8b",
+          use_memory: false,
+          reasoning_effort: "medium",
+          temperature: 0.25,
+          max_tokens: 6000,
+        })
+      : await api.generatePlanCandidate(
+          props.novelId,
+          plannerGeneratePayload(target.value, editor, instruction.value),
+        );
     generated.value = result;
     candidateText.value = JSON.stringify(result.candidate, null, 2);
     announce("候选已生成，尚未持久化", "success");
@@ -195,20 +214,41 @@ async function acceptCandidate() {
     } catch (error) {
       throw new Error(`候选 JSON 无效：${error.message}`);
     }
-    const result = await api.acceptPlanCandidate(
-      props.novelId,
-      plannerAcceptPayload(generated.value, candidate),
-    );
-    const saved = result[result.target];
-    if (result.target === "story_arc") selectedArcId.value = saved.arc_id;
-    if (result.target === "chapter_plan") {
-      selectedChapterId.value = saved.chapter_plan_id;
+    let saved;
+    if (target.value === "story_bible") {
+      const accepted = await api.acceptStoryBibleCandidate(
+        props.novelId,
+        {
+          candidate,
+          source_revisions: generated.value.source_revisions,
+        },
+      );
+      const alignment = await api.alignStoryBibleEntities(props.novelId, {
+        expected_revision: accepted.story_bible.revision,
+        create_missing: true,
+      });
+      saved = alignment.story_bible;
+    } else {
+      const result = await api.acceptPlanCandidate(
+        props.novelId,
+        plannerAcceptPayload(generated.value, candidate),
+      );
+      saved = result[result.target];
+      if (result.target === "story_arc") selectedArcId.value = saved.arc_id;
+      if (result.target === "chapter_plan") {
+        selectedChapterId.value = saved.chapter_plan_id;
+      }
     }
     generated.value = null;
     candidateText.value = "";
     emit("refresh");
     replaceEditor(editorFromEntity(target.value, saved));
-    announce(`候选已显式接受并持久化为 r${saved.revision}`, "success");
+    announce(
+      target.value === "story_bible"
+        ? `Story Bible 已确认、实体已对齐为 r${saved.revision}；请依次刷新 Novel Plan、Story Arc 和 Chapter Plan`
+        : `候选已显式接受并持久化为 r${saved.revision}`,
+      "success",
+    );
   } catch (error) {
     explain(error);
   } finally {
@@ -297,20 +337,17 @@ watch(
 
       <div class="editor-actions">
         <button type="button" class="quiet-button" @click="resetEditor">放弃修改</button>
-        <button type="submit" class="primary-button" :disabled="busy">{{ busy === 'save' ? '保存中…' : isNew ? '创建' : '保存新修订' }}</button>
+        <button type="submit" class="primary-button" :disabled="busy !== ''">{{ busy === 'save' ? '保存中…' : isNew ? '创建' : '保存新修订' }}</button>
       </div>
     </form>
 
     <aside class="planner-panel panel">
       <p class="eyebrow">LOCAL QWEN PLANNER</p>
       <h2>候选生成与审核</h2>
-      <template v-if="target === 'story_bible'">
-        <p class="planner-help">Story Bible 当前由人工结构化编辑维护；Planner 的三个受控目标是 Novel Plan、Story Arc 与 Chapter Plan。</p>
-      </template>
-      <template v-else>
-        <p class="planner-help">生成只返回经过校验的 candidate，接受前不会写入数据库。</p>
+      <template>
+        <p class="planner-help">生成只返回经过校验的 candidate，接受前不会写入数据库。Story Bible 接受后会自动注册并对齐角色、地点等规范实体。</p>
         <label class="editor-field">Planner 指令
-          <textarea v-model="instruction" rows="6" :placeholder="`描述希望生成的${config.label}、叙事目标与约束`"></textarea>
+          <textarea v-model="instruction" rows="6" :placeholder="target === 'story_bible' ? '根据项目主题与特色生成完整故事圣经，包含世界、人物、地点、硬规则、主题和时间线' : `描述希望生成的${config.label}、叙事目标与约束`"></textarea>
         </label>
         <div v-if="plannerGate" class="planner-gate">{{ plannerGate }}</div>
         <button type="button" class="wide-button" :disabled="busy || Boolean(plannerGate)" @click="generateCandidate">
@@ -320,13 +357,13 @@ watch(
           <div class="candidate-meta">
             <b>persisted = {{ generated.persisted }}</b>
             <span>{{ generated.model }} · {{ Math.round(generated.latency_ms || 0) }} ms</span>
-            <small>{{ generated.usage?.total_tokens || 0 }} tokens · context {{ generated.metadata?.planner_context_chars || '—' }} chars</small>
+            <small>{{ generated.usage?.total_tokens || 0 }} tokens · context {{ generated.metadata?.planner_context_chars || generated.metadata?.context_chars || '—' }} chars</small>
             <small v-if="generatedPromptRevisions">Prompt {{ generatedPromptRevisions }}</small>
           </div>
           <label class="editor-field candidate-json">候选 JSON（可在接受前修改）
             <textarea v-model="candidateText" rows="18" spellcheck="false"></textarea>
           </label>
-          <button type="button" class="primary-button candidate-accept" :disabled="busy" @click="acceptCandidate">
+          <button type="button" class="primary-button candidate-accept" :disabled="busy !== ''" @click="acceptCandidate">
             {{ busy === 'accept' ? '接受中…' : '显式接受并持久化' }}
           </button>
         </template>

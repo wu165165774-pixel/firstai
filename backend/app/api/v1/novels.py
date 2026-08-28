@@ -8,6 +8,8 @@ from fastapi import (
 )
 
 from app.novels.schemas import (
+    BookBriefResponse,
+    BookBriefUpdate,
     ChapterPlanCreate,
     ChapterPlanListResponse,
     ChapterPlanResponse,
@@ -139,6 +141,40 @@ async def update_novel_project(
     except NovelRevisionConflictError as exc:
         raise _conflict(exc) from exc
     return NovelProjectResponse(data=project)
+
+
+@router.get(
+    "/{novel_id}/book-brief",
+    response_model=BookBriefResponse,
+)
+async def get_book_brief(
+    novel_id: str,
+) -> BookBriefResponse:
+    try:
+        brief = service.get_book_brief(novel_id)
+    except NovelProjectNotFoundError as exc:
+        raise _not_found(exc) from exc
+    return BookBriefResponse(data=brief)
+
+
+@router.patch(
+    "/{novel_id}/book-brief",
+    response_model=BookBriefResponse,
+)
+async def update_book_brief(
+    novel_id: str,
+    payload: BookBriefUpdate,
+) -> BookBriefResponse:
+    try:
+        brief = service.update_book_brief(
+            novel_id,
+            payload,
+        )
+    except NovelProjectNotFoundError as exc:
+        raise _not_found(exc) from exc
+    except NovelRevisionConflictError as exc:
+        raise _conflict(exc) from exc
+    return BookBriefResponse(data=brief)
 
 
 @router.get(

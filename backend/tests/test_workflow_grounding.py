@@ -194,7 +194,7 @@ class WorkflowGroundingFixture:
                     }
                 ],
                 continuity_dependencies=[f"chapter-{number - 1}"],
-                target_word_count=3200,
+                target_word_count=0,
             ),
         )
 
@@ -252,6 +252,42 @@ class WorkflowGroundingTests(
             ],
         )
 
+    def test_accepted_continuity_uses_ending_excerpt_for_prompt(self) -> None:
+        accepted_content = (
+            "PREVIOUS-OPENING-MARKER"
+            + "中段" * 400
+            + "PREVIOUS-ENDING-MARKER"
+        )
+        self.grounding.manuscript_storage = SimpleNamespace(
+            list_accepted_before=lambda *args, **kwargs: [
+                {
+                    "manuscript_chapter_id": "manuscript-1",
+                    "chapter_number": 1,
+                    "accepted_revision": 2,
+                    "content": accepted_content,
+                    "content_hash": "accepted-hash",
+                    "source_chapter_plan_id": self.previous.chapter_plan_id,
+                    "source_chapter_plan_revision": self.previous.revision,
+                }
+            ]
+        )
+
+        grounded = self.grounding.resolve(self.request())
+        payload = json.loads(grounded.message[grounded.message.index("{") :])
+        continuity = payload["accepted_manuscript_continuity"][0]
+
+        self.assertNotIn("PREVIOUS-OPENING-MARKER", continuity["ending_excerpt"])
+        self.assertIn("PREVIOUS-ENDING-MARKER", continuity["ending_excerpt"])
+        self.assertNotIn("content", continuity)
+        self.assertEqual(
+            grounded.accepted_manuscript_continuity,
+            ((1, accepted_content),),
+        )
+        self.assertLessEqual(
+            len(grounded.message),
+            self.grounding.CONTEXT_CHAR_BUDGET,
+        )
+
     def test_revision_conflict_blocks_before_generation(self) -> None:
         updated = self.service.update_chapter_plan(
             self.project.novel_id,
@@ -280,6 +316,81 @@ class WorkflowGroundingTests(
             "stale",
         ):
             self.grounding.resolve(self.request())
+
+    def test_story_state_obligations_are_grounded_without_becoming_occurred_state(
+        self,
+    ) -> None:
+        report = SimpleNamespace(
+            model_dump=lambda mode="json": {
+                "novel_id": self.project.novel_id,
+                "plan_revision": 3,
+                "as_of_chapter": 2,
+                "snapshot_revision": 1,
+                "through_chapter": 1,
+                "overdue_count": 1,
+                "due_count": 1,
+                "issues": [
+                    {
+                        "issue_type": "foreshadow_payoff_due",
+                        "registry_id": "FS-1",
+                        "status": "seeded",
+                        "due_chapter_start": 2,
+                        "due_chapter_end": 3,
+                        "importance": 0.9,
+                        "detail": "伏笔进入兑现窗口。",
+                    }
+                ],
+            }
+        )
+        story_state_service = SimpleNamespace(
+            obligation_report=lambda novel_id, *, as_of_chapter: report
+        )
+        grounding = ChapterWorkflowGroundingService(
+            self.service,
+            story_state_service=story_state_service,
+        )
+
+        resolved = grounding.resolve(self.request())
+        payload = json.loads(
+            resolved.message[resolved.message.index("{") :]
+        )
+
+        self.assertEqual(
+            payload["story_state_obligations"]["mode"],
+            "planned_obligations",
+        )
+        self.assertEqual(
+            payload["story_state_obligations"]["issues"][0]["registry_id"],
+            "FS-1",
+        )
+        self.assertEqual(
+            resolved.metadata["story_state_obligation_overdue_count"],
+            1,
+        )
+        self.assertEqual(
+            resolved.story_state_obligations[0]["issue_type"],
+            "foreshadow_payoff_due",
+        )
+        self.assertEqual(
+            resolved.metadata["story_state_mode"],
+            "validated_accepted_only",
+        )
+
+    def test_story_state_without_plan_is_explicitly_non_blocking(self) -> None:
+        resolved = self.grounding.resolve(self.request())
+        payload = json.loads(
+            resolved.message[resolved.message.index("{") :]
+        )
+
+        self.assertEqual(
+            payload["story_state_obligations"]["mode"],
+            "no_plan",
+        )
+        self.assertEqual(
+            resolved.metadata["story_state_obligation_plan_revision"],
+            None,
+        )
+        self.assertEqual(resolved.story_state_obligations, ())
 
     def test_context_budget_survives_huge_authoritative_sources(self) -> None:
         project = self.service.update_project(
@@ -333,6 +444,22 @@ class WorkflowGroundingTests(
                 expected_revision=self.selected.revision,
                 objective="章节目标" * 1000,
                 summary="章节摘要" * 1000,
+                scene_beats=[
+                    {
+                        "beat_id": f"essential-beat-{index}",
+                        "order": index,
+                        "title": f"第{index}节拍",
+                        "summary": f"第{index}节拍必须保留关键词。",
+                        "purpose": "验证选中章节不会被上下文预算丢弃。",
+                        "character_ids": ["char_lan", "char_qi"],
+                        "location_id": "loc_gate",
+                    }
+                    for index in range(1, 7)
+                ],
+                continuity_dependencies=[
+                    "必须承接上一章最后动作。",
+                    "不得跳过明确转场。",
+                ],
             ),
         )
 
@@ -354,6 +481,39 @@ class WorkflowGroundingTests(
             chapter.revision,
         )
         self.assertIn("chapter_plan", payload)
+        self.assertEqual(len(payload["chapter_plan"]["scene_beats"]), 6)
+        self.assertIn(
+            "第6节拍必须保留关键词",
+            payload["chapter_plan"]["scene_beats"][5]["summary"],
+        )
+        self.assertEqual(
+            len(payload["chapter_plan"]["continuity_dependencies"]),
+            2,
+        )
+        self.assertEqual(len(grounded.segment_messages), 6)
+        for index, segment_message in enumerate(
+            grounded.segment_messages,
+            start=1,
+        ):
+            self.assertLessEqual(
+                len(segment_message),
+                self.grounding.CONTEXT_CHAR_BUDGET,
+            )
+            segment_payload = json.loads(
+                segment_message[segment_message.index("{") :]
+            )
+            beats = segment_payload["chapter_plan"]["scene_beats"]
+            self.assertEqual(len(beats), 1)
+            self.assertEqual(beats[0]["order"], index)
+            self.assertEqual(
+                segment_payload["chapter_plan"]["continuity_dependencies"],
+                [],
+            )
+            if index < 6:
+                self.assertEqual(
+                    segment_payload["chapter_plan"]["closing_state"],
+                    "",
+                )
 
 
 class WorkflowGroundedExecutionTests(

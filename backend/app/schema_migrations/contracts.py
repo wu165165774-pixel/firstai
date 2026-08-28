@@ -99,6 +99,37 @@ AUTHORITIES = (
                 "chapter_plan_id", "novel_id", "revision", "snapshot_json",
                 "created_at"
             ),
+            "book_editions": _columns(
+                "edition_id", "novel_id", "edition_number", "title", "status",
+                "review_status", "snapshot_token", "project_revision",
+                "story_bible_revision", "novel_plan_revision", "chapters_json",
+                "review_json", "created_at", "updated_at"
+            ),
+            "book_review_findings": _columns(
+                "finding_id", "novel_id", "snapshot_token", "code", "path",
+                "evidence_digest", "severity", "message", "observed_json",
+                "expected_json", "blocking", "handling_status",
+                "handling_revision", "handling_note", "created_at", "updated_at"
+            ),
+            "book_review_finding_events": _columns(
+                "event_id", "finding_id", "novel_id", "sequence_no",
+                "event_type", "from_status", "to_status", "expected_revision",
+                "payload_json", "created_at"
+            ),
+            "book_revision_branches": _columns(
+                "branch_id", "novel_id", "branch_number", "status", "title",
+                "instruction", "snapshot_token", "project_revision",
+                "story_bible_revision", "novel_plan_revision",
+                "finding_ids_json", "findings_json", "source_chapters_json",
+                "impact_json", "candidate_only", "writes_performed",
+                "idempotency_key", "created_at", "updated_at"
+            ),
+            "book_revision_assessment_actions": _columns(
+                "action_id", "novel_id", "branch_id", "action",
+                "assessment_digest", "idempotency_key", "status",
+                "writes_performed", "result_json", "blockers_json",
+                "created_at", "completed_at"
+            ),
             "manuscript_chapters": _columns(
                 "manuscript_chapter_id", "novel_id", "chapter_plan_id",
                 "chapter_number", "revision", "latest_revision",
@@ -113,7 +144,8 @@ AUTHORITIES = (
                 "source_story_bible_revision", "source_novel_plan_revision",
                 "source_story_arc_id", "source_story_arc_revision",
                 "source_chapter_plan_id", "source_chapter_plan_revision",
-                "candidate_facts_json", "created_at"
+                "candidate_facts_json", "story_state_proposal_json",
+                "created_at"
             ),
             "manuscript_fact_projections": _columns(
                 "projection_id", "novel_id", "manuscript_chapter_id",
@@ -124,10 +156,38 @@ AUTHORITIES = (
                 "graph_projected", "last_error", "created_at", "updated_at",
                 "completed_at"
             ),
+            "chapter_state_deltas": _columns(
+                "delta_id", "novel_id", "manuscript_chapter_id",
+                "manuscript_revision", "chapter_number", "delta_digest",
+                "delta_json", "status", "invalidated_by_delta_id",
+                "created_at", "updated_at"
+            ),
+            "novel_state_snapshots": _columns(
+                "snapshot_id", "novel_id", "snapshot_revision",
+                "through_chapter", "source_digest", "snapshot_json",
+                "is_current", "created_at"
+            ),
+            "manuscript_story_state_projections": _columns(
+                "projection_id", "novel_id", "manuscript_chapter_id",
+                "manuscript_revision", "chapter_number", "status",
+                "attempts", "delta_id", "snapshot_revision",
+                "invalidated_delta_count", "last_error", "created_at",
+                "updated_at", "completed_at"
+            ),
+            "story_state_plans": _columns(
+                "plan_id", "novel_id", "plan_revision", "source_type",
+                "source_id", "source_revision", "plan_digest",
+                "plan_json", "is_current", "created_at"
+            ),
         },
         required_indexes=_columns(
             "idx_chapter_plan_revisions_time", "idx_chapter_plans_arc",
             "idx_chapter_plans_order", "idx_entity_alias_resolution",
+            "idx_book_editions_novel",
+            "idx_book_review_findings_snapshot",
+            "idx_book_review_finding_events",
+            "idx_book_revision_branches_novel",
+            "idx_book_revision_assessment_actions",
             "idx_fact_projections_replacement",
             "idx_fact_projections_revision", "idx_fact_projections_status",
             "idx_manuscript_chapters_order", "idx_manuscript_revisions_run",
@@ -136,6 +196,9 @@ AUTHORITIES = (
             "idx_novel_projects_user", "idx_story_arc_revisions_time",
             "idx_story_arcs_order", "idx_story_arcs_volume",
             "idx_story_bible_revisions_time",
+            "idx_story_snapshot_current", "idx_story_state_delta_replay",
+            "idx_story_state_plan_current",
+            "idx_story_state_projection_status",
         ),
     ),
     SchemaAuthority(
@@ -160,6 +223,13 @@ AUTHORITIES = (
             "workflow_chapter_versions": _columns(
                 "version_id", "run_id", "version_index", "source_stage",
                 "round_index", "content", "content_hash", "created_at"
+            ),
+            "workflow_scene_revisions": _columns(
+                "scene_revision_id", "run_id", "scene_id", "scene_order",
+                "chapter_plan_id", "chapter_plan_revision", "chapter_number",
+                "source_digest", "retry_index", "attempt_index", "source_stage",
+                "content", "content_hash", "validation_valid",
+                "violation_codes_json", "candidate_committed", "created_at"
             ),
             "workflow_run_jobs": _columns(
                 "run_id", "idempotency_key", "queue_status",
@@ -216,6 +286,7 @@ AUTHORITIES = (
             "idx_workflow_operations_audit_time",
             "idx_workflow_operations_audit_type", "idx_workflow_runs_root",
             "idx_workflow_runs_user_novel", "idx_workflow_versions_run",
+            "idx_workflow_scene_revisions_run",
             "idx_workflow_workers_control", "idx_workflow_workers_status",
         ),
     ),

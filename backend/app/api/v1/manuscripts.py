@@ -19,11 +19,20 @@ from app.manuscripts.storage import (
     ManuscriptConflictError,
     ManuscriptNotFoundError,
 )
+from app.story_state.service import StoryStateService
 
 
 router = APIRouter(prefix="/novels")
 service = ManuscriptService()
 projection_service = fact_projection_service
+story_state_service: StoryStateService | None = None
+
+
+def _story_state_service() -> StoryStateService:
+    global story_state_service
+    if story_state_service is None:
+        story_state_service = StoryStateService()
+    return story_state_service
 
 
 def _not_found(exc: Exception) -> HTTPException:
@@ -162,6 +171,17 @@ async def accept_manuscript_revision(
             manuscript_chapter_id,
             revision,
         )
+    if result.accepted_revision.candidate_facts:
+        try:
+            result.story_state_projection = (
+                _story_state_service().process_revision_job(
+                    novel_id,
+                    manuscript_chapter_id,
+                    revision,
+                )
+            )
+        except Exception as exc:
+            result.story_state_projection_error = str(exc)[:8000]
     return ManuscriptAcceptResponse(data=result)
 
 

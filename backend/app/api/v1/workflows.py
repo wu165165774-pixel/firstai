@@ -37,6 +37,7 @@ from app.workflows.run_schemas import (
     WorkflowResumeRequest,
     WorkflowRunListResponse,
     WorkflowRunResponse,
+    WorkflowSceneRevisionListResponse,
     WorkflowWorkerControlResponse,
     WorkflowWorkerListResponse,
 )
@@ -287,6 +288,30 @@ async def get_workflow_run(
     return WorkflowRunResponse(
         data=detail
     )
+
+
+@router.get(
+    "/runs/{run_id}/scene-revisions",
+    response_model=WorkflowSceneRevisionListResponse,
+)
+async def list_workflow_scene_revisions(
+    run_id: str,
+    request: Request,
+    scene_id: str | None = None,
+    limit: int = Query(default=200, ge=1, le=1000),
+) -> WorkflowSceneRevisionListResponse:
+    try:
+        revisions = _run_service(request).list_scene_revisions(
+            run_id,
+            scene_id=scene_id,
+            limit=limit,
+        )
+    except KeyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    return WorkflowSceneRevisionListResponse(data=revisions)
 
 
 @router.post(

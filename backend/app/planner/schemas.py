@@ -50,6 +50,29 @@ class NovelPlanCandidate(BaseModel):
     volume_plans: list[NovelPlanVolume] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_model_aliases(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+
+        normalized = dict(value)
+        aliases = {
+            "volume_structure": "volume_plans",
+            "plot_beats": "main_plot",
+            "character_development": "character_arcs",
+        }
+        for alias, canonical in aliases.items():
+            if alias not in normalized:
+                continue
+            if canonical in normalized:
+                raise ValueError(
+                    f"Novel Plan candidate cannot contain both {alias} "
+                    f"and {canonical}."
+                )
+            normalized[canonical] = normalized.pop(alias)
+        return normalized
+
 
 class StoryArcCandidate(BaseModel):
     model_config = ConfigDict(extra="forbid")

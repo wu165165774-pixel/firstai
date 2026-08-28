@@ -16,6 +16,8 @@ from app.fact_projection.schemas import (
     FactProjectionItem,
     FactProjectionSummary,
 )
+from app.story_state.schemas import ChapterStateDeltaProposal
+from app.story_state.storage import STORY_STATE_SCHEMA_SQL
 
 from .schemas import (
     ManuscriptAcceptResult,
@@ -123,6 +125,7 @@ class ManuscriptStorage:
                     source_chapter_plan_id TEXT NOT NULL,
                     source_chapter_plan_revision INTEGER NOT NULL,
                     candidate_facts_json TEXT NOT NULL DEFAULT '[]',
+                    story_state_proposal_json TEXT,
                     created_at TEXT NOT NULL,
                     PRIMARY KEY(manuscript_chapter_id, revision),
                     FOREIGN KEY(manuscript_chapter_id)
@@ -210,6 +213,11 @@ class ManuscriptStorage:
                     "ADD COLUMN candidate_facts_json TEXT "
                     "NOT NULL DEFAULT '[]'"
                 )
+            if "story_state_proposal_json" not in columns:
+                conn.execute(
+                    "ALTER TABLE manuscript_revisions "
+                    "ADD COLUMN story_state_proposal_json TEXT"
+                )
             projection_columns = {
                 row["name"]
                 for row in conn.execute(
@@ -237,6 +245,7 @@ class ManuscriptStorage:
                 )
                 """
             )
+            conn.executescript(STORY_STATE_SCHEMA_SQL)
             conn.commit()
 
     @staticmethod
@@ -248,6 +257,11 @@ class ManuscriptStorage:
             chapter_plan_id=row["chapter_plan_id"],
             revision=int(row["revision"]),
             latest_revision=int(row["latest_revision"]),
+            latest_source_workflow_run_id=(
+                row["latest_source_workflow_run_id"]
+                if "latest_source_workflow_run_id" in row.keys()
+                else None
+            ),
             accepted_revision=(
                 int(row["accepted_revision"])
                 if row["accepted_revision"] is not None
@@ -309,6 +323,14 @@ class ManuscriptStorage:
                     [],
                 )
             ],
+            story_state_proposal=(
+                ChapterStateDeltaProposal.model_validate(
+                    _json_load(row["story_state_proposal_json"], {})
+                )
+                if "story_state_proposal_json" in row.keys()
+                and row["story_state_proposal_json"]
+                else None
+            ),
             is_accepted=(accepted_revision == revision),
             created_at=row["created_at"],
         )
@@ -504,6 +526,92 @@ class ManuscriptStorage:
                 """,
                 (now, projection_id),
             )
+
+    @staticmethod
+    def _story_state_projection_id(
+        manuscript_chapter_id: str,
+        manuscript_revision: int,
+        candidate_facts_json: str,
+        story_state_proposal_json: str | None,
+    ) -> str:
+        facts = _json_load(candidate_facts_json, [])
+        proposal = _json_load(story_state_proposal_json, None)
+        digest = hashlib.sha256(
+            (
+                f"{manuscript_chapter_id}|{manuscript_revision}|"
+                + _json_dump({"facts": facts, "proposal": proposal})
+            ).encode("utf-8")
+        ).hexdigest()[:32]
+        return f"ssp_{digest}"
+
+    def _enqueue_story_state_projection(
+        self,
+        conn: sqlite3.Connection,
+        chapter_row: sqlite3.Row,
+        revision_row: sqlite3.Row,
+        now: str,
+    ) -> None:
+        facts = _json_load(revision_row["candidate_facts_json"], [])
+        proposal_json = (
+            revision_row["story_state_proposal_json"]
+            if "story_state_proposal_json" in revision_row.keys()
+            else None
+        )
+        if not facts and not proposal_json:
+            return
+        projection_id = self._story_state_projection_id(
+            str(revision_row["manuscript_chapter_id"]),
+            int(revision_row["revision"]),
+            str(revision_row["candidate_facts_json"]),
+            proposal_json,
+        )
+        existing = conn.execute(
+            """
+            SELECT projection_id
+            FROM manuscript_story_state_projections
+            WHERE manuscript_chapter_id = ? AND manuscript_revision = ?
+            """,
+            (
+                revision_row["manuscript_chapter_id"],
+                int(revision_row["revision"]),
+            ),
+        ).fetchone()
+        if existing is not None and existing["projection_id"] != projection_id:
+            raise ManuscriptConflictError(
+                "Story State projection identity does not match its frozen "
+                "Manuscript revision."
+            )
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO manuscript_story_state_projections (
+                projection_id, novel_id, manuscript_chapter_id,
+                manuscript_revision, chapter_number,
+                status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)
+            """,
+            (
+                projection_id,
+                revision_row["novel_id"],
+                revision_row["manuscript_chapter_id"],
+                int(revision_row["revision"]),
+                int(chapter_row["chapter_number"]),
+                now,
+                now,
+            ),
+        )
+        conn.execute(
+            """
+            UPDATE manuscript_story_state_projections
+            SET status = 'pending', delta_id = NULL,
+                snapshot_revision = NULL,
+                invalidated_delta_count = 0,
+                last_error = '', completed_at = NULL,
+                updated_at = ?
+            WHERE projection_id = ?
+              AND status IN ('completed', 'no_change', 'failed')
+            """,
+            (now, projection_id),
+        )
 
     def _enqueue_fact_retractions(
         self,
@@ -1003,8 +1111,15 @@ class ManuscriptStorage:
     ) -> sqlite3.Row:
         row = conn.execute(
             """
-            SELECT * FROM manuscript_chapters
-            WHERE novel_id = ? AND manuscript_chapter_id = ?
+            SELECT c.*,
+                   (
+                       SELECT r.source_workflow_run_id
+                       FROM manuscript_revisions AS r
+                       WHERE r.manuscript_chapter_id = c.manuscript_chapter_id
+                         AND r.revision = c.latest_revision
+                   ) AS latest_source_workflow_run_id
+            FROM manuscript_chapters AS c
+            WHERE c.novel_id = ? AND c.manuscript_chapter_id = ?
             """,
             (novel_id, manuscript_chapter_id),
         ).fetchone()
@@ -1168,10 +1283,11 @@ class ManuscriptStorage:
                         source_chapter_plan_id,
                         source_chapter_plan_revision,
                         candidate_facts_json,
+                        story_state_proposal_json,
                         created_at
                     ) VALUES (
                         ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                        ?, ?, ?, ?, ?, ?
+                        ?, ?, ?, ?, ?, ?, ?
                     )
                     """,
                     (
@@ -1195,6 +1311,11 @@ class ManuscriptStorage:
                         candidate["chapter_plan_id"],
                         int(candidate["source_chapter_plan_revision"]),
                         _json_dump(version["candidate_facts"]),
+                        (
+                            _json_dump(version["story_state_proposal"])
+                            if version.get("story_state_proposal") is not None
+                            else None
+                        ),
                         now,
                     ),
                 )
@@ -1304,7 +1425,13 @@ class ManuscriptStorage:
 
             processing = conn.execute(
                 """
-                SELECT projection_id FROM manuscript_fact_projections
+                SELECT projection_id FROM (
+                    SELECT projection_id, manuscript_chapter_id, status
+                    FROM manuscript_fact_projections
+                    UNION ALL
+                    SELECT projection_id, manuscript_chapter_id, status
+                    FROM manuscript_story_state_projections
+                )
                 WHERE manuscript_chapter_id = ? AND status = 'processing'
                 LIMIT 1
                 """,
@@ -1383,6 +1510,12 @@ class ManuscriptStorage:
                 revision_row,
                 now,
             )
+            self._enqueue_story_state_projection(
+                conn,
+                chapter_row,
+                revision_row,
+                now,
+            )
             projection_rows = self._projection_rows(
                 conn,
                 novel_id,
@@ -1423,9 +1556,16 @@ class ManuscriptStorage:
                 )
             rows = conn.execute(
                 """
-                SELECT * FROM manuscript_chapters
-                WHERE novel_id = ?
-                ORDER BY chapter_number ASC
+                SELECT c.*,
+                       (
+                           SELECT r.source_workflow_run_id
+                           FROM manuscript_revisions AS r
+                           WHERE r.manuscript_chapter_id = c.manuscript_chapter_id
+                             AND r.revision = c.latest_revision
+                       ) AS latest_source_workflow_run_id
+                FROM manuscript_chapters AS c
+                WHERE c.novel_id = ?
+                ORDER BY c.chapter_number ASC
                 LIMIT ? OFFSET ?
                 """,
                 (novel_id, limit, offset),

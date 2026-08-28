@@ -10,6 +10,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.novels.schemas import (
+    BookBriefUpdate,
     NovelProjectCreate,
     NovelProjectUpdate,
     StoryBibleUpdate,
@@ -345,6 +346,101 @@ class NovelProjectStorageTests(unittest.TestCase):
             )
 
 
+class NovelBookBriefServiceTests(unittest.TestCase):
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.storage = NovelProjectStorage(
+            str(Path(self.temp.name) / "book-brief.db")
+        )
+        self.service = NovelProjectService(self.storage)
+        self.project = self.service.create_project(
+            NovelProjectCreate(
+                user_id="brief-user",
+                title="暂定名",
+                genre="悬疑",
+                premise="失忆记者追查一座不存在的车站。",
+                target_word_count=120000,
+                metadata={
+                    "workspace": "preserved",
+                    "book_brief": {
+                        "future_field": "preserved",
+                    },
+                },
+            )
+        )
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def test_book_brief_is_typed_project_view(self) -> None:
+        brief = self.service.get_book_brief(
+            self.project.novel_id
+        )
+        self.assertEqual(brief.project_revision, 1)
+        self.assertEqual(brief.target_word_count, 120000)
+        self.assertTrue(brief.is_ready_for_outline)
+        self.assertEqual(brief.blocking_fields, [])
+        self.assertIn("audience", brief.advisory_fields)
+        self.assertIsNone(brief.estimated_chapter_count)
+
+    def test_book_brief_update_is_atomic_and_marks_plan_stale(self) -> None:
+        updated = self.service.update_book_brief(
+            self.project.novel_id,
+            BookBriefUpdate(
+                expected_project_revision=1,
+                title="末班车不存在",
+                audience="成年悬疑读者",
+                tones=["冷峻", "克制", "冷峻"],
+                pov_strategy="第三人称限知，跟随记者",
+                chapter_target_word_count=3000,
+                ending_constraint="真相闭合，但保留情感余味",
+                additional_requirements=[
+                    "谜底必须能从前文线索推出",
+                ],
+            ),
+        )
+
+        self.assertEqual(updated.project_revision, 2)
+        self.assertEqual(updated.title, "末班车不存在")
+        self.assertEqual(updated.tones, ["冷峻", "克制"])
+        self.assertEqual(updated.estimated_chapter_count, 40)
+        stored = self.service.get_project(self.project.novel_id)
+        self.assertEqual(stored.metadata["workspace"], "preserved")
+        self.assertEqual(
+            stored.metadata["book_brief"]["future_field"],
+            "preserved",
+        )
+        self.assertEqual(
+            stored.metadata["book_brief"]["schema_version"],
+            1,
+        )
+
+        bible = self.service.get_story_bible(self.project.novel_id)
+        plan = self.service.get_novel_plan(self.project.novel_id)
+        self.assertEqual(bible.revision, 1)
+        self.assertEqual(plan.revision, 1)
+        self.assertEqual(plan.source_project_revision, 1)
+        self.assertTrue(plan.is_stale)
+
+    def test_book_brief_update_rejects_stale_project_revision(self) -> None:
+        self.service.update_book_brief(
+            self.project.novel_id,
+            BookBriefUpdate(
+                expected_project_revision=1,
+                audience="第一批读者",
+            ),
+        )
+        with self.assertRaises(NovelRevisionConflictError):
+            self.service.update_book_brief(
+                self.project.novel_id,
+                BookBriefUpdate(
+                    expected_project_revision=1,
+                    audience="过期覆盖",
+                ),
+            )
+
+
 class NovelProjectApiTests(unittest.TestCase):
 
     def setUp(self) -> None:
@@ -437,6 +533,55 @@ class NovelProjectApiTests(unittest.TestCase):
         )
         self.assertEqual(stale.status_code, 409)
 
+    def test_api_get_and_update_book_brief(self) -> None:
+        project = self.client.post(
+            "/api/v1/novels",
+            json={
+                "user_id": "api-user",
+                "title": "无名站",
+                "premise": "记者寻找地图上不存在的车站。",
+                "target_word_count": 90000,
+            },
+        ).json()["data"]
+        novel_id = project["novel_id"]
+
+        loaded = self.client.get(
+            f"/api/v1/novels/{novel_id}/book-brief"
+        )
+        self.assertEqual(loaded.status_code, 200)
+        self.assertTrue(
+            loaded.json()["data"]["is_ready_for_outline"]
+        )
+
+        updated = self.client.patch(
+            f"/api/v1/novels/{novel_id}/book-brief",
+            json={
+                "expected_project_revision": 1,
+                "genre": "悬疑",
+                "audience": "成年读者",
+                "chapter_target_word_count": 3000,
+            },
+        )
+        self.assertEqual(updated.status_code, 200)
+        data = updated.json()["data"]
+        self.assertEqual(data["project_revision"], 2)
+        self.assertEqual(data["estimated_chapter_count"], 30)
+
+        stale = self.client.patch(
+            f"/api/v1/novels/{novel_id}/book-brief",
+            json={
+                "expected_project_revision": 1,
+                "audience": "过期请求",
+            },
+        )
+        self.assertEqual(stale.status_code, 409)
+
+        empty = self.client.patch(
+            f"/api/v1/novels/{novel_id}/book-brief",
+            json={"expected_project_revision": 2},
+        )
+        self.assertEqual(empty.status_code, 422)
+
 
 class NovelProjectOpenApiTests(unittest.TestCase):
 
@@ -450,6 +595,10 @@ class NovelProjectOpenApiTests(unittest.TestCase):
             (
                 "/api/v1/novels/{novel_id}"
                 "/story-bible"
+            ),
+            (
+                "/api/v1/novels/{novel_id}"
+                "/book-brief"
             ),
             (
                 "/api/v1/novels/{novel_id}"

@@ -44,6 +44,13 @@ test("planning payload rejects zero fixed coordinates before the API call", () =
 });
 
 test("planner generation preserves fixed coordinates", () => {
+  const novelPlan = plannerGeneratePayload(
+    "novel_plan",
+    {},
+    "生成长篇大纲",
+  );
+  assert.equal(novelPlan.max_tokens, 4500);
+
   const arc = plannerGeneratePayload(
     "story_arc",
     { volume_number: 2, arc_number: 5 },
@@ -52,6 +59,7 @@ test("planner generation preserves fixed coordinates", () => {
   assert.equal(arc.volume_number, 2);
   assert.equal(arc.arc_number, 5);
   assert.equal(arc.reasoning_effort, "medium");
+  assert.equal(arc.max_tokens, 3200);
 
   const chapter = plannerGeneratePayload(
     "chapter_plan",
@@ -60,6 +68,7 @@ test("planner generation preserves fixed coordinates", () => {
   );
   assert.equal(chapter.arc_id, "arc-2");
   assert.equal(chapter.chapter_number, 9);
+  assert.equal(chapter.max_tokens, 3000);
 });
 
 test("planner acceptance reuses candidate coordinates and source revisions", () => {

@@ -9,6 +9,7 @@ from pydantic import (
     ConfigDict,
     Field,
     field_validator,
+    model_validator,
 )
 
 
@@ -126,6 +127,113 @@ class NovelProject(BaseModel):
     updated_at: str
 
 
+class BookBriefUpdate(BaseModel):
+    """Author-owned intent fields projected onto Novel Project."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    expected_project_revision: int = Field(ge=1)
+    title: str | None = Field(default=None, min_length=1, max_length=256)
+    genre: str | None = Field(default=None, max_length=128)
+    premise: str | None = Field(default=None, max_length=8000)
+    language: str | None = Field(default=None, min_length=1, max_length=32)
+    target_word_count: int | None = Field(
+        default=None,
+        ge=0,
+        le=100_000_000,
+    )
+    style_guide: dict[str, Any] | None = None
+    constraints: list[str] | None = None
+    audience: str | None = Field(default=None, max_length=1000)
+    tones: list[str] | None = Field(default=None, max_length=20)
+    pov_strategy: str | None = Field(default=None, max_length=2000)
+    chapter_target_word_count: int | None = Field(
+        default=None,
+        ge=0,
+        le=100_000,
+    )
+    ending_constraint: str | None = Field(default=None, max_length=4000)
+    additional_requirements: list[str] | None = Field(
+        default=None,
+        max_length=100,
+    )
+
+    @field_validator(
+        "constraints",
+        "tones",
+        "additional_requirements",
+    )
+    @classmethod
+    def normalize_string_lists(
+        cls,
+        values: list[str] | None,
+    ) -> list[str] | None:
+        if values is None:
+            return None
+
+        result: list[str] = []
+        seen: set[str] = set()
+        for value in values:
+            cleaned = " ".join(str(value or "").split())
+            if not cleaned:
+                raise ValueError("list values must not be blank")
+            if len(cleaned) > 2000:
+                raise ValueError(
+                    "list value must not exceed 2000 characters"
+                )
+            normalized = unicodedata.normalize(
+                "NFKC",
+                cleaned,
+            ).casefold()
+            if normalized in seen:
+                continue
+            seen.add(normalized)
+            result.append(cleaned)
+        return result
+
+    @model_validator(mode="after")
+    def require_changes(self) -> "BookBriefUpdate":
+        if self.model_fields_set == {"expected_project_revision"}:
+            raise ValueError("Book Brief update has no changes")
+        null_fields = sorted(
+            field
+            for field in self.model_fields_set
+            if field != "expected_project_revision"
+            and getattr(self, field) is None
+        )
+        if null_fields:
+            raise ValueError(
+                "Book Brief fields cannot be null: "
+                + ", ".join(null_fields)
+            )
+        return self
+
+
+class BookBrief(BaseModel):
+    """Strongly typed read model for the author's current intent."""
+
+    novel_id: str
+    project_revision: int
+    title: str
+    genre: str
+    premise: str
+    language: str
+    target_word_count: int
+    style_guide: dict[str, Any] = Field(default_factory=dict)
+    constraints: list[str] = Field(default_factory=list)
+    audience: str = ""
+    tones: list[str] = Field(default_factory=list)
+    pov_strategy: str = ""
+    chapter_target_word_count: int = 0
+    ending_constraint: str = ""
+    additional_requirements: list[str] = Field(default_factory=list)
+    estimated_chapter_count: int | None = Field(default=None, ge=1)
+    is_ready_for_outline: bool
+    blocking_fields: list[str] = Field(default_factory=list)
+    advisory_fields: list[str] = Field(default_factory=list)
+    updated_at: str
+
+
 class StoryBibleUpdate(BaseModel):
     expected_revision: int | None = Field(default=None, ge=1)
     world: dict[str, Any] | None = None
@@ -167,10 +275,20 @@ class StoryBibleEntityAlignRequest(BaseModel):
 
 
 class StoryBibleEntityBinding(BaseModel):
-    character_index: int = Field(ge=0)
+    entity_type: Literal["character", "location"] = "character"
+    character_index: int | None = Field(default=None, ge=0)
+    location_index: int | None = Field(default=None, ge=0)
     entity_id: str
     canonical_name: str
     action: StoryBibleEntityBindingAction
+
+    @model_validator(mode="after")
+    def validate_source_index(self) -> "StoryBibleEntityBinding":
+        if self.entity_type == "character" and self.character_index is None:
+            raise ValueError("character binding requires character_index")
+        if self.entity_type == "location" and self.location_index is None:
+            raise ValueError("location binding requires location_index")
+        return self
 
 
 class NovelEntityCreate(BaseModel):
@@ -554,6 +672,12 @@ class NovelProjectResponse(BaseModel):
     code: int = 0
     message: str = "success"
     data: NovelProject
+
+
+class BookBriefResponse(BaseModel):
+    code: int = 0
+    message: str = "success"
+    data: BookBrief
 
 
 class NovelEntityResponse(BaseModel):

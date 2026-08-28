@@ -13,6 +13,7 @@ from app.release_engineering.service import (
     ReleaseEngineeringService,
     ReleaseValidationError,
 )
+from app.schema_version import CURRENT_SCHEMA_VERSION
 
 
 class ReleaseFixture:
@@ -87,8 +88,8 @@ class ReleaseFixture:
                     "release_version": "1.2.3-alpha.4",
                     "schema": {
                         "minimum_runtime_version": 0,
-                        "current_version": 1,
-                        "maximum_runtime_version": 1,
+                        "current_version": CURRENT_SCHEMA_VERSION,
+                        "maximum_runtime_version": CURRENT_SCHEMA_VERSION,
                     },
                     "upgrade": [
                         {

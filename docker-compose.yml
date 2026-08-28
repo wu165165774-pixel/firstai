@@ -47,6 +47,7 @@ services:
       PLUGIN_ENABLED_JSON: "${PLUGIN_ENABLED_JSON:-[]}"
       PLUGIN_EXECUTION_ENABLED: "${PLUGIN_EXECUTION_ENABLED:-false}"
       PLUGIN_PERMISSION_GRANTS_JSON: "${PLUGIN_PERMISSION_GRANTS_JSON:-{}}"
+      NOVELFORGE_BLUEPRINT_DB_PATH: "${NOVELFORGE_BLUEPRINT_DB_PATH:-/app/data/blueprint_runs.db}"
       FAISS_INDEX_DIR: /app/data/vector_db
 
     ports:
@@ -75,6 +76,7 @@ services:
     environment:
       NVIDIA_VISIBLE_DEVICES: all
       NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      OLLAMA_CONTEXT_LENGTH: "16384"
 
     deploy:
       resources:

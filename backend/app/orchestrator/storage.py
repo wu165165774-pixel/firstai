@@ -147,6 +147,29 @@ class NovelOrchestrationStorage:
 
     @staticmethod
     def _summary_from_row(row: sqlite3.Row) -> NovelOrchestrationSummary:
+        metadata = _json_load(row["metadata_json"], {})
+        metadata = metadata if isinstance(metadata, dict) else {}
+        workflow = _json_load(row["workflow_policy_json"], {})
+        workflow = workflow if isinstance(workflow, dict) else {}
+        last_authorization_revision = int(
+            workflow.get("authorization_revision") or 0
+        )
+        audit = metadata.get("authorization_audit", [])
+        if isinstance(audit, list):
+            for item in audit:
+                if not isinstance(item, dict):
+                    continue
+                for key in (
+                    "authorization_revision",
+                    "previous_authorization_revision",
+                ):
+                    try:
+                        last_authorization_revision = max(
+                            last_authorization_revision,
+                            int(item.get(key) or 0),
+                        )
+                    except (TypeError, ValueError):
+                        continue
         return NovelOrchestrationSummary(
             orchestration_id=row["orchestration_id"],
             novel_id=row["novel_id"],
@@ -164,6 +187,23 @@ class NovelOrchestrationStorage:
             created_at=row["created_at"],
             updated_at=row["updated_at"],
             completed_at=row["completed_at"],
+            production_mode=workflow.get("production_mode", "supervised"),
+            authorization_id=workflow.get("authorization_id"),
+            authorization_revision=(
+                int(workflow["authorization_revision"])
+                if workflow.get("authorization_revision") is not None
+                else None
+            ),
+            authorization_last_revision=(
+                last_authorization_revision
+                if last_authorization_revision > 0
+                else None
+            ),
+            quality_metrics=(
+                metadata.get("quality_metrics", {})
+                if isinstance(metadata.get("quality_metrics", {}), dict)
+                else {}
+            ),
         )
 
     @staticmethod
@@ -499,6 +539,55 @@ class NovelOrchestrationStorage:
             ).fetchall()
         return [self._summary_from_row(row) for row in rows]
 
+    def record_recovery_action(
+        self,
+        novel_id: str,
+        orchestration_id: str,
+        *,
+        expected_revision: int,
+        action: str,
+        assessment_revision: int,
+        assessment_status: str,
+        recommended_action: str,
+        payload: dict[str, Any] | None = None,
+    ) -> NovelOrchestrationDetail:
+        """Append an auditable recovery decision after a state transition."""
+
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = self._row(conn, novel_id, orchestration_id)
+            self._assert_revision(row, expected_revision)
+            sequence = row["current_sequence_no"]
+            now = _utc_now()
+            audit_payload = {
+                "action": action,
+                "assessment_revision": assessment_revision,
+                "assessment_status": assessment_status,
+                "recommended_action": recommended_action,
+                "post_action_revision": expected_revision + 1,
+                **(payload or {}),
+            }
+            conn.execute(
+                """
+                UPDATE novel_orchestrations
+                SET revision = revision + 1,
+                    updated_at = ?
+                WHERE orchestration_id = ?
+                """,
+                (now, orchestration_id),
+            )
+            self._insert_event(
+                conn,
+                orchestration_id,
+                "orchestration_recovery_action",
+                chapter_sequence_no=(int(sequence) if sequence else None),
+                payload=audit_payload,
+            )
+            updated = self._row(conn, novel_id, orchestration_id)
+            detail = self._detail_from_conn(conn, updated)
+            conn.commit()
+        return detail
+
     def attach_workflow(
         self,
         novel_id: str,
@@ -577,6 +666,7 @@ class NovelOrchestrationStorage:
         expected_revision: int,
         manuscript_chapter_id: str,
         candidate_revision: int,
+        workflow_metrics: dict[str, Any] | None = None,
     ) -> NovelOrchestrationDetail:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -588,6 +678,56 @@ class NovelOrchestrationStorage:
                     "Completed orchestration has no current chapter."
                 )
             now = _utc_now()
+            metadata = _json_load(row["metadata_json"], {})
+            if not isinstance(metadata, dict):
+                metadata = {}
+            if workflow_metrics:
+                quality_metrics = metadata.get("quality_metrics", {})
+                if not isinstance(quality_metrics, dict):
+                    quality_metrics = {}
+                numeric_fields = (
+                    "workflow_runs",
+                    "critic_calls",
+                    "critic_failed_calls",
+                    "critic_prompt_tokens",
+                    "critic_completion_tokens",
+                    "critic_total_tokens",
+                    "critic_latency_ms",
+                    "critic_estimated_cost",
+                )
+                for field in numeric_fields:
+                    current = quality_metrics.get(field, 0)
+                    try:
+                        current_value = float(current or 0)
+                    except (TypeError, ValueError):
+                        current_value = 0.0
+                    increment = workflow_metrics.get(field, 0)
+                    try:
+                        increment_value = float(increment or 0)
+                    except (TypeError, ValueError):
+                        increment_value = 0.0
+                    quality_metrics[field] = (
+                        int(current_value + increment_value)
+                        if field != "critic_latency_ms"
+                        and field != "critic_estimated_cost"
+                        else round(current_value + increment_value, 4)
+                    )
+                quality_metrics.update(
+                    {
+                        "last_chapter_number": workflow_metrics.get(
+                            "chapter_number"
+                        ),
+                        "last_workflow_run_id": workflow_metrics.get(
+                            "workflow_run_id"
+                        ),
+                        "last_quality_vector": workflow_metrics.get(
+                            "quality_vector"
+                        ),
+                        "last_decision": workflow_metrics.get("decision"),
+                        "currency": workflow_metrics.get("currency", "USD"),
+                    }
+                )
+                metadata["quality_metrics"] = quality_metrics
             conn.execute(
                 """
                 UPDATE novel_orchestration_steps
@@ -611,11 +751,12 @@ class NovelOrchestrationStorage:
                 UPDATE novel_orchestrations
                 SET status = 'waiting_for_acceptance',
                     revision = revision + 1,
+                    metadata_json = ?,
                     error = NULL,
                     updated_at = ?
                 WHERE orchestration_id = ?
                 """,
-                (now, orchestration_id),
+                (_json_dump(metadata), now, orchestration_id),
             )
             self._insert_event(
                 conn,
@@ -625,6 +766,7 @@ class NovelOrchestrationStorage:
                 payload={
                     "manuscript_chapter_id": manuscript_chapter_id,
                     "candidate_revision": candidate_revision,
+                    "quality_metrics": workflow_metrics or {},
                 },
             )
             updated = self._row(conn, novel_id, orchestration_id)
@@ -685,6 +827,8 @@ class NovelOrchestrationStorage:
         *,
         expected_revision: int,
         accepted_revision: int,
+        acceptance_event_type: str = "chapter_accepted",
+        acceptance_payload: dict[str, Any] | None = None,
     ) -> NovelOrchestrationDetail:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -696,6 +840,15 @@ class NovelOrchestrationStorage:
                     "Completed orchestration has no current chapter."
                 )
             now = _utc_now()
+            metadata = _json_load(row["metadata_json"], {})
+            if not isinstance(metadata, dict):
+                metadata = {}
+            if acceptance_payload:
+                audit = metadata.get("authorization_audit", [])
+                if not isinstance(audit, list):
+                    audit = []
+                audit.append(dict(acceptance_payload))
+                metadata["authorization_audit"] = audit[-100:]
             conn.execute(
                 """
                 UPDATE novel_orchestration_steps
@@ -734,6 +887,7 @@ class NovelOrchestrationStorage:
                     revision = revision + 1,
                     current_sequence_no = ?,
                     accepted_chapters = ?,
+                    metadata_json = ?,
                     error = NULL,
                     updated_at = ?,
                     completed_at = ?
@@ -743,6 +897,7 @@ class NovelOrchestrationStorage:
                     status,
                     next_sequence,
                     accepted_count,
+                    _json_dump(metadata),
                     now,
                     now if status == "completed" else None,
                     orchestration_id,
@@ -751,11 +906,12 @@ class NovelOrchestrationStorage:
             self._insert_event(
                 conn,
                 orchestration_id,
-                "chapter_accepted",
+                acceptance_event_type,
                 chapter_sequence_no=int(sequence),
                 payload={
                     "accepted_revision": accepted_revision,
                     "next_sequence_no": next_sequence,
+                    **(acceptance_payload or {}),
                 },
             )
             if status == "completed":
@@ -765,6 +921,258 @@ class NovelOrchestrationStorage:
                     "orchestration_completed",
                     payload={"accepted_chapters": accepted_count},
                 )
+            updated = self._row(conn, novel_id, orchestration_id)
+            detail = self._detail_from_conn(conn, updated)
+            conn.commit()
+        return detail
+
+    def record_auto_acceptance_blocked(
+        self,
+        novel_id: str,
+        orchestration_id: str,
+        *,
+        expected_revision: int,
+        blockers: list[str],
+        evidence: dict[str, Any] | None = None,
+    ) -> NovelOrchestrationDetail:
+        """Persist a fail-closed auto-accept decision without accepting content."""
+
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = self._row(conn, novel_id, orchestration_id)
+            self._assert_revision(row, expected_revision)
+            now = _utc_now()
+            metadata = _json_load(row["metadata_json"], {})
+            if not isinstance(metadata, dict):
+                metadata = {}
+            audit = metadata.get("authorization_audit", [])
+            if not isinstance(audit, list):
+                audit = []
+            record = {
+                "decision": "blocked",
+                "blockers": list(dict.fromkeys(str(item) for item in blockers)),
+                "evidence": evidence or {},
+                "created_at": now,
+            }
+            audit.append(record)
+            metadata["authorization_audit"] = audit[-100:]
+            conn.execute(
+                """
+                UPDATE novel_orchestrations
+                SET revision = revision + 1,
+                    metadata_json = ?,
+                    updated_at = ?
+                WHERE orchestration_id = ?
+                """,
+                (_json_dump(metadata), now, orchestration_id),
+            )
+            sequence = row["current_sequence_no"]
+            self._insert_event(
+                conn,
+                orchestration_id,
+                "auto_acceptance_blocked",
+                chapter_sequence_no=(int(sequence) if sequence else None),
+                payload=record,
+            )
+            updated = self._row(conn, novel_id, orchestration_id)
+            detail = self._detail_from_conn(conn, updated)
+            conn.commit()
+        return detail
+
+    def revoke_authorization(
+        self,
+        novel_id: str,
+        orchestration_id: str,
+        *,
+        expected_revision: int,
+        reason: str = "author_revoked",
+    ) -> NovelOrchestrationDetail:
+        """Disable future automatic acceptance without touching manuscript data."""
+
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = self._row(conn, novel_id, orchestration_id)
+            self._assert_revision(row, expected_revision)
+            policy = OrchestrationWorkflowPolicy.model_validate(
+                _json_load(row["workflow_policy_json"], {})
+            )
+            if policy.production_mode != "authorized_auto":
+                detail = self._detail_from_conn(conn, row)
+                conn.commit()
+                return detail
+            now = _utc_now()
+            metadata = _json_load(row["metadata_json"], {})
+            if not isinstance(metadata, dict):
+                metadata = {}
+            audit = metadata.get("authorization_audit", [])
+            if not isinstance(audit, list):
+                audit = []
+            record = {
+                "decision": "revoked",
+                "authorization_id": policy.authorization_id,
+                "authorization_revision": policy.authorization_revision,
+                "authorization_expires_at": (
+                    policy.authorization_expires_at.isoformat()
+                    if policy.authorization_expires_at is not None
+                    else None
+                ),
+                "reason": str(reason or "author_revoked")[:500],
+                "created_at": now,
+            }
+            audit.append(record)
+            metadata["authorization_audit"] = audit[-100:]
+            revoked_policy = policy.model_copy(
+                update={
+                    "production_mode": "supervised",
+                    "authorization_id": None,
+                    "authorization_revision": None,
+                    "authorization_expires_at": None,
+                }
+            )
+            conn.execute(
+                """
+                UPDATE novel_orchestrations
+                SET workflow_policy_json = ?,
+                    metadata_json = ?,
+                    revision = revision + 1,
+                    updated_at = ?
+                WHERE orchestration_id = ?
+                """,
+                (
+                    _json_dump(revoked_policy.model_dump(mode="json")),
+                    _json_dump(metadata),
+                    now,
+                    orchestration_id,
+                ),
+            )
+            self._insert_event(
+                conn,
+                orchestration_id,
+                "production_authorization_revoked",
+                chapter_sequence_no=row["current_sequence_no"],
+                payload=record,
+            )
+            updated = self._row(conn, novel_id, orchestration_id)
+            detail = self._detail_from_conn(conn, updated)
+            conn.commit()
+        return detail
+
+    def update_authorization(
+        self,
+        novel_id: str,
+        orchestration_id: str,
+        *,
+        expected_revision: int,
+        authorization_id: str,
+        authorization_revision: int,
+        authorization_expires_at: datetime,
+        reason: str = "author_updated",
+    ) -> NovelOrchestrationDetail:
+        """Grant or rotate automatic production authorization atomically."""
+
+        authorization_id = str(authorization_id or "").strip()
+        if not authorization_id:
+            raise NovelOrchestrationConflictError(
+                "authorization_id must not be empty."
+            )
+        if authorization_expires_at.tzinfo is None:
+            raise NovelOrchestrationConflictError(
+                "authorization_expires_at must include a timezone."
+            )
+        if authorization_expires_at <= datetime.now(timezone.utc):
+            raise NovelOrchestrationConflictError(
+                "authorization_expires_at must be in the future."
+            )
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = self._row(conn, novel_id, orchestration_id)
+            self._assert_revision(row, expected_revision)
+            if row["status"] == "completed":
+                raise NovelOrchestrationConflictError(
+                    "Completed orchestration cannot receive authorization."
+                )
+            policy = OrchestrationWorkflowPolicy.model_validate(
+                _json_load(row["workflow_policy_json"], {})
+            )
+            now = _utc_now()
+            metadata = _json_load(row["metadata_json"], {})
+            if not isinstance(metadata, dict):
+                metadata = {}
+            audit = metadata.get("authorization_audit", [])
+            if not isinstance(audit, list):
+                audit = []
+            highest_revision = int(policy.authorization_revision or 0)
+            for item in audit:
+                if not isinstance(item, dict):
+                    continue
+                for key in (
+                    "authorization_revision",
+                    "previous_authorization_revision",
+                ):
+                    try:
+                        highest_revision = max(
+                            highest_revision,
+                            int(item.get(key) or 0),
+                        )
+                    except (TypeError, ValueError):
+                        continue
+            if authorization_revision <= highest_revision:
+                raise NovelOrchestrationConflictError(
+                    "authorization_revision must strictly increase."
+                )
+            action = (
+                "updated"
+                if policy.production_mode == "authorized_auto"
+                else "granted"
+            )
+            record = {
+                "decision": action,
+                "previous_authorization_id": policy.authorization_id,
+                "previous_authorization_revision": policy.authorization_revision,
+                "previous_authorization_expires_at": (
+                    policy.authorization_expires_at.isoformat()
+                    if policy.authorization_expires_at is not None
+                    else None
+                ),
+                "authorization_id": authorization_id,
+                "authorization_revision": authorization_revision,
+                "authorization_expires_at": authorization_expires_at.isoformat(),
+                "reason": str(reason or "author_updated")[:500],
+                "created_at": now,
+            }
+            audit.append(record)
+            metadata["authorization_audit"] = audit[-100:]
+            updated_policy = policy.model_copy(
+                update={
+                    "production_mode": "authorized_auto",
+                    "authorization_id": authorization_id,
+                    "authorization_revision": authorization_revision,
+                    "authorization_expires_at": authorization_expires_at,
+                }
+            )
+            conn.execute(
+                """
+                UPDATE novel_orchestrations
+                SET workflow_policy_json = ?,
+                    metadata_json = ?,
+                    revision = revision + 1,
+                    updated_at = ?
+                WHERE orchestration_id = ?
+                """,
+                (
+                    _json_dump(updated_policy.model_dump(mode="json")),
+                    _json_dump(metadata),
+                    now,
+                    orchestration_id,
+                ),
+            )
+            self._insert_event(
+                conn,
+                orchestration_id,
+                f"production_authorization_{action}",
+                chapter_sequence_no=row["current_sequence_no"],
+                payload=record,
+            )
             updated = self._row(conn, novel_id, orchestration_id)
             detail = self._detail_from_conn(conn, updated)
             conn.commit()

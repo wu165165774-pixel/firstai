@@ -24,6 +24,7 @@ from app.schema_migrations.service import (
     SchemaMigrationError,
     SchemaMigrationService,
 )
+from app.schema_version import CURRENT_SCHEMA_VERSION
 from app.temporal_graph.storage import TemporalGraphStorage
 from app.version import APP_VERSION
 from app.workflows.async_queue import WorkflowAsyncQueue
@@ -148,15 +149,23 @@ class SchemaMigrationTests(unittest.TestCase):
             with sqlite3.connect(self.data_root / authority.filename) as conn:
                 self.assertEqual(
                     conn.execute("PRAGMA user_version").fetchone()[0],
-                    1,
+                    CURRENT_SCHEMA_VERSION,
                 )
-                row = conn.execute(
+                rows = conn.execute(
                     f"SELECT authority, version, application_version "
-                    f"FROM {self.service.LEDGER_TABLE}"
-                ).fetchone()
-                self.assertEqual(row[0], authority.key)
-                self.assertEqual(row[1], 1)
-                self.assertEqual(str(row[2]), APP_VERSION)
+                    f"FROM {self.service.LEDGER_TABLE} ORDER BY version"
+                ).fetchall()
+                self.assertEqual(
+                    [row[0] for row in rows],
+                    [authority.key] * CURRENT_SCHEMA_VERSION,
+                )
+                self.assertEqual(
+                    [row[1] for row in rows],
+                    list(range(1, CURRENT_SCHEMA_VERSION + 1)),
+                )
+                self.assertTrue(
+                    all(str(row[2]) == APP_VERSION for row in rows)
+                )
 
         second = self.service.upgrade(
             data_root=self.data_root,
@@ -168,6 +177,72 @@ class SchemaMigrationTests(unittest.TestCase):
             set(second.already_current),
             set(AUTHORITIES_BY_KEY),
         )
+
+    def test_upgrade_from_version_one_adds_story_state_contract(self) -> None:
+        for authority in AUTHORITIES_BY_KEY.values():
+            path = self.data_root / authority.filename
+            with sqlite3.connect(path) as conn:
+                conn.execute(
+                    f"""
+                    CREATE TABLE {self.service.LEDGER_TABLE} (
+                        authority TEXT NOT NULL,
+                        version INTEGER NOT NULL,
+                        name TEXT NOT NULL,
+                        checksum TEXT NOT NULL,
+                        applied_at TEXT NOT NULL,
+                        application_version TEXT NOT NULL,
+                        PRIMARY KEY(authority, version)
+                    )
+                    """
+                )
+                conn.execute(
+                    f"INSERT INTO {self.service.LEDGER_TABLE} "
+                    "(authority, version, name, checksum, applied_at, "
+                    "application_version) VALUES (?, 1, ?, ?, ?, ?)",
+                    (
+                        authority.key,
+                        self.service.MIGRATION_NAMES[1],
+                        self.service._checksum(authority.key, 1),
+                        "2026-08-24T00:00:00+00:00",
+                        APP_VERSION,
+                    ),
+                )
+                if authority.key == "novels":
+                    conn.execute(
+                        "DROP TABLE manuscript_story_state_projections"
+                    )
+                    conn.execute("DROP TABLE story_state_plans")
+                    conn.execute("DROP TABLE novel_state_snapshots")
+                    conn.execute("DROP TABLE chapter_state_deltas")
+                conn.execute("PRAGMA user_version = 1")
+
+        before = self.service.status(data_root=self.data_root)
+        self.assertEqual(
+            {item.state for item in before.authorities},
+            {"upgrade_required"},
+        )
+        upgraded = self.service.upgrade(
+            data_root=self.data_root,
+            backup_dir=self.backup_dir,
+            offline_confirmed=True,
+        )
+        self.assertEqual(set(upgraded.upgraded), set(AUTHORITIES_BY_KEY))
+        self.assertTrue(all(
+            item.state == "current" for item in upgraded.authorities
+        ))
+        with sqlite3.connect(self.data_root / "novels.db") as conn:
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+        self.assertTrue({
+            "chapter_state_deltas",
+            "novel_state_snapshots",
+            "manuscript_story_state_projections",
+            "story_state_plans",
+        } <= tables)
 
     def test_upgrade_bootstraps_historical_memory_columns(self) -> None:
         memory_path = self.data_root / "memory.db"
@@ -296,7 +371,9 @@ class SchemaMigrationTests(unittest.TestCase):
             self.service.verify(data_root=self.data_root)
 
         with sqlite3.connect(memory_path) as conn:
-            conn.execute("PRAGMA user_version = 2")
+            conn.execute(
+                f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION + 1}"
+            )
         with patch.dict(os.environ, self._runtime_environment(), clear=False):
             with self.assertRaisesRegex(
                 SchemaMigrationError,
@@ -341,7 +418,10 @@ class SchemaMigrationTests(unittest.TestCase):
                 ]
             )
         self.assertEqual(exit_code, 0)
-        self.assertEqual(json.loads(output.getvalue())["target_version"], 1)
+        self.assertEqual(
+            json.loads(output.getvalue())["target_version"],
+            CURRENT_SCHEMA_VERSION,
+        )
 
         output = io.StringIO()
         with redirect_stdout(output):

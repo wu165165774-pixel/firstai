@@ -4,8 +4,8 @@
   "release_version": "1.0.0",
   "schema": {
     "minimum_runtime_version": 0,
-    "current_version": 1,
-    "maximum_runtime_version": 1
+    "current_version": 6,
+    "maximum_runtime_version": 6
   },
   "upgrade": [
     {

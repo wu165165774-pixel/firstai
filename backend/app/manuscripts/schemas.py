@@ -6,6 +6,10 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.consistency.schemas import ConsistencyFactCandidate
 from app.fact_projection.schemas import FactProjectionSummary
+from app.story_state.schemas import (
+    ChapterStateDeltaProposal,
+    StoryStateProjectionJob,
+)
 
 
 ManuscriptSourceStage = Literal[
@@ -44,6 +48,7 @@ class ManuscriptChapter(BaseModel):
     chapter_plan_id: str
     revision: int
     latest_revision: int
+    latest_source_workflow_run_id: str | None = None
     accepted_revision: int | None = None
     accepted_at: str | None = None
     created_at: str
@@ -76,6 +81,7 @@ class ManuscriptRevision(BaseModel):
         default_factory=list,
         max_length=200,
     )
+    story_state_proposal: ChapterStateDeltaProposal | None = None
     is_accepted: bool = False
     created_at: str
 
@@ -105,6 +111,8 @@ class ManuscriptAcceptResult(BaseModel):
     accepted_revision: ManuscriptRevision
     changed: bool = True
     fact_projection: FactProjectionSummary | None = None
+    story_state_projection: StoryStateProjectionJob | None = None
+    story_state_projection_error: str = ""
 
 
 class ManuscriptChapterResponse(BaseModel):

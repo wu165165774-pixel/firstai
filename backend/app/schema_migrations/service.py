@@ -3,10 +3,10 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-from app.backup.service import BackupError, BackupService
 from app.schema_version import CURRENT_SCHEMA_VERSION, LEGACY_SCHEMA_VERSION
 from app.version import APP_VERSION
 
@@ -27,11 +27,24 @@ class SchemaMigrationService:
     LEGACY_VERSION = LEGACY_SCHEMA_VERSION
     LEDGER_TABLE = "novelforge_schema_migrations"
     MIGRATION_NAME = "baseline_explicit_schema_version"
+    MIGRATION_NAMES = {
+        1: MIGRATION_NAME,
+        2: "accepted_story_state_ledger",
+        3: "scene_revision_history",
+        4: "book_review_finding_ledger",
+        5: "book_revision_branches",
+        6: "book_revision_assessment_actions",
+    }
 
     @classmethod
-    def _checksum(cls, authority: str) -> str:
+    def _checksum(
+        cls,
+        authority: str,
+        version: int = 1,
+    ) -> str:
+        name = cls.MIGRATION_NAMES[version]
         value = (
-            f"{authority}:{cls.CURRENT_VERSION}:{cls.MIGRATION_NAME}"
+            f"{authority}:{version}:{name}"
         )
         return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
@@ -76,6 +89,7 @@ class SchemaMigrationService:
         authority: SchemaAuthority,
         *,
         full_integrity: bool,
+        schema_version: int | None = None,
     ) -> str | None:
         if full_integrity:
             integrity = [
@@ -94,7 +108,68 @@ class SchemaMigrationService:
                 "WHERE type='table' AND name NOT LIKE 'sqlite_%'"
             )
         }
-        for table, required_columns in authority.required_columns.items():
+        version_two_tables = {
+            "chapter_state_deltas",
+            "novel_state_snapshots",
+            "manuscript_story_state_projections",
+            "story_state_plans",
+        }
+        version_two_indexes = {
+            "idx_story_snapshot_current",
+            "idx_story_state_delta_replay",
+            "idx_story_state_projection_status",
+            "idx_story_state_plan_current",
+        }
+        version_three_tables = {
+            "workflow_scene_revisions",
+        }
+        version_three_indexes = {
+            "idx_workflow_scene_revisions_run",
+        }
+        version_four_tables = {
+            "book_review_findings",
+            "book_review_finding_events",
+        }
+        version_four_indexes = {
+            "idx_book_review_findings_snapshot",
+            "idx_book_review_finding_events",
+        }
+        version_five_tables = {"book_revision_branches"}
+        version_five_indexes = {"idx_book_revision_branches_novel"}
+        version_six_tables = {"book_revision_assessment_actions"}
+        version_six_indexes = {"idx_book_revision_assessment_actions"}
+        required_tables = authority.required_columns.items()
+        if authority.key == "novels" and schema_version is not None and schema_version < 2:
+            required_tables = (
+                (table, columns)
+                for table, columns in required_tables
+                if table not in version_two_tables
+            )
+        if authority.key == "workflow" and schema_version is not None and schema_version < 3:
+            required_tables = (
+                (table, columns)
+                for table, columns in required_tables
+                if table not in version_three_tables
+            )
+        if authority.key == "novels" and schema_version is not None and schema_version < 4:
+            required_tables = (
+                (table, columns)
+                for table, columns in required_tables
+                if table not in version_four_tables
+            )
+        if authority.key == "novels" and schema_version is not None and schema_version < 5:
+            required_tables = (
+                (table, columns)
+                for table, columns in required_tables
+                if table not in version_five_tables
+            )
+        if authority.key == "novels" and schema_version is not None and schema_version < 6:
+            required_tables = (
+                (table, columns)
+                for table, columns in required_tables
+                if table not in version_six_tables
+            )
+        for table, required_columns in required_tables:
             if table not in tables:
                 return f"missing_table:{table}"
             actual_columns = {
@@ -113,7 +188,18 @@ class SchemaMigrationService:
                 "WHERE type='index' AND name NOT LIKE 'sqlite_%'"
             )
         }
-        missing_indexes = sorted(authority.required_indexes - indexes)
+        required_indexes = authority.required_indexes
+        if authority.key == "novels" and schema_version is not None and schema_version < 2:
+            required_indexes = required_indexes - version_two_indexes
+        if authority.key == "workflow" and schema_version is not None and schema_version < 3:
+            required_indexes = required_indexes - version_three_indexes
+        if authority.key == "novels" and schema_version is not None and schema_version < 4:
+            required_indexes = required_indexes - version_four_indexes
+        if authority.key == "novels" and schema_version is not None and schema_version < 5:
+            required_indexes = required_indexes - version_five_indexes
+        if authority.key == "novels" and schema_version is not None and schema_version < 6:
+            required_indexes = required_indexes - version_six_indexes
+        missing_indexes = sorted(required_indexes - indexes)
         if missing_indexes:
             return f"missing_index:{missing_indexes[0]}"
         return None
@@ -146,13 +232,18 @@ class SchemaMigrationService:
         expected_versions = list(range(1, current_version + 1))
         if [int(row["version"]) for row in rows] != expected_versions:
             return "migration_ledger_sequence_invalid"
-        baseline = rows[0]
-        if (
-            str(baseline["authority"]) != authority.key
-            or str(baseline["name"]) != cls.MIGRATION_NAME
-            or str(baseline["checksum"]) != cls._checksum(authority.key)
-        ):
-            return "migration_ledger_checksum_mismatch"
+        for row in rows:
+            version = int(row["version"])
+            expected_name = cls.MIGRATION_NAMES.get(version)
+            if expected_name is None:
+                return "migration_ledger_version_unknown"
+            if (
+                str(row["authority"]) != authority.key
+                or str(row["name"]) != expected_name
+                or str(row["checksum"])
+                != cls._checksum(authority.key, version)
+            ):
+                return "migration_ledger_checksum_mismatch"
         return None
 
     def _authority_status(
@@ -174,7 +265,7 @@ class SchemaMigrationService:
                 detail="database_missing_or_invalid",
             )
         try:
-            with self._connect_readonly(path) as connection:
+            with closing(self._connect_readonly(path)) as connection:
                 current_version = int(
                     connection.execute("PRAGMA user_version").fetchone()[0]
                 )
@@ -182,6 +273,7 @@ class SchemaMigrationService:
                     connection,
                     authority,
                     full_integrity=full_integrity,
+                    schema_version=current_version,
                 )
                 ledger_error = self._ledger_error(
                     connection,
@@ -300,6 +392,200 @@ class SchemaMigrationService:
     ) -> None:
         _ = connection, authority
 
+    def _apply_version_2(
+        self,
+        connection: sqlite3.Connection,
+        authority: SchemaAuthority,
+    ) -> None:
+        if authority.key != "novels":
+            return
+        from app.story_state.storage import STORY_STATE_SCHEMA_SQL
+
+        for statement in STORY_STATE_SCHEMA_SQL.split(";"):
+            if statement.strip():
+                connection.execute(statement)
+        manuscript_columns = {
+            row["name"]
+            for row in connection.execute(
+                "PRAGMA table_info(manuscript_revisions)"
+            ).fetchall()
+        }
+        if (
+            manuscript_columns
+            and "story_state_proposal_json" not in manuscript_columns
+        ):
+            connection.execute(
+                "ALTER TABLE manuscript_revisions "
+                "ADD COLUMN story_state_proposal_json TEXT"
+            )
+
+    def _apply_version_3(
+        self,
+        connection: sqlite3.Connection,
+        authority: SchemaAuthority,
+    ) -> None:
+        if authority.key != "workflow":
+            return
+        connection.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS workflow_scene_revisions (
+                scene_revision_id TEXT NOT NULL,
+                run_id TEXT NOT NULL,
+                scene_id TEXT NOT NULL,
+                scene_order INTEGER NOT NULL,
+                chapter_plan_id TEXT NOT NULL,
+                chapter_plan_revision INTEGER NOT NULL,
+                chapter_number INTEGER NOT NULL,
+                source_digest TEXT NOT NULL,
+                retry_index INTEGER NOT NULL,
+                attempt_index INTEGER NOT NULL,
+                source_stage TEXT NOT NULL,
+                content TEXT NOT NULL DEFAULT '',
+                content_hash TEXT NOT NULL,
+                validation_valid INTEGER NOT NULL DEFAULT 0,
+                violation_codes_json TEXT NOT NULL DEFAULT '[]',
+                candidate_committed INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY(run_id, scene_revision_id),
+                UNIQUE(run_id, scene_id, retry_index),
+                FOREIGN KEY(run_id)
+                    REFERENCES workflow_runs(run_id)
+                    ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_workflow_scene_revisions_run
+            ON workflow_scene_revisions(run_id, scene_order, retry_index);
+            """
+        )
+
+    def _apply_version_4(
+        self,
+        connection: sqlite3.Connection,
+        authority: SchemaAuthority,
+    ) -> None:
+        if authority.key != "novels":
+            return
+        connection.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS book_review_findings (
+                finding_id TEXT PRIMARY KEY,
+                novel_id TEXT NOT NULL,
+                snapshot_token TEXT NOT NULL,
+                code TEXT NOT NULL,
+                path TEXT NOT NULL,
+                evidence_digest TEXT NOT NULL,
+                severity TEXT NOT NULL,
+                message TEXT NOT NULL,
+                observed_json TEXT,
+                expected_json TEXT,
+                blocking INTEGER NOT NULL DEFAULT 0,
+                handling_status TEXT NOT NULL DEFAULT 'open',
+                handling_revision INTEGER NOT NULL DEFAULT 0,
+                handling_note TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(novel_id)
+                    REFERENCES novel_projects(novel_id)
+                    ON DELETE CASCADE,
+                UNIQUE(novel_id, snapshot_token, code, path, evidence_digest)
+            );
+            CREATE INDEX IF NOT EXISTS idx_book_review_findings_snapshot
+            ON book_review_findings(novel_id, snapshot_token, updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS book_review_finding_events (
+                event_id TEXT PRIMARY KEY,
+                finding_id TEXT NOT NULL,
+                novel_id TEXT NOT NULL,
+                sequence_no INTEGER NOT NULL,
+                event_type TEXT NOT NULL,
+                from_status TEXT,
+                to_status TEXT NOT NULL,
+                expected_revision INTEGER NOT NULL,
+                payload_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(finding_id)
+                    REFERENCES book_review_findings(finding_id)
+                    ON DELETE CASCADE,
+                FOREIGN KEY(novel_id)
+                    REFERENCES novel_projects(novel_id)
+                    ON DELETE CASCADE,
+                UNIQUE(finding_id, sequence_no)
+            );
+            CREATE INDEX IF NOT EXISTS idx_book_review_finding_events
+            ON book_review_finding_events(novel_id, finding_id, sequence_no);
+            """
+        )
+
+    def _apply_version_5(
+        self,
+        connection: sqlite3.Connection,
+        authority: SchemaAuthority,
+    ) -> None:
+        if authority.key != "novels":
+            return
+        connection.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS book_revision_branches (
+                branch_id TEXT PRIMARY KEY,
+                novel_id TEXT NOT NULL,
+                branch_number INTEGER NOT NULL,
+                status TEXT NOT NULL DEFAULT 'planned',
+                title TEXT NOT NULL,
+                instruction TEXT NOT NULL DEFAULT '',
+                snapshot_token TEXT NOT NULL,
+                project_revision INTEGER NOT NULL,
+                story_bible_revision INTEGER NOT NULL,
+                novel_plan_revision INTEGER NOT NULL,
+                finding_ids_json TEXT NOT NULL,
+                findings_json TEXT NOT NULL,
+                source_chapters_json TEXT NOT NULL,
+                impact_json TEXT NOT NULL,
+                candidate_only INTEGER NOT NULL DEFAULT 1,
+                writes_performed INTEGER NOT NULL DEFAULT 0,
+                idempotency_key TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(novel_id)
+                    REFERENCES novel_projects(novel_id)
+                    ON DELETE CASCADE,
+                UNIQUE(novel_id, branch_number),
+                UNIQUE(novel_id, idempotency_key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_book_revision_branches_novel
+            ON book_revision_branches(novel_id, branch_number DESC);
+            """
+        )
+
+    def _apply_version_6(
+        self,
+        connection: sqlite3.Connection,
+        authority: SchemaAuthority,
+    ) -> None:
+        if authority.key != "novels":
+            return
+        connection.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS book_revision_assessment_actions (
+                action_id TEXT PRIMARY KEY,
+                novel_id TEXT NOT NULL,
+                branch_id TEXT NOT NULL,
+                action TEXT NOT NULL,
+                assessment_digest TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL,
+                status TEXT NOT NULL,
+                writes_performed INTEGER NOT NULL DEFAULT 0,
+                result_json TEXT NOT NULL DEFAULT '{}',
+                blockers_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                completed_at TEXT,
+                FOREIGN KEY(novel_id) REFERENCES novel_projects(novel_id) ON DELETE CASCADE,
+                FOREIGN KEY(branch_id) REFERENCES book_revision_branches(branch_id) ON DELETE CASCADE,
+                UNIQUE(branch_id, idempotency_key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_book_revision_assessment_actions
+            ON book_revision_assessment_actions(novel_id, branch_id, created_at DESC);
+            """
+        )
+
     def _upgrade_authority(
         self,
         authority: SchemaAuthority,
@@ -318,37 +604,47 @@ class SchemaMigrationService:
             if current_version == self.CURRENT_VERSION:
                 connection.rollback()
                 return False
-            if current_version != self.LEGACY_VERSION:
+            if current_version < self.LEGACY_VERSION or current_version < 0:
                 raise SchemaMigrationError(
                     f"Unsupported schema version: {authority.filename}"
                 )
-            connection.execute(
-                f"""
-                CREATE TABLE {self.LEDGER_TABLE} (
-                    authority TEXT NOT NULL,
-                    version INTEGER NOT NULL,
-                    name TEXT NOT NULL,
-                    checksum TEXT NOT NULL,
-                    applied_at TEXT NOT NULL,
-                    application_version TEXT NOT NULL,
-                    PRIMARY KEY(authority, version)
+            if current_version not in range(
+                self.LEGACY_VERSION,
+                self.CURRENT_VERSION,
+            ):
+                raise SchemaMigrationError(
+                    f"Unsupported schema version: {authority.filename}"
                 )
-                """
-            )
-            self._apply_version_1(connection, authority)
-            connection.execute(
-                f"INSERT INTO {self.LEDGER_TABLE} ("
-                "authority, version, name, checksum, applied_at, "
-                "application_version) VALUES (?, ?, ?, ?, ?, ?)",
-                (
-                    authority.key,
-                    self.CURRENT_VERSION,
-                    self.MIGRATION_NAME,
-                    self._checksum(authority.key),
-                    datetime.now(timezone.utc).isoformat(),
-                    APP_VERSION,
-                ),
-            )
+            if current_version == self.LEGACY_VERSION:
+                connection.execute(
+                    f"""
+                    CREATE TABLE {self.LEDGER_TABLE} (
+                        authority TEXT NOT NULL,
+                        version INTEGER NOT NULL,
+                        name TEXT NOT NULL,
+                        checksum TEXT NOT NULL,
+                        applied_at TEXT NOT NULL,
+                        application_version TEXT NOT NULL,
+                        PRIMARY KEY(authority, version)
+                    )
+                    """
+                )
+            for version in range(current_version + 1, self.CURRENT_VERSION + 1):
+                apply = getattr(self, f"_apply_version_{version}")
+                apply(connection, authority)
+                connection.execute(
+                    f"INSERT INTO {self.LEDGER_TABLE} ("
+                    "authority, version, name, checksum, applied_at, "
+                    "application_version) VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        authority.key,
+                        version,
+                        self.MIGRATION_NAMES[version],
+                        self._checksum(authority.key, version),
+                        datetime.now(timezone.utc).isoformat(),
+                        APP_VERSION,
+                    ),
+                )
             connection.execute(
                 f"PRAGMA user_version = {self.CURRENT_VERSION}"
             )
@@ -381,6 +677,8 @@ class SchemaMigrationService:
             )
         root = self._safe_root(data_root)
         assert root is not None
+        from app.backup.service import BackupError, BackupService
+
         try:
             backup = BackupService().verify(backup_dir)
         except BackupError as exc:
@@ -482,7 +780,7 @@ class SchemaMigrationService:
                 continue
             self._ensure_database_file(path, authority.filename)
             try:
-                with self._connect_readonly(path) as connection:
+                with closing(self._connect_readonly(path)) as connection:
                     version = int(
                         connection.execute(
                             "PRAGMA user_version"

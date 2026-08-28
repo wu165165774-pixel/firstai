@@ -158,6 +158,8 @@ class ManuscriptFixture:
         approved: bool = True,
         novel_id: str | None = None,
         candidate_facts: list[dict] | None = None,
+        request_metadata: dict | None = None,
+        result_metadata: dict | None = None,
     ) -> str:
         chapter = chapter or self.chapter_one
         contents = contents or ["第一版正文。", "修订后的正文。"]
@@ -169,6 +171,7 @@ class ManuscriptFixture:
             chapter_plan_revision=chapter.revision,
             use_memory=False,
             auto_rewrite=False,
+            metadata=request_metadata or {},
         )
         created = self.workflow_storage.create_run(request)
         workflow_steps = [
@@ -218,6 +221,7 @@ class ManuscriptFixture:
                         self.project.novel_id
                     ).revision
                 ),
+                **(result_metadata or {}),
             },
         )
         self.workflow_storage.finalize_run(created["run_id"], result)
@@ -270,6 +274,7 @@ class ManuscriptStorageTests(ManuscriptFixture, unittest.TestCase):
         self.assertEqual(imported.chapter.chapter_number, 1)
         self.assertEqual(imported.chapter.revision, 1)
         self.assertEqual(imported.chapter.latest_revision, 2)
+        self.assertEqual(imported.chapter.latest_source_workflow_run_id, run_id)
         self.assertIsNone(imported.chapter.accepted_revision)
         self.assertEqual(
             [item.source_stage for item in imported.imported_revisions],
@@ -287,6 +292,13 @@ class ManuscriptStorageTests(ManuscriptFixture, unittest.TestCase):
         )
         self.assertEqual(approved.source_novel_plan_revision, 2)
         self.assertEqual(approved.quality_scores["overall"], 91.0)
+        listed = self.manuscript_storage.list_chapters(self.project.novel_id)
+        self.assertEqual(listed[0].latest_source_workflow_run_id, run_id)
+        detail = self.manuscript_storage.get_chapter(
+            self.project.novel_id,
+            imported.chapter.manuscript_chapter_id,
+        )
+        self.assertEqual(detail.chapter.latest_source_workflow_run_id, run_id)
 
     def test_only_approved_revision_freezes_candidate_facts(self) -> None:
         fact = {
@@ -569,7 +581,7 @@ class ManuscriptStorageTests(ManuscriptFixture, unittest.TestCase):
         )
 
     def test_grounding_budget_preserves_accepted_continuity(self) -> None:
-        content = "权威连续性标记：旧堤已经决口。" + ("潮水上涨。" * 2000)
+        content = ("潮水上涨。" * 2000) + "权威连续性标记：旧堤已经决口。"
         imported = self.import_run(
             self.create_workflow(contents=[content])
         )

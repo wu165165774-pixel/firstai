@@ -2,6 +2,7 @@ import asyncio
 import unittest
 
 from fastapi.testclient import TestClient
+from unittest.mock import patch
 
 from app.config.settings import settings
 from app.llm.base import BaseChatProvider
@@ -302,6 +303,81 @@ class ProviderCatalogApiTests(unittest.TestCase):
         operation = app.openapi()["paths"]["/api/v1/providers"]["get"]
         parameter_names = {item["name"] for item in operation["parameters"]}
         self.assertEqual(parameter_names, {"probe", "timeout_ms"})
+        test_operation = app.openapi()["paths"]["/api/v1/providers/test"]["post"]
+        self.assertIn("ProviderTestRequest", str(test_operation))
+
+    def test_ephemeral_openai_compatible_probe_does_not_echo_secret(self) -> None:
+        class FakeCompletions:
+            async def create(self, **kwargs):
+                self.kwargs = kwargs
+                return type(
+                    "Response",
+                    (),
+                    {"model": kwargs["model"]},
+                )()
+
+        class FakeClient:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+                self.chat = type(
+                    "Chat",
+                    (),
+                    {"completions": FakeCompletions()},
+                )()
+
+        with patch("app.api.v1.providers.AsyncOpenAI", FakeClient):
+            response = TestClient(app).post(
+                "/api/v1/providers/test",
+                json={
+                    "protocol": "openai_compatible",
+                    "base_url": "https://provider.example.test/v1",
+                    "api_key": "ephemeral-secret",
+                    "model": "writer-test",
+                    "timeout_ms": 2000,
+                },
+            )
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()["data"]
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["model"], "writer-test")
+        self.assertNotIn("ephemeral-secret", str(response.json()))
+
+    def test_ephemeral_probe_reports_provider_errors_without_secret(self) -> None:
+        class FailingClient:
+            def __init__(self, **kwargs):
+                self.chat = type(
+                    "Chat",
+                    (),
+                    {
+                        "completions": type(
+                            "Completions",
+                            (),
+                            {
+                                "create": self._create,
+                            },
+                        )(),
+                    },
+                )
+
+            async def _create(self, **kwargs):
+                raise RuntimeError("invalid api key: ephemeral-secret")
+
+        with patch("app.api.v1.providers.AsyncOpenAI", FailingClient):
+            response = TestClient(app).post(
+                "/api/v1/providers/test",
+                json={
+                    "protocol": "openai_compatible",
+                    "base_url": "https://provider.example.test/v1",
+                    "api_key": "ephemeral-secret",
+                    "model": "writer-test",
+                },
+            )
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()["data"]
+        self.assertFalse(payload["ok"])
+        self.assertNotIn("ephemeral-secret", str(response.json()))
 
 
 if __name__ == "__main__":

@@ -264,14 +264,45 @@ class ConsistencyEngine:
         active_ids = list(dict.fromkeys(payload.active_entity_ids))
         if payload.pov_character_id and payload.pov_character_id not in active_ids:
             active_ids.append(payload.pov_character_id)
-        entities = (
-            [self.novel_service.get_entity(novel_id, item) for item in active_ids]
-            if active_ids
-            else self.novel_service.list_entities(
+        unresolved_entity_ids: list[str] = []
+        if active_ids:
+            entities = []
+            for entity_id in active_ids:
+                try:
+                    entities.append(
+                        self.novel_service.get_entity(
+                            novel_id,
+                            entity_id,
+                        )
+                    )
+                except NovelProjectNotFoundError:
+                    unresolved_entity_ids.append(entity_id)
+        else:
+            entities = self.novel_service.list_entities(
                 novel_id,
                 limit=self.CONSTRAINT_SCAN_LIMIT,
             )
-        )
+
+        for entity_id in unresolved_entity_ids:
+            constraints.append(
+                ConsistencyConstraint(
+                    constraint_id=f"entity:unresolved:{entity_id}",
+                    category="identity",
+                    severity="critical",
+                    statement=(
+                        "章节规划引用了未注册的规范实体"
+                        f"“{entity_id}”；不得把该占位 ID 当作已确认设定。"
+                        "请补齐 Story Bible 实体并重新对齐规划链。"
+                    ),
+                    entity_ids=[entity_id],
+                    source=ConsistencySource(
+                        source_type="story_bible",
+                        source_id=novel_id,
+                        revision=bible.revision,
+                        excerpt=f"unresolved_entity_id={entity_id}",
+                    ),
+                )
+            )
         for entity in entities[: self.CONSTRAINT_SCAN_LIMIT]:
             aliases = "、".join(entity.aliases)
             statement = (
@@ -1054,6 +1085,7 @@ class ConsistencyEngine:
                         fact,
                         conflict_type="unsupported_evidence",
                         severity="major",
+                        blocking=False,
                         message="Candidate fact evidence is not present in the text.",
                         expected="A verbatim excerpt from the supplied content",
                         generated=fact.evidence,

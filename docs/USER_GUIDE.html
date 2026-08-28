@@ -1,0 +1,324 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>NovelForge v1.0 小说生成使用说明</title>
+  <style>
+    :root{--paper:#f6f2e9;--card:#fffdf8;--ink:#292722;--muted:#6f6a60;--line:#d8cdbc;--red:#a34835;--red2:#713025;--green:#416b54;--amber:#966522;--blue:#3f6678;--shadow:0 18px 54px rgba(57,45,32,.11)}
+    *{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;color:var(--ink);background:radial-gradient(circle at 85% 4%,rgba(163,72,53,.11),transparent 27rem),linear-gradient(90deg,rgba(80,65,44,.025) 1px,transparent 1px),var(--paper);background-size:auto,28px 28px,auto;font:15px/1.78 "Microsoft YaHei","PingFang SC",system-ui,sans-serif}
+    a{color:var(--red2);text-underline-offset:3px}code,pre{font-family:Consolas,"Cascadia Code",monospace}code{color:var(--red2);background:#eee5d7;padding:.12em .35em;border-radius:4px}pre{overflow:auto;margin:14px 0 0;padding:18px 20px;color:#e9e5da;background:#282a27;border:1px solid #41423c;border-radius:11px;font-size:12.5px;line-height:1.65;white-space:pre-wrap;word-break:break-word}button{font:inherit}
+    .layout{display:grid;grid-template-columns:280px minmax(0,920px);gap:48px;max-width:1260px;margin:0 auto;padding:30px}.side{position:sticky;top:22px;align-self:start;max-height:calc(100vh - 44px);overflow:auto;padding:23px 20px;color:#ddd6ca;background:#292b28;border-radius:16px;box-shadow:var(--shadow)}.brand{display:flex;align-items:center;gap:12px;padding-bottom:18px;border-bottom:1px solid rgba(255,255,255,.1)}.seal{display:grid;place-items:center;width:42px;height:42px;border:1px solid #b86750;color:#e2a08c;font:700 14px Georgia,serif}.brand strong,.brand small{display:block}.brand strong{color:#fff9ef;font:700 18px Georgia,"SimSun",serif}.brand small{margin-top:2px;color:#96968d;font-size:10px;letter-spacing:.14em}.side nav{display:grid;gap:2px;margin-top:18px}.side nav a{padding:7px 8px;color:#bdbab1;text-decoration:none;border-left:2px solid transparent;font-size:12px}.side nav a:hover{color:#fff;border-left-color:#b86750;background:rgba(255,255,255,.04)}.side-note{margin-top:20px;padding:13px;color:#aaa79e;background:rgba(255,255,255,.04);border-radius:10px;font-size:10px}
+    main{min-width:0}.cover{min-height:560px;display:grid;align-content:center;padding:clamp(38px,8vw,84px);background:linear-gradient(145deg,rgba(255,253,248,.96),rgba(240,231,216,.92));border:1px solid var(--line);border-radius:24px;box-shadow:var(--shadow)}.kicker{margin:0 0 14px;color:var(--red);font-size:11px;font-weight:800;letter-spacing:.2em;text-transform:uppercase}h1,h2,h3,h4{font-family:Georgia,"Songti SC","SimSun",serif;line-height:1.25}h1{max-width:690px;margin:0;font-size:clamp(40px,7vw,72px);letter-spacing:-.04em}h1 span{color:var(--red)}.lead{max-width:700px;margin:24px 0 0;color:var(--muted);font-size:18px}.version-strip,.cover-actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:32px}.version-strip span{padding:7px 11px;color:var(--red2);background:rgba(163,72,53,.08);border:1px solid rgba(163,72,53,.18);border-radius:999px;font-size:11px}.action{padding:10px 15px;border:1px solid var(--red);border-radius:7px;cursor:pointer;text-decoration:none}.action.primary{color:#fff;background:var(--red)}.action.secondary{color:var(--red2);background:transparent}
+    section{scroll-margin-top:26px;margin:58px 0 0}.section-head{display:grid;grid-template-columns:52px 1fr;gap:16px;align-items:start;padding-bottom:18px;border-bottom:1px solid var(--line)}.section-no{color:var(--red);font:700 13px Georgia,serif;letter-spacing:.12em}h2{margin:0;font-size:31px}h3{margin:28px 0 10px;font-size:20px}h4{margin:20px 0 7px;font-size:16px}p{margin:10px 0}.muted{color:var(--muted)}
+    .callout,.card{padding:20px 22px;background:rgba(255,253,248,.9);border:1px solid var(--line);border-radius:16px}.callout{margin:20px 0;border-left-width:5px}.callout strong{color:var(--red2)}.callout.good{border-left-color:var(--green)}.callout.warn{border-left-color:var(--amber)}.callout.danger{border-left-color:#a34339}.callout.info{border-left-color:var(--blue)}.grid-2,.grid-3{display:grid;gap:14px;margin-top:18px}.grid-2{grid-template-columns:repeat(2,minmax(0,1fr))}.grid-3{grid-template-columns:repeat(3,minmax(0,1fr))}.card h3,.card h4{margin-top:0}.stat{font:700 27px Georgia,serif;color:var(--red)}.tag{display:inline-block;margin-right:5px;padding:2px 7px;color:var(--green);background:rgba(65,107,84,.08);border-radius:999px;font-size:10px;font-weight:700}.required{color:#8d3026;background:rgba(163,72,53,.09)}
+    .flow{display:grid;grid-template-columns:repeat(5,1fr);gap:8px;margin:24px 0}.flow div{position:relative;min-height:96px;padding:14px 10px;background:#fffdf8;border:1px solid var(--line);border-radius:11px;text-align:center}.flow div:not(:last-child):after{content:"›";position:absolute;z-index:2;top:31px;right:-13px;width:18px;color:var(--red);background:var(--paper);font-size:23px}.flow b,.flow small{display:block}.flow b{color:var(--red2);font:700 12px Georgia,"SimSun",serif}.flow small{margin-top:7px;color:var(--muted);font-size:10px;line-height:1.5}
+    table{width:100%;margin:18px 0;border-collapse:collapse;background:rgba(255,253,248,.65);font-size:13px}th,td{padding:11px 12px;border:1px solid var(--line);text-align:left;vertical-align:top}th{color:var(--red2);background:#eee5d7;font-size:11px;letter-spacing:.04em}td ul{margin:0;padding-left:18px}ol.steps{counter-reset:item;padding:0;list-style:none}ol.steps>li{position:relative;margin:22px 0;padding:1px 0 18px 52px;border-bottom:1px dashed var(--line)}ol.steps>li:before{counter-increment:item;content:counter(item,decimal-leading-zero);position:absolute;left:0;top:0;display:grid;place-items:center;width:36px;height:36px;color:#fff;background:var(--red);border-radius:50%;font:700 11px Georgia,serif}ol.steps h3{margin:0 0 6px}ul.tight{padding-left:20px}ul.tight li{margin:5px 0}.path{word-break:break-all}.copy-row{display:flex;justify-content:flex-end;margin:-35px 8px 7px 0}.copy{position:relative;z-index:2;padding:4px 8px;color:#d3cbbb;background:transparent;border:1px solid #69695f;border-radius:5px;cursor:pointer;font-size:10px}details{margin:12px 0;background:rgba(255,253,248,.7);border:1px solid var(--line);border-radius:10px}summary{padding:12px 15px;cursor:pointer;color:var(--red2);font-weight:700}details>div{padding:0 16px 15px}.footer{margin:60px 0 20px;padding:25px 0;color:var(--muted);border-top:1px solid var(--line);font-size:11px}
+    @media(max-width:980px){.layout{grid-template-columns:1fr;padding:18px}.side{position:static;max-height:none}.side nav{grid-template-columns:repeat(2,minmax(0,1fr))}.flow{grid-template-columns:1fr}.flow div:not(:last-child):after{content:"↓";top:auto;right:50%;bottom:-19px}}@media(max-width:680px){.grid-2,.grid-3{grid-template-columns:1fr}.cover{min-height:auto;padding:32px 24px}.side nav{grid-template-columns:1fr}table{display:block;overflow-x:auto}}
+    @page{size:A4;margin:15mm 14mm 16mm}@media print{*{print-color-adjust:exact;-webkit-print-color-adjust:exact}body{background:#fff;font-size:10.5pt}.layout{display:block;max-width:none;padding:0}.side,.cover-actions,.copy-row{display:none!important}.cover{min-height:245mm;border:0;box-shadow:none;page-break-after:always}section{margin-top:12mm}section.major{page-break-before:always}h2,h3,h4{page-break-after:avoid}pre,table,.card,.callout,details{page-break-inside:avoid}.flow{grid-template-columns:repeat(5,1fr)}a{color:inherit}.footer{page-break-before:avoid}}
+  </style>
+</head>
+<body>
+  <div class="layout">
+    <aside class="side">
+      <div class="brand"><div class="seal">NF</div><div><strong>NovelForge</strong><small>USER GUIDE · V1.0</small></div></div>
+      <nav aria-label="目录">
+        <a href="#quick">01 · 先看这一页</a><a href="#start">02 · 启动与访问</a><a href="#inputs">03 · 必要输入</a><a href="#journey">04 · 完整生成流程</a><a href="#templates">05 · 输入模板</a><a href="#entities">06 · 实体对齐</a><a href="#output">07 · 文件保存位置</a><a href="#limits">08 · 限制与风险</a><a href="#errors">09 · 故障处理</a><a href="#backup">10 · 备份与日常运维</a><a href="#faq">11 · 常见问题</a>
+      </nav>
+      <div class="side-note">本页完全离线，不加载外部字体或脚本。点击封面的“打印 / 保存 PDF”，即可用浏览器生成 PDF。</div>
+    </aside>
+    <main>
+      <header class="cover">
+        <p class="kicker">Local-first long-form fiction studio</p>
+        <h1>NovelForge <span>v1.0</span><br>小说生成使用说明</h1>
+        <p class="lead">从第一次启动、提供故事输入，到规划、写作、审核、接受、事实回写与最终 ZIP 导出。本文同时说明数据实际保存位置，以及当前系统不能替你做什么。</p>
+        <div class="version-strip"><span>适用版本 1.0.0+</span><span>Windows PowerShell</span><span>本地 Ollama + Qwen</span><span>更新日期 2026-08-19</span></div>
+        <div class="cover-actions"><a class="action primary" href="http://localhost:18081">打开创作工作台</a><button class="action secondary" type="button" onclick="window.print()">打印 / 保存 PDF</button></div>
+      </header>
+
+      <section id="quick">
+        <div class="section-head"><span class="section-no">01</span><div><p class="kicker">Orientation</p><h2>先看这一页</h2></div></div>
+        <div class="callout good"><strong>一句话理解：</strong>NovelForge 不是“一键吐出整本小说”的聊天框，而是一条有人类确认门禁的生产线。AI 先生成规划候选，再逐章写作、审核；只有你显式接受的正文才成为正式稿并进入最终导出。</div>
+        <div class="flow" aria-label="权威规划链"><div><b>Novel Project</b><small>书名、类型、故事前提</small></div><div><b>Story Bible</b><small>世界、角色、地点、规则</small></div><div><b>Novel Plan</b><small>核心冲突、主线、分卷</small></div><div><b>Story Arc</b><small>某卷某条故事弧</small></div><div><b>Chapter Plan</b><small>逐章目标与场景节拍</small></div></div>
+        <div class="grid-3"><article class="card"><div class="stat">3</div><h3>次人工门禁</h3><p>接受规划候选、导入通过质量门的正文、接受正式正文。</p></article><article class="card"><div class="stat">1 章</div><h3>顺序生产</h3><p>全书任务按冻结的章节规划顺序推进，每章仍等待人工接受。</p></article><article class="card"><div class="stat">ZIP</div><h3>最终交付</h3><p>浏览器下载只包含当前规划和已接受正文的可校验压缩包。</p></article></div>
+        <h3>最短可用路线</h3>
+        <ol class="tight"><li>启动服务并确认两个 Qwen 模型已安装。</li><li>浏览器进入 <a href="http://localhost:18081">http://localhost:18081</a>，填写创作者 ID，点击“快速创作”。</li><li>填写主题与特色，审阅并确认 Story Bible 候选。</li><li>审阅并确认 Novel Plan 候选，再用自动规划向导生成 Story Arc 与 Chapter Plan。</li><li>在“章节生产”创建单章 Workflow，等待状态变为“已通过”。</li><li>导入正文，在“正文审核”中阅读并点击“接受此修订”。</li><li>点击右上角“导出小说”，从浏览器下载目录取得 ZIP。</li></ol>
+      </section>
+
+      <section id="start" class="major">
+        <div class="section-head"><span class="section-no">02</span><div><p class="kicker">Startup</p><h2>启动与首次访问</h2></div></div>
+        <h3>2.1 前提</h3>
+        <ul class="tight"><li>Docker Desktop 已启动，Docker 引擎可用。</li><li>NVIDIA 容器 GPU 可用；本项目已按 RTX 4070 SUPER 12 GB 环境验证。</li><li>命令在仓库根目录 <code>D:\AI\novel-ai</code> 执行。</li><li>本项目规定使用 <code>docker-compose</code>，不是 <code>docker compose</code>。</li></ul>
+        <h3>2.2 启动四个服务</h3>
+        <pre data-copy>Set-Location D:\AI\novel-ai
+
+docker-compose `
+  -f .\docker-compose.yml `
+  -f .\docker-compose.worker.yml `
+  up -d --build</pre><div class="copy-row"><button class="copy" type="button">复制</button></div>
+        <h3>2.3 首次安装模型</h3>
+        <p>模型保存在 Docker 的 <code>ollama_data</code> 命名卷中，不在仓库 <code>data</code> 目录内。先查看模型列表；缺少时再拉取：</p>
+        <pre data-copy>docker exec novelforge-ollama ollama list
+
+docker exec novelforge-ollama ollama pull qwen3:8b
+docker exec novelforge-ollama ollama pull qwen3-embedding:0.6b</pre><div class="copy-row"><button class="copy" type="button">复制</button></div>
+        <div class="callout info"><strong>两个模型的用途不同：</strong><code>qwen3:8b</code> 负责规划、写作、审核与改写；<code>qwen3-embedding:0.6b</code> 负责 Memory / External Knowledge 的向量检索和事实投影。缺少后者时，正文可能生成，但向量回写会失败或降级。</div>
+        <h3>2.4 检查状态并打开页面</h3>
+        <pre data-copy>docker-compose `
+  -f .\docker-compose.yml `
+  -f .\docker-compose.worker.yml `
+  ps</pre><div class="copy-row"><button class="copy" type="button">复制</button></div>
+        <table><thead><tr><th>用途</th><th>地址</th><th>正常表现</th></tr></thead><tbody>
+          <tr><td>创作工作台</td><td><a href="http://localhost:18081">http://localhost:18081</a></td><td>显示 NovelForge 页面与“本地引擎在线”</td></tr>
+          <tr><td>Backend API</td><td><a href="http://localhost:18080">http://localhost:18080</a></td><td>API 服务（根路径不一定是业务页面）</td></tr>
+          <tr><td>OpenAPI / Swagger</td><td><a href="http://localhost:18080/docs">http://localhost:18080/docs</a></td><td>高级操作与 API 调试页面</td></tr>
+          <tr><td>Ollama</td><td><a href="http://localhost:11434">http://localhost:11434</a></td><td>本地模型服务</td></tr>
+        </tbody></table>
+        <h3>2.5 登录方式</h3>
+        <p><span class="tag required">必填</span>默认开发模式下，在左下角“创作者 ID”填写稳定标识，例如 <code>author-chen</code>，访问令牌留空，点击“连接”。不同 ID 的项目互相隔离。</p>
+        <p>若运维启用了 <code>AUTH_ENABLED=true</code>，则必须填写分配的 Bearer token。后端身份以令牌绑定的 <code>user_id</code> 为准；令牌只保存在当前浏览器会话的 <code>sessionStorage</code>，关闭会话后清除。</p>
+      </section>
+
+      <section id="inputs" class="major">
+        <div class="section-head"><span class="section-no">03</span><div><p class="kicker">Inputs</p><h2>需要给 AI 哪些输入</h2></div></div>
+        <div class="callout warn"><strong>“接口允许为空”不等于“能生成好小说”。</strong>系统硬校验只要求少数字段，但真实长篇至少应提供主角、目标、阻力、代价、世界规则、地点和结局方向。信息越含糊，8B 本地模型越容易生成模板化内容或自创事实。</div>
+        <table><thead><tr><th>阶段</th><th>系统硬要求</th><th>为了质量强烈建议</th><th>输入位置</th></tr></thead><tbody>
+          <tr><td>身份</td><td><span class="tag required">必填</span>创作者 ID；鉴权开启时还要 token</td><td>长期使用同一个 ID</td><td>左侧底部</td></tr>
+          <tr><td>快速创作</td><td><span class="tag required">必填</span>主题、至少一条特色</td><td>类型、文风、目标字数；系统依次生成可编辑 Story Bible 与 Novel Plan 候选</td><td>顶部“快速创作”</td></tr>
+          <tr><td>创作项目</td><td><span class="tag required">必填</span>项目名称</td><td>作品类型；一句话故事前提（主角 + 冲突 + 代价）</td><td>项目库“＋”</td></tr>
+          <tr><td>Story Bible</td><td>JSON 结构合法</td><td>世界、角色、地点、组织、硬规则、主题、时间线</td><td>规划工作台 → 故事圣经</td></tr>
+          <tr><td>Novel Plan</td><td><span class="tag required">必填</span>Planner 指令</td><td>篇幅、结构、主线目标、结局方向、禁止事项</td><td>规划工作台 → 小说规划</td></tr>
+          <tr><td>Story Arc</td><td><span class="tag required">必填</span>卷号、弧号、Planner 指令</td><td>起止状态、核心冲突、转折、覆盖章节范围</td><td>规划工作台 → 故事弧 → 新建</td></tr>
+          <tr><td>Chapter Plan</td><td><span class="tag required">必填</span>Story Arc、章节号、Planner 指令</td><td>POV、章节目标、场景节拍、揭示、章末钩子、目标字数</td><td>规划工作台 → 章节规划 → 新建</td></tr>
+          <tr><td>章节 Workflow</td><td><span class="tag required">必填</span>fresh Chapter Plan、写作指令、Provider、Model</td><td>人称、语气、目标长度、必须出现/禁止出现的事实</td><td>章节生产 → 创建单章 Workflow</td></tr>
+          <tr><td>正式正文</td><td><span class="tag required">人工动作</span>导入 + 接受</td><td>阅读正文、评分、Review 摘要与候选事实后再接受</td><td>章节生产 / 正文审核</td></tr>
+        </tbody></table>
+        <h3>输入的三个原则</h3>
+        <div class="grid-3"><article class="card"><h4>具体</h4><p>不要只写“写得精彩”。写明谁、在哪里、想得到什么、受到什么阻力、结尾改变什么。</p></article><article class="card"><h4>一致</h4><p>角色规范名与别名、地点 ID、时间顺序必须前后一致。不要随意混用同一实体的中英文名。</p></article><article class="card"><h4>可验收</h4><p>写“结尾发现纸质维修记录”，不要只写“结尾要有悬念”。</p></article></div>
+      </section>
+
+      <section id="journey" class="major">
+        <div class="section-head"><span class="section-no">04</span><div><p class="kicker">End-to-end</p><h2>如何用这个工程生成小说</h2></div></div>
+        <ol class="steps">
+          <li><h3>从主题开始（推荐）</h3><p>点击顶部“快速创作”，填写小说主题和至少一条特色。系统自动建立项目，先生成 <code>persisted=false</code> 的 Story Bible 候选；你检查、编辑并确认后，系统自动创建/绑定角色实体，再生成 <code>persisted=false</code> 的 Novel Plan 候选。两个阶段都必须人工确认。</p></li>
+          <li><h3>或建立空白项目</h3><p>点击项目库旁的“＋”，填写项目名称、作品类型、故事前提。创建后系统自动建立 Story Bible 与 Novel Plan 的初始 revision。</p></li>
+          <li><h3>人工填写或修订 Story Bible</h3><p>快速创作会自动生成候选；也可以进入“规划工作台 → 故事圣经”手工修订。主题按每行一项输入；世界、角色、组织、地点、规则、时间线都是 JSON。保存后产生新 revision，并使下游旧规划 stale。</p></li>
+          <li><h3>对齐角色与关键地点</h3><p>快速创作确认 Story Bible 后会自动对齐角色实体。手工修订路线或关键地点仍可按第 06 节操作；地点 ID 需要单独注册，供 POV、场景和事实图谱严格校验。</p></li>
+          <li><h3>生成并接受 Novel Plan</h3><p>快速创作已经完成这一步；手工路线则选择“小说规划”，填写 Planner 指令，点击“生成候选”。检查右侧 <code>persisted = false</code>，阅读并可修改候选 JSON，最后点击“显式接受并持久化”。未接受时刷新页面会丢掉候选。</p></li>
+          <li><h3>自动准备 Story Arc 与 Chapter Plan（推荐）</h3><p>确认 Novel Plan 后点击顶部“自动规划”。设置卷号、弧号、起始章节、本轮章节数和目标字数。系统会先生成 Story Arc 候选；你接受后，再逐章生成 Chapter Plan。每一章仍需你检查并点击“接受并生成下一章”。全部完成后，可选择“仅进入章节生产”，或明确点击“进入并启动本轮生产”；后者只冻结刚接受的故事弧、章节范围和 revisions，并立即把第一章加入队列。</p></li>
+          <li><h3>手工生成 Story Arc 与 Chapter Plan</h3><p>也可以选择“故事弧 → 新建”或“章节规划 → 新建”，填写固定坐标和 Planner 指令，分别生成并接受。重点检查 POV、场景地点 ID、目标字数、场景节拍和章末钩子。</p></li>
+          <li><h3>创建章节写作 Workflow</h3><p>进入“章节生产”，点击“创建单章 Workflow”。选择 fresh Chapter Plan，写清指令；默认 <code>qwen_local</code> / <code>qwen3:8b</code>、最低总分 80、最大修订 2 轮、自动 Rewrite 开启。Worker 异步执行 Draft → Review → Rewrite → Re-review。</p></li>
+          <li><h3>等待完整质量门通过</h3><p>点击“同步数据”刷新。只有同时满足 <code>execution_status=succeeded</code>、<code>workflow_status=completed</code>、<code>quality_gate_passed=true</code> 的运行才显示“导入正文”。AI 评分是辅助门禁，不等同于人工文学评价。</p></li>
+          <li><h3>导入候选正文</h3><p>在运行列表点击“导入正文”。导入只创建不可变 Manuscript revision，仍不是正式连续性。</p></li>
+          <li><h3>人工阅读并接受</h3><p>进入“正文审核”，阅读正文、质量分、Review 摘要和候选事实；确认后点击“接受此修订”。此时才成为正式正文，并触发事实投影到 Memory、Vector 与 Temporal Graph。</p></li>
+          <li><h3>检查事实投影</h3><p>右侧“事实回写”应最终显示“已完成”。若部分失败，先核对错误，再点击“重试未完成投影”。</p></li>
+          <li><h3>继续下一章或启动全书任务</h3><p>先建立所有 Chapter Plan，再可点击“启动全书生产”；自动规划向导也可直接启动本轮范围。Workflow 完成后，在全书任务点击“同步进度”导入通过质量门的候选。人工接受正文后，系统自动推进并把下一章加入队列；若自动推进失败，回到章节生产页点击“推进”。任务仍可暂停、恢复和重试，正文绝不会自动接受。</p></li>
+          <li><h3>导出正式小说</h3><p>点击右上角“导出小说”。浏览器只下载当前规划和已接受章节；未接受候选不会混入正式交付物。</p></li>
+        </ol>
+        <div class="callout info"><strong>先测模型接口：</strong>点击顶部“模型配置”可临时测试 Ollama、OpenAI 兼容或 Anthropic。Compose 内的 Ollama 请填 <code>http://ollama:11434</code>；密钥只在本次请求中使用，不会保存，也不会自动改变 Worker 的 Provider 配置。</div>
+        <div class="callout danger"><strong>不要越级：</strong>更新 Story Bible 后，Novel Plan、Story Arc、Chapter Plan 可能依次变为 stale。正确做法是从上游向下游重新生成/保存并接受；强行复用旧 revision 会收到 HTTP 409，这是数据保护。</div>
+      </section>
+
+      <section id="templates" class="major">
+        <div class="section-head"><span class="section-no">05</span><div><p class="kicker">Copy-ready</p><h2>可直接套用的输入模板</h2></div></div>
+        <h3>5.1 项目故事前提</h3>
+        <pre data-copy>【主角】一名谨慎、习惯验证证据的年轻灯塔管理员林舟
+【目标】在雾潮封港前修复 TIDE-17 灯塔
+【阻力】导师失踪、无线电回声互相矛盾、港务局隐瞒旧事故
+【代价】失败会让整座镜港失去唯一安全航道
+【核心选择】公开真相承担责任，还是服从命令维持表面秩序
+【类型与基调】近未来悬疑；克制、冷峻，但结局保留希望</pre><div class="copy-row"><button class="copy" type="button">复制</button></div>
+        <h3>5.2 Story Bible JSON</h3><p>分别粘贴到对应编辑框，不要把下面所有字段粘进同一个框。</p>
+        <h4>世界设定（JSON Object）</h4>
+        <pre data-copy>{
+  "name": "镜港",
+  "era": "近未来",
+  "summary": "周期性被海雾封锁的港城，离岸灯塔维持唯一安全航道。",
+  "technology": "自动灯塔、短波无线电、纸质维修档案并存"
+}</pre><div class="copy-row"><button class="copy" type="button">复制</button></div>
+        <h4>角色（JSON Array）</h4>
+        <pre data-copy>[
+  {
+    "name": "林舟",
+    "role": "protagonist",
+    "description": "谨慎的年轻灯塔管理员，做决定前必须验证证据。",
+    "aliases": ["Lin Zhou", "阿舟"],
+    "goal": "修复灯塔并查明导师失踪真相",
+    "fear": "自己的判断害死航道上的人"
+  }
+]</pre><div class="copy-row"><button class="copy" type="button">复制</button></div>
+        <h4>地点（JSON Array）</h4>
+        <pre data-copy>[
+  {
+    "name": "TIDE-17 灯塔",
+    "description": "镜港外海的自动灯塔，地下室保存纸质维修记录。"
+  }
+]</pre><div class="copy-row"><button class="copy" type="button">复制</button></div>
+        <h4>规则（JSON Array）</h4>
+        <pre data-copy>[
+  {
+    "name": "雾潮规则",
+    "description": "海雾会延迟无线电回声，但不能伪造纸质记录与实体航标。"
+  },
+  {
+    "name": "证据规则",
+    "description": "重要结论必须由至少一个可验证的物理证据支持。"
+  }
+]</pre><div class="copy-row"><button class="copy" type="button">复制</button></div>
+        <h3>5.3 Novel Plan 指令</h3>
+        <pre data-copy>为一部长篇近未来悬疑小说生成结构化 Novel Plan。严格保留 Story Bible 中的规范角色名、地点和世界规则。全书围绕“信任是否必须建立在可验证证据上”展开；主线逐步揭示导师失踪真相，并在结局让主角作出承担责任的明确选择。规划 3 卷，每卷有可验证的阶段目标；不要新增超自然能力，不要提前解决核心谜团。</pre><div class="copy-row"><button class="copy" type="button">复制</button></div>
+        <h3>5.4 Story Arc 指令</h3>
+        <pre data-copy>生成第 1 卷第 1 条 Story Arc。林舟抵达 TIDE-17 灯塔，确认无线电警告互相矛盾，并找到导师留下的第一份可验证证据。保持角色规范名完全一致；冲突集中在“服从撤离命令”与“继续核查证据”之间。安排 3 个逐级升级的转折，覆盖第 1—5 章，结尾改变主角对导师的判断，但不揭示全部真相。</pre><div class="copy-row"><button class="copy" type="button">复制</button></div>
+        <h3>5.5 Chapter Plan 指令</h3>
+        <pre data-copy>生成第 1 章规划。使用第三人称限知，POV 为林舟。开场让林舟在雾潮前登上 TIDE-17；中段通过无线电回声制造错误线索；结尾必须发现导师的纸质维修记录。每个场景有明确目的、冲突和状态变化。不要解释全部背景，不要引入 Story Bible 之外的新组织。目标正文约 1500—2200 个中文字符。</pre><div class="copy-row"><button class="copy" type="button">复制</button></div>
+        <h3>5.6 章节写作指令</h3>
+        <pre data-copy>按已接受的 Chapter Plan 写出完整第 1 章正文，使用简体中文和第三人称限知，严格跟随林舟的感知。正文必须明确出现“TIDE-17”标识，并让林舟通过纸质维修记录完成一次可见的证据核查。保持人物名、地点 ID 对应关系和所有 Canon 不变；不要总结剧情，不要输出提纲或解释。对话克制，环境描写服务于悬疑。目标 1500—2200 个中文字符，结尾落在新的具体疑问上。</pre><div class="copy-row"><button class="copy" type="button">复制</button></div>
+      </section>
+
+      <section id="entities" class="major">
+        <div class="section-head"><span class="section-no">06</span><div><p class="kicker">Canonical entities</p><h2>角色与地点的规范实体对齐</h2></div></div>
+        <div class="callout warn"><strong>当前网页边界：</strong>“快速创作”会在确认 Story Bible 后自动创建/绑定角色实体；手工修订路线与地点实体仍没有完整网页管理界面。需要严格 POV、地点、事实图谱一致性时，请在 OpenAPI 页面完成以下操作。</div>
+        <ol class="steps">
+          <li><h3>找到 novel_id</h3><p>打开 <a href="http://localhost:18080/docs">OpenAPI</a>，调用 <code>GET /api/v1/novels</code>，输入当前 <code>user_id</code>，按标题找到 <code>novel_id</code>。启用鉴权时先点 Authorize 输入 token。</p></li>
+          <li><h3>读取 Story Bible revision</h3><p>调用 <code>GET /api/v1/novels/{novel_id}/story-bible</code>，记下返回的 <code>revision</code>。</p></li>
+          <li><h3>自动对齐 Story Bible 角色</h3><p>调用 <code>POST /api/v1/novels/{novel_id}/story-bible/entities/align</code>。它按角色 <code>name</code> / <code>canonical_name</code> 和 aliases 绑定或创建角色实体。</p>
+            <pre data-copy>{
+  "expected_revision": 2,
+  "create_missing": true
+}</pre><div class="copy-row"><button class="copy" type="button">复制</button></div>
+          </li>
+          <li><h3>注册关键地点</h3><p>地点不会由上述角色对齐接口自动创建。调用 <code>POST /api/v1/novels/{novel_id}/entities</code>，为 Chapter Plan 场景创建稳定 ID。</p>
+            <pre data-copy>{
+  "entity_id": "loc_tide_17",
+  "entity_type": "location",
+  "canonical_name": "TIDE-17 灯塔",
+  "aliases": ["TIDE-17", "十七号灯塔"],
+  "description": "镜港外海的自动灯塔。",
+  "metadata": {}
+}</pre><div class="copy-row"><button class="copy" type="button">复制</button></div>
+          </li>
+          <li><h3>在 Planner 指令中引用准确 ID</h3><p>要求 Chapter Plan 的 <code>pov_character_id</code>、<code>scene_beats[].character_ids</code>、<code>scene_beats[].location_id</code> 使用已注册 ID，并在接受候选前核对 JSON。</p></li>
+        </ol>
+        <div class="callout danger"><strong>常见错误：</strong>同一个 <code>entity_id</code> 配“林舟”，下一处却写“Lin Zhou”，但 aliases 没有英文名，会得到 <code>Canonical entity ID/name conflict</code>。统一规范名，或先登记 alias；不要随便改 ID 绕过校验。</div>
+      </section>
+
+      <section id="output" class="major">
+        <div class="section-head"><span class="section-no">07</span><div><p class="kicker">Storage & export</p><h2>AI 吐出的内容保存在哪里</h2></div></div>
+        <h3>7.1 运行中的权威数据</h3>
+        <p>规划、Workflow、正文、Memory 和图谱不是散落的 Word/Markdown 文件，而是保存在宿主机仓库的 <code>data</code> 目录。容器中的 <code>/app/data</code> 映射到：</p>
+        <pre>D:\AI\novel-ai\data</pre>
+        <table><thead><tr><th>宿主路径</th><th>内容</th><th>是否直接编辑</th></tr></thead><tbody>
+          <tr><td class="path"><code>data\novels.db</code></td><td>项目、Story Bible、实体、Novel Plan、Story Arc、Chapter Plan、Manuscript、事实投影记录</td><td>否；通过工作台/API</td></tr>
+          <tr><td class="path"><code>data\workflow_runs.db</code></td><td>异步队列、运行状态、检查点、全书任务与 Worker 状态</td><td>否</td></tr>
+          <tr><td class="path"><code>data\memory.db</code></td><td>长期/工作记忆的 SQLite 权威数据</td><td>否</td></tr>
+          <tr><td class="path"><code>data\external_knowledge.db</code></td><td>外部知识库权威数据</td><td>否</td></tr>
+          <tr><td class="path"><code>data\temporal_graph.db</code></td><td>时序事件、关系和事实图谱</td><td>否</td></tr>
+          <tr><td class="path"><code>data\vector_db\</code></td><td>Memory / External Knowledge 的 FAISS 索引和 ID 映射</td><td>否；可从 SQLite 重建</td></tr>
+          <tr><td class="path"><code>backend\logs\novelforge.log</code></td><td>Backend 文件日志，10 MB 轮转、保留 30 天</td><td>只读排障</td></tr>
+        </tbody></table>
+        <div class="callout danger"><strong>不要删除 <code>data</code> 来“重置错误”。</strong>这会删除小说、正式正文、工作流历史、Memory 和图谱。删除/重建容器通常不会删除 bind-mounted 的 <code>data</code>，但手工清目录会造成真实数据丢失。</div>
+        <h3>7.2 点击“导出小说”后的文件</h3>
+        <p>工作台触发浏览器下载，文件进入浏览器设置的默认下载目录，Windows 通常是 <code>C:\Users\&lt;你的用户名&gt;\Downloads</code>。它<strong>不会</strong>自动保存到仓库 <code>dist</code> 或 <code>data</code>。</p>
+        <p>文件名形如：</p><pre>novelforge-&lt;novel_id&gt;.zip</pre>
+        <p>ZIP 的稳定结构为：</p>
+        <pre>manifest.json
+project.json
+planning/story_bible.json
+planning/entities.json
+planning/novel_plan.json
+planning/story_arcs.json
+planning/chapter_plans.json
+manuscript/index.json
+manuscript/accepted.md
+manuscript/chapters/000001.md
+...</pre>
+        <ul class="tight"><li><code>manuscript/accepted.md</code>：全部已接受章节合并后的 Markdown。</li><li><code>manuscript/chapters/*.md</code>：逐章文件。</li><li><code>manifest.json</code>：每个成员的字节数和 SHA-256。</li><li>不包含未接受候选、草稿、被取代修订、Memory、外部知识、图谱、Provider 密钥或服务器配置。</li></ul>
+        <div class="callout info"><strong>小说导出不等于系统备份。</strong>ZIP 适合阅读、交稿和归档正式作品；它不能恢复 Workflow、Memory、图谱和所有历史 revision。灾难恢复请用第 10 节离线备份。</div>
+      </section>
+
+      <section id="limits" class="major">
+        <div class="section-head"><span class="section-no">08</span><div><p class="kicker">Boundaries</p><h2>使用这个 AI 的限制</h2></div></div>
+        <table><thead><tr><th>限制</th><th>实际影响</th><th>建议</th></tr></thead><tbody>
+          <tr><td>本地 8B 模型不是事实权威</td><td>可能出现平庸措辞、逻辑跳跃、重复、人物动机不足或虚构设定</td><td>把 Story Bible 和指令写成可验证约束；人工审核每章</td></tr>
+          <tr><td>结构化输出可能失败</td><td>Planner 或 Review 可能输出截断/无效 JSON，出现 <code>review_parse_failed</code></td><td>保留失败审计，换清晰指令重跑；不要把失败 Run 当正式稿</td></tr>
+          <tr><td>上下文有预算</td><td>Planner 与权威 Grounding 使用目标感知的 3600 字符硬预算；超长内容会被压缩</td><td>关键规则放前面，描述简洁，重要依赖写进 Chapter Plan</td></tr>
+          <tr><td>AI Review 不是人类编辑</td><td>80 分不保证文学价值、原创性、法律合规或市场表现</td><td>接受前自行审读，必要时专业编辑复核</td></tr>
+          <tr><td>不是完全无人值守</td><td>规划候选和正文都要显式接受；全书生产也逐章等待人类</td><td>把它当可审计协作工具</td></tr>
+          <tr><td>网页不能直接改正文</td><td>v1.0 正文页面可读/选/接受，但不是富文本编辑器</td><td>用更具体 Workflow 指令重生成；导出 Markdown 后精修</td></tr>
+          <tr><td>Planner 更新范围有限</td><td>Story Arc / Chapter Plan 只在“新建”状态接受候选，现有对象应直接编辑</td><td>修改现有 Arc/Chapter 用领域编辑器保存新 revision</td></tr>
+          <tr><td>单 Worker 默认并发 1</td><td>章节排队；复杂章可能需数分钟，默认单次超时 900 秒</td><td>观察 Worker，不反复提交相同任务</td></tr>
+          <tr><td>正式导出只收 accepted</td><td>生成成功但未接受的章节不会进入 ZIP</td><td>导出前看“正文推进 X/Y 章已接受”</td></tr>
+          <tr><td>云 Provider 有外发风险</td><td>启用云服务会发送提示和上下文，并可能计费</td><td>敏感作品优先本地；先读供应商条款</td></tr>
+          <tr><td>本地插件不是沙箱</td><td>启用插件等同允许本地 Python 代码拥有应用进程权限</td><td>保持默认关闭；只加载已审计代码</td></tr>
+          <tr><td>不是公网 SaaS</td><td>默认只绑定 127.0.0.1，没有内置 TLS</td><td>不直接改 0.0.0.0；远程访问需鉴权、HTTPS 与防火墙</td></tr>
+          <tr><td>备份能力有边界</td><td>未包含异地复制、加密、签名、自动保留策略</td><td>离线备份后做受控的加密异地副本</td></tr>
+        </tbody></table>
+        <h3>内容与版权责任</h3>
+        <p>系统不会替用户验证素材授权、人物肖像、商标、隐私、事实准确性或出版合规。不要把未获许可的受版权保护长文本、机密资料或个人敏感数据放进云 Provider。即使完全本地运行，也应由使用者对最终出版内容负责。</p>
+      </section>
+
+      <section id="errors" class="major">
+        <div class="section-head"><span class="section-no">09</span><div><p class="kicker">Troubleshooting</p><h2>常见状态与故障处理</h2></div></div>
+        <details open><summary>页面显示“本地引擎离线”</summary><div><pre data-copy>docker-compose -f .\docker-compose.yml -f .\docker-compose.worker.yml ps
+docker exec novelforge-ollama ollama list
+docker logs --tail 200 novelforge-backend
+docker logs --tail 200 novelforge-ollama</pre><div class="copy-row"><button class="copy" type="button">复制</button></div><p>确认 18080、18081、11434 未被占用。</p></div></details>
+        <details><summary>Planner 提示 canonical entity ID/name conflict</summary><div><p>核对规范实体的 <code>canonical_name</code> 与 <code>aliases</code>；同一 ID 不得随意切换中英文名。按第 06 节对齐，再从受影响上游向下刷新。</p></div></details>
+        <details><summary>出现 HTTP 409、已过期或 stale</summary><div><p>来源 revision 已变化。点击“同步数据”，然后按 <strong>Novel Plan → Story Arc → Chapter Plan</strong> 顺序重新生成/保存和接受。</p></div></details>
+        <details><summary>Workflow 是 resumable / review_parse_failed</summary><div><p>正文可能存在，但 Review 报告未完整解析，质量门关闭，不能导入。保留 Run；重新创建 Workflow，简化且明确指令，必要时降低目标篇幅。高级用户可用 OpenAPI 恢复接口，但最终运行仍须完整通过质量门。</p></div></details>
+        <details><summary>Workflow 进入 dead_letter</summary><div><p>重试已耗尽，常见原因是 Worker/Ollama 不可用、超时、stale plan 或实体引用错误。点击运行 ID 看 <code>error</code>，再检查：</p><pre data-copy>docker logs --tail 300 novelforge-worker
+docker logs --tail 300 novelforge-ollama</pre><div class="copy-row"><button class="copy" type="button">复制</button></div><p>修复根因后由管理员通过队列 API 重放，或创建新的合法 Workflow。不要导入 dead-letter 内容。</p></div></details>
+        <details><summary>事实投影失败</summary><div><p>正文接受不会回滚，但某个 checkpoint 会显示失败。确保 embedding 模型存在、Ollama 在线，核对实体/地点，再点“重试未完成投影”。</p></div></details>
+        <details><summary>导出的 ZIP 没有某一章</summary><div><p>该章多半只是导入候选，未在“正文审核”点击“接受此修订”。导出固定为 <code>accepted_only</code>。</p></div></details>
+        <details><summary>全书任务没有继续下一章</summary><div><p>确认上一章已接受、下一章规划仍 fresh。点击“同步数据”，查看任务状态；按页面提供的“推进/恢复/重试”操作。</p></div></details>
+      </section>
+
+      <section id="backup" class="major">
+        <div class="section-head"><span class="section-no">10</span><div><p class="kicker">Operations</p><h2>备份与日常运维</h2></div></div>
+        <h3>安全停止与重新启动</h3>
+        <pre data-copy>docker-compose `
+  -f .\docker-compose.yml `
+  -f .\docker-compose.worker.yml `
+  stop
+
+docker-compose `
+  -f .\docker-compose.yml `
+  -f .\docker-compose.worker.yml `
+  up -d</pre><div class="copy-row"><button class="copy" type="button">复制</button></div>
+        <p>正常重启不会清空 <code>data</code>。不要随意使用带 <code>-v</code> 的清理命令；它会移除 Ollama 模型卷，需要重新下载模型。</p>
+        <h3>生产级离线备份</h3>
+        <p>五个 SQLite 数据库没有跨库共享事务，一致备份要求 Backend 与 Worker 都停止写入。仓库提供完整演练脚本：</p>
+        <pre data-copy>powershell -NoProfile -ExecutionPolicy Bypass `
+  -File .\scripts\sprint09c1_restore_drill.ps1</pre><div class="copy-row"><button class="copy" type="button">复制</button></div>
+        <p>手工备份默认保存在 <code>data\backups\&lt;backup-id&gt;</code>。恢复工具默认 dry-run，并拒绝覆盖已有目标。完整步骤见 <code>docs\operations\BACKUP_RESTORE.md</code>。</p>
+        <h3>日常检查清单</h3>
+        <ul class="tight"><li>开始写作前：Backend、Worker、Ollama 正常，Provider 可用。</li><li>修改上游设定后：查看 stale，从上游向下刷新。</li><li>接受正文前：阅读内容、评分、Review 摘要和候选事实。</li><li>阶段里程碑：导出小说 ZIP，并创建离线系统备份。</li><li>对外发布前：人工编辑、版权核对、事实核查和敏感内容审查。</li></ul>
+      </section>
+
+      <section id="faq" class="major">
+        <div class="section-head"><span class="section-no">11</span><div><p class="kicker">FAQ</p><h2>常见问题</h2></div></div>
+        <details open><summary>可以一次生成整本小说吗？</summary><div><p>可以创建“全书生产”任务，但不是一次性生成全部正文。它按 Chapter Plan 顺序运行，并在每章等待人工接受。</p></div></details>
+        <details><summary>AI 生成后为什么刷新页面就没了？</summary><div><p>Planner 候选刻意不写数据库，显示 <code>persisted = false</code>。必须点击“显式接受并持久化”。</p></div></details>
+        <details><summary>能把成品导出为 Word、EPUB 或 PDF 吗？</summary><div><p>v1.0 内置小说导出是带 Markdown 和 JSON 的确定性 ZIP，不直接生成 DOCX/EPUB/PDF。取出 <code>manuscript/accepted.md</code>，用 Pandoc、Typora、Word 或排版软件转换。本文本身可打印为 PDF。</p></div></details>
+        <details><summary>项目和小说是否会上传到互联网？</summary><div><p>默认 <code>qwen_local</code> 与 Ollama 在本机运行，端口只绑定 127.0.0.1。只有显式配置并选择云 Provider 时，相关提示/上下文才发送给第三方。</p></div></details>
+        <details><summary>能并行写多章吗？</summary><div><p>默认 Worker 并发为 1，Orchestrator 有意顺序推进，使后一章使用已经接受的前文连续性。</p></div></details>
+        <details><summary>什么时候点击“接受此修订”？</summary><div><p>仅当你愿意让这版正文成为后续章节的权威连续性时。接受会触发事实回写，并影响后续 Grounding。</p></div></details>
+        <details><summary>浏览器里的创作者 ID 能随便换吗？</summary><div><p>开发模式下它是资源隔离作用域。换 ID 后看不到原 ID 的项目，看起来像“数据丢失”，回到原 ID 即可。鉴权模式由 token 固定身份。</p></div></details>
+      </section>
+
+      <footer class="footer"><p><strong>NovelForge v1.0.0 使用说明</strong> · 依据当前工作台、API schema、Compose 存储映射和正式发布边界编写。</p><p>本说明面向日常创作。发布、升级、回滚、插件与安全细节，以仓库 <code>docs/operations</code> 专项文档为准。</p></footer>
+    </main>
+  </div>
+  <script>
+    document.querySelectorAll(".copy").forEach((button)=>{
+      button.addEventListener("click",async()=>{
+        const block=button.closest(".copy-row")?.previousElementSibling;
+        if(!block)return;
+        try{await navigator.clipboard.writeText(block.textContent);const old=button.textContent;button.textContent="已复制";setTimeout(()=>{button.textContent=old},1200)}
+        catch{button.textContent="请手动复制"}
+      });
+    });
+  </script>
+</body>
+</html>

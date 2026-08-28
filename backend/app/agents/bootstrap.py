@@ -78,7 +78,8 @@ def create_agent_manager(
     )
 
     return AgentManager(
-        registry
+        registry,
+        llm_manager=llm_manager_instance,
     )
 
 
@@ -87,5 +88,6 @@ agent_registry = create_agent_registry(
 )
 
 agent_manager = AgentManager(
-    agent_registry
+    agent_registry,
+    llm_manager=llm_manager,
 )

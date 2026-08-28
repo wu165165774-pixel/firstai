@@ -9,6 +9,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    field_validator,
     model_validator,
 )
 
@@ -18,6 +19,7 @@ from app.consistency.schemas import (
     ConsistencyConstraint,
     ConsistencyFactCandidate,
 )
+from app.story_state.schemas import ChapterStateDeltaProposal
 
 
 ReviewSeverity = Literal[
@@ -47,6 +49,7 @@ WorkflowStatus = Literal[
     "rewrite_failed",
     "stagnation_detected",
     "max_revisions_reached",
+    "review_required",
 ]
 
 
@@ -145,6 +148,8 @@ class ReviewReport(BaseModel):
         default_factory=list,
         max_length=200,
     )
+
+    story_state_proposal: ChapterStateDeltaProposal | None = None
 
     scores_inferred: bool = False
 
@@ -253,6 +258,7 @@ class WorkflowStep(BaseModel):
         "draft",
         "review",
         "rewrite",
+        "critic",
     ]
 
     round_index: int = Field(
@@ -389,6 +395,40 @@ class ChapterWorkflowRequest(BaseModel):
         "medium"
     )
 
+    # Deterministic checks remain the default. Hybrid mode adds one
+    # independently routed model call for each selected specialist.
+    critic_mode: Literal["deterministic", "hybrid"] = "deterministic"
+
+    critic_names: list[str] = Field(
+        default_factory=lambda: [
+            "continuity",
+            "character",
+            "plot",
+            "emotion",
+            "pacing",
+            "prose",
+            "originality",
+        ],
+        min_length=1,
+        max_length=7,
+    )
+
+    critic_provider: str | None = Field(default=None, max_length=128)
+
+    critic_model: str | None = Field(default=None, max_length=256)
+
+    critic_reasoning_effort: ReasoningEffort = "medium"
+
+    critic_temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+
+    critic_max_tokens: int = Field(default=1200, gt=0, le=12000)
+
+    critic_timeout_ms: int = Field(default=30000, ge=100, le=120000)
+
+    # Zero keeps the legacy unlimited behavior. A positive value is a hard
+    # per-workflow ceiling for the aggregate specialist panel usage.
+    critic_budget_tokens: int = Field(default=0, ge=0, le=1_000_000)
+
     rewrite_reasoning_effort: ReasoningEffort = (
         "none"
     )
@@ -412,8 +452,16 @@ class ChapterWorkflowRequest(BaseModel):
     )
 
     chapter_max_tokens: int = Field(
-        default=1600,
+        default=6000,
         gt=0,
+    )
+
+    # Segmented chapters retry only the scene that violated its contract.
+    # The prefix already accepted in this run is never regenerated.
+    scene_retry_attempts: int = Field(
+        default=1,
+        ge=0,
+        le=3,
     )
 
     review_max_tokens: int = Field(
@@ -422,7 +470,7 @@ class ChapterWorkflowRequest(BaseModel):
     )
 
     rewrite_max_tokens: int = Field(
-        default=1600,
+        default=6000,
         gt=0,
     )
 
@@ -454,6 +502,29 @@ class ChapterWorkflowRequest(BaseModel):
             )
         return self
 
+    @field_validator("critic_names")
+    @classmethod
+    def validate_critic_names(cls, value: list[str]) -> list[str]:
+        allowed = {
+            "continuity",
+            "character",
+            "plot",
+            "emotion",
+            "pacing",
+            "prose",
+            "originality",
+        }
+        normalized: list[str] = []
+        for item in value:
+            name = str(item or "").strip().lower()
+            if name not in allowed:
+                raise ValueError(f"unsupported critic: {name or '<empty>'}")
+            if name not in normalized:
+                normalized.append(name)
+        if not normalized:
+            raise ValueError("critic_names must not be empty")
+        return normalized
+
 
 class ChapterWorkflowResult(BaseModel):
 
@@ -474,6 +545,14 @@ class ChapterWorkflowResult(BaseModel):
     review_raw: str = ""
 
     review_raw_history: list[str] = Field(
+        default_factory=list
+    )
+
+    # Deterministic merge of model review, Scene Contract checks, and the
+    # quality gate. This is an audit record only; it does not write Canon.
+    committee_report: dict[str, Any] | None = None
+
+    committee_history: list[dict[str, Any]] = Field(
         default_factory=list
     )
 

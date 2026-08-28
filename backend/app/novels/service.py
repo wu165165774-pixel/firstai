@@ -3,6 +3,8 @@ from __future__ import annotations
 from typing import Any
 
 from .schemas import (
+    BookBrief,
+    BookBriefUpdate,
     ChapterPlan,
     ChapterPlanCreate,
     ChapterPlanRevision,
@@ -81,6 +83,175 @@ class NovelProjectService:
             payload,
         )
 
+    def get_book_brief(
+        self,
+        novel_id: str,
+    ) -> BookBrief:
+        return self._book_brief_from_project(
+            self.storage.get_project(novel_id)
+        )
+
+    def update_book_brief(
+        self,
+        novel_id: str,
+        payload: BookBriefUpdate,
+    ) -> BookBrief:
+        project = self.storage.get_project(novel_id)
+        values = payload.model_dump(exclude_unset=True)
+        expected_revision = values.pop(
+            "expected_project_revision"
+        )
+
+        project_fields = {
+            "title",
+            "genre",
+            "premise",
+            "language",
+            "target_word_count",
+            "style_guide",
+            "constraints",
+        }
+        extension_fields = {
+            "audience",
+            "tones",
+            "pov_strategy",
+            "chapter_target_word_count",
+            "ending_constraint",
+            "additional_requirements",
+        }
+        project_updates = {
+            key: value
+            for key, value in values.items()
+            if key in project_fields
+        }
+
+        extension_updates = {
+            key: value
+            for key, value in values.items()
+            if key in extension_fields
+        }
+        if extension_updates:
+            metadata = dict(project.metadata)
+            current_extension = metadata.get("book_brief")
+            extension = (
+                dict(current_extension)
+                if isinstance(current_extension, dict)
+                else {}
+            )
+            extension.update(extension_updates)
+            extension["schema_version"] = 1
+            metadata["book_brief"] = extension
+            project_updates["metadata"] = metadata
+
+        updated = self.storage.update_project(
+            novel_id,
+            NovelProjectUpdate(
+                expected_revision=expected_revision,
+                **project_updates,
+            ),
+        )
+        return self._book_brief_from_project(updated)
+
+    @staticmethod
+    def _book_brief_from_project(
+        project: NovelProject,
+    ) -> BookBrief:
+        raw_extension = project.metadata.get("book_brief")
+        extension = (
+            raw_extension
+            if isinstance(raw_extension, dict)
+            else {}
+        )
+
+        def string_list(value: Any) -> list[str]:
+            if not isinstance(value, list):
+                return []
+            return [
+                str(item).strip()
+                for item in value
+                if str(item).strip()
+            ]
+
+        try:
+            chapter_target_word_count = int(
+                extension.get("chapter_target_word_count") or 0
+            )
+        except (TypeError, ValueError):
+            chapter_target_word_count = 0
+        chapter_target_word_count = max(
+            chapter_target_word_count,
+            0,
+        )
+
+        blocking_fields: list[str] = []
+        if not project.premise.strip():
+            blocking_fields.append("premise")
+        if project.target_word_count <= 0:
+            blocking_fields.append("target_word_count")
+
+        audience = str(extension.get("audience") or "").strip()
+        tones = string_list(extension.get("tones"))
+        pov_strategy = str(
+            extension.get("pov_strategy") or ""
+        ).strip()
+        ending_constraint = str(
+            extension.get("ending_constraint") or ""
+        ).strip()
+        advisory_fields = [
+            field
+            for field, missing in (
+                ("genre", not project.genre.strip()),
+                ("audience", not audience),
+                ("tones", not tones),
+                ("pov_strategy", not pov_strategy),
+                (
+                    "chapter_target_word_count",
+                    chapter_target_word_count <= 0,
+                ),
+                (
+                    "ending_constraint",
+                    not ending_constraint,
+                ),
+            )
+            if missing
+        ]
+
+        estimated_chapter_count = None
+        if (
+            project.target_word_count > 0
+            and chapter_target_word_count > 0
+        ):
+            estimated_chapter_count = (
+                project.target_word_count
+                + chapter_target_word_count
+                - 1
+            ) // chapter_target_word_count
+
+        return BookBrief(
+            novel_id=project.novel_id,
+            project_revision=project.revision,
+            title=project.title,
+            genre=project.genre,
+            premise=project.premise,
+            language=project.language,
+            target_word_count=project.target_word_count,
+            style_guide=project.style_guide,
+            constraints=project.constraints,
+            audience=audience,
+            tones=tones,
+            pov_strategy=pov_strategy,
+            chapter_target_word_count=chapter_target_word_count,
+            ending_constraint=ending_constraint,
+            additional_requirements=string_list(
+                extension.get("additional_requirements")
+            ),
+            estimated_chapter_count=estimated_chapter_count,
+            is_ready_for_outline=not blocking_fields,
+            blocking_fields=blocking_fields,
+            advisory_fields=advisory_fields,
+            updated_at=project.updated_at,
+        )
+
     def get_story_bible(
         self,
         novel_id: str,
@@ -91,9 +262,12 @@ class NovelProjectService:
         self,
         novel_id: str,
         payload: StoryBibleUpdate,
+        *,
+        expected_project_revision: int | None = None,
     ) -> StoryBible:
+        references: list[tuple[str, str, str, str]] = []
         if payload.characters is not None:
-            references = [
+            references.extend(
                 (
                     str(character.get("entity_id") or "").strip(),
                     "character",
@@ -107,7 +281,24 @@ class NovelProjectService:
                 for index, character in enumerate(payload.characters)
                 if isinstance(character, dict)
                 and character.get("entity_id")
-            ]
+            )
+        if payload.locations is not None:
+            references.extend(
+                (
+                    str(location.get("entity_id") or "").strip(),
+                    "location",
+                    str(
+                        location.get("canonical_name")
+                        or location.get("name")
+                        or ""
+                    ).strip(),
+                    f"story_bible.locations[{index}]",
+                )
+                for index, location in enumerate(payload.locations)
+                if isinstance(location, dict)
+                and location.get("entity_id")
+            )
+        if references:
             self._validate_entity_references(
                 novel_id,
                 references,
@@ -116,6 +307,7 @@ class NovelProjectService:
         return self.storage.update_story_bible(
             novel_id,
             payload,
+            expected_project_revision=expected_project_revision,
         )
 
     def align_story_bible_entities(

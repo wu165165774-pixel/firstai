@@ -50,6 +50,13 @@ class WorkflowRunSummary(BaseModel):
         "chapter_production"
     )
 
+    # Safe list-view bindings. The complete request remains detail-only.
+    generation_target: str | None = None
+
+    book_revision_branch_id: str | None = None
+
+    book_revision_task_id: str | None = None
+
     execution_status: (
         WorkflowExecutionStatus
     )
@@ -129,6 +136,30 @@ class WorkflowChapterVersion(BaseModel):
     created_at: str
 
 
+class WorkflowSceneRevision(BaseModel):
+    """Append-only candidate history for one generated Scene Contract."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    scene_revision_id: str
+    run_id: str
+    scene_id: str
+    scene_order: int = Field(ge=1)
+    chapter_plan_id: str
+    chapter_plan_revision: int = Field(ge=1)
+    chapter_number: int = Field(ge=1)
+    source_digest: str = Field(min_length=64, max_length=64)
+    retry_index: int = Field(ge=0)
+    attempt_index: int = Field(ge=1)
+    source_stage: str = "draft"
+    content: str = ""
+    content_hash: str = Field(min_length=64, max_length=64)
+    validation_valid: bool = False
+    violation_codes: list[str] = Field(default_factory=list, max_length=64)
+    candidate_committed: bool = False
+    created_at: str
+
+
 class WorkflowRunDetail(
     WorkflowRunSummary
 ):
@@ -154,6 +185,10 @@ class WorkflowRunDetail(
         default_factory=list
     )
 
+    scene_revisions: list[WorkflowSceneRevision] = Field(
+        default_factory=list
+    )
+
 
 class WorkflowRunResponse(BaseModel):
 
@@ -175,6 +210,12 @@ class WorkflowRunListResponse(BaseModel):
     ] = Field(
         default_factory=list
     )
+
+
+class WorkflowSceneRevisionListResponse(BaseModel):
+    code: int = 0
+    message: str = "success"
+    data: list[WorkflowSceneRevision] = Field(default_factory=list)
 
 
 class WorkflowResumeRequest(BaseModel):

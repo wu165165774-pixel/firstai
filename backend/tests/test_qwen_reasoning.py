@@ -196,6 +196,73 @@ class QwenReasoningTests(
             "high",
         )
 
+    async def test_structured_planning_requests_json_object_mode(self) -> None:
+        provider = QwenLocalProvider()
+        create = AsyncMock(return_value=self._response())
+        provider.client = SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create=create)
+            )
+        )
+
+        await provider.chat(
+            ChatRequest(
+                messages=[ChatMessage(role="user", content="生成 JSON")],
+                metadata={"generation_target": "story_bible"},
+            )
+        )
+        self.assertEqual(
+            create.await_args.kwargs["response_format"],
+            {"type": "json_object"},
+        )
+
+    async def test_planner_targets_request_json_object_mode(self) -> None:
+        provider = QwenLocalProvider()
+        create = AsyncMock(return_value=self._response())
+        provider.client = SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create=create)
+            )
+        )
+
+        for target in ("novel_plan", "story_arc", "chapter_plan"):
+            with self.subTest(target=target):
+                await provider.chat(
+                    ChatRequest(
+                        messages=[
+                            ChatMessage(role="user", content="生成 JSON")
+                        ],
+                        metadata={"planner_target": target},
+                    )
+                )
+                self.assertEqual(
+                    create.await_args.kwargs["response_format"],
+                    {"type": "json_object"},
+                )
+
+    async def test_chapter_prose_enables_repeat_penalties(self) -> None:
+        provider = QwenLocalProvider()
+        create = AsyncMock(return_value=self._response())
+        provider.client = SimpleNamespace(
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create=create)
+            )
+        )
+
+        await provider.chat(
+            ChatRequest(
+                messages=[ChatMessage(role="user", content="继续正文")],
+                metadata={
+                    "workflow": "chapter_production",
+                    "workflow_stage": "rewrite",
+                },
+            )
+        )
+
+        kwargs = create.await_args.kwargs
+        self.assertEqual(kwargs["frequency_penalty"], 0.25)
+        self.assertEqual(kwargs["presence_penalty"], 0.05)
+
     async def test_stream_forwards_reasoning_settings(
         self,
     ) -> None:

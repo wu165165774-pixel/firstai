@@ -413,6 +413,114 @@ class NovelProjectStorage:
                     chapter_plan_id,
                     revision DESC
                 );
+
+                CREATE TABLE IF NOT EXISTS book_editions (
+                    edition_id TEXT PRIMARY KEY,
+                    novel_id TEXT NOT NULL,
+                    edition_number INTEGER NOT NULL,
+                    title TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    review_status TEXT NOT NULL,
+                    snapshot_token TEXT NOT NULL,
+                    project_revision INTEGER NOT NULL,
+                    story_bible_revision INTEGER NOT NULL,
+                    novel_plan_revision INTEGER NOT NULL,
+                    chapters_json TEXT NOT NULL,
+                    review_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY(novel_id)
+                        REFERENCES novel_projects(novel_id)
+                        ON DELETE CASCADE,
+                    UNIQUE(novel_id, edition_number),
+                    UNIQUE(novel_id, snapshot_token),
+                    CHECK(status = 'frozen'),
+                    CHECK(review_status = 'pass')
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_book_editions_novel
+                ON book_editions(novel_id, edition_number DESC);
+
+                CREATE TABLE IF NOT EXISTS book_review_findings (
+                    finding_id TEXT PRIMARY KEY,
+                    novel_id TEXT NOT NULL,
+                    snapshot_token TEXT NOT NULL,
+                    code TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    evidence_digest TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    message TEXT NOT NULL,
+                    observed_json TEXT,
+                    expected_json TEXT,
+                    blocking INTEGER NOT NULL DEFAULT 0,
+                    handling_status TEXT NOT NULL DEFAULT 'open',
+                    handling_revision INTEGER NOT NULL DEFAULT 0,
+                    handling_note TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY(novel_id)
+                        REFERENCES novel_projects(novel_id)
+                        ON DELETE CASCADE,
+                    UNIQUE(
+                        novel_id, snapshot_token, code, path, evidence_digest
+                    )
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_book_review_findings_snapshot
+                ON book_review_findings(novel_id, snapshot_token, updated_at DESC);
+
+                CREATE TABLE IF NOT EXISTS book_review_finding_events (
+                    event_id TEXT PRIMARY KEY,
+                    finding_id TEXT NOT NULL,
+                    novel_id TEXT NOT NULL,
+                    sequence_no INTEGER NOT NULL,
+                    event_type TEXT NOT NULL,
+                    from_status TEXT,
+                    to_status TEXT NOT NULL,
+                    expected_revision INTEGER NOT NULL,
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY(finding_id)
+                        REFERENCES book_review_findings(finding_id)
+                        ON DELETE CASCADE,
+                    FOREIGN KEY(novel_id)
+                        REFERENCES novel_projects(novel_id)
+                        ON DELETE CASCADE,
+                    UNIQUE(finding_id, sequence_no)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_book_review_finding_events
+                ON book_review_finding_events(novel_id, finding_id, sequence_no);
+
+                CREATE TABLE IF NOT EXISTS book_revision_branches (
+                    branch_id TEXT PRIMARY KEY,
+                    novel_id TEXT NOT NULL,
+                    branch_number INTEGER NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'planned',
+                    title TEXT NOT NULL,
+                    instruction TEXT NOT NULL DEFAULT '',
+                    snapshot_token TEXT NOT NULL,
+                    project_revision INTEGER NOT NULL,
+                    story_bible_revision INTEGER NOT NULL,
+                    novel_plan_revision INTEGER NOT NULL,
+                    finding_ids_json TEXT NOT NULL,
+                    findings_json TEXT NOT NULL,
+                    source_chapters_json TEXT NOT NULL,
+                    impact_json TEXT NOT NULL,
+                    candidate_only INTEGER NOT NULL DEFAULT 1,
+                    writes_performed INTEGER NOT NULL DEFAULT 0,
+                    idempotency_key TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY(novel_id)
+                        REFERENCES novel_projects(novel_id)
+                        ON DELETE CASCADE,
+                    UNIQUE(novel_id, branch_number),
+                    UNIQUE(novel_id, idempotency_key)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_book_revision_branches_novel
+                ON book_revision_branches(novel_id, branch_number DESC);
                 """
             )
             self._backfill_novel_plans(conn)
@@ -705,28 +813,31 @@ class NovelProjectStorage:
         now: str,
         *,
         characters: list[dict[str, Any]] | None = None,
+        locations: list[dict[str, Any]] | None = None,
     ) -> StoryBible:
-        if characters is None:
-            conn.execute(
-                """
-                UPDATE story_bibles
-                SET revision = revision + 1,
-                    updated_at = ?
-                WHERE novel_id = ?
-                """,
-                (now, novel_id),
-            )
-        else:
-            conn.execute(
-                """
-                UPDATE story_bibles
-                SET characters_json = ?,
-                    revision = revision + 1,
-                    updated_at = ?
-                WHERE novel_id = ?
-                """,
-                (_json_dump(characters), now, novel_id),
-            )
+        assignments: list[str] = []
+        params: list[Any] = []
+        if characters is not None:
+            assignments.append("characters_json = ?")
+            params.append(_json_dump(characters))
+        if locations is not None:
+            assignments.append("locations_json = ?")
+            params.append(_json_dump(locations))
+        assignments.extend(
+            [
+                "revision = revision + 1",
+                "updated_at = ?",
+            ]
+        )
+        params.extend([now, novel_id])
+        conn.execute(
+            f"""
+            UPDATE story_bibles
+            SET {', '.join(assignments)}
+            WHERE novel_id = ?
+            """,
+            tuple(params),
+        )
 
         row = conn.execute(
             "SELECT * FROM story_bibles WHERE novel_id = ?",
@@ -753,6 +864,8 @@ class NovelProjectStorage:
         self,
         novel_id: str,
         payload: StoryBibleUpdate,
+        *,
+        expected_project_revision: int | None = None,
     ) -> StoryBible:
         updates = payload.model_dump(
             exclude_unset=True,
@@ -764,18 +877,30 @@ class NovelProjectStorage:
 
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            project_row = conn.execute(
+                "SELECT revision FROM novel_projects WHERE novel_id = ?",
+                (novel_id,),
+            ).fetchone()
+            if project_row is None:
+                raise NovelProjectNotFoundError(novel_id)
+
+            current_project_revision = int(project_row["revision"])
+            if (
+                expected_project_revision is not None
+                and expected_project_revision != current_project_revision
+            ):
+                raise NovelRevisionConflictError(
+                    "Story Bible project source revision conflict: "
+                    f"expected={expected_project_revision}, "
+                    f"actual={current_project_revision}"
+                )
+
             row = conn.execute(
                 "SELECT * FROM story_bibles WHERE novel_id = ?",
                 (novel_id,),
             ).fetchone()
 
             if row is None:
-                project = conn.execute(
-                    "SELECT novel_id FROM novel_projects WHERE novel_id = ?",
-                    (novel_id,),
-                ).fetchone()
-                if project is None:
-                    raise NovelProjectNotFoundError(novel_id)
                 raise RuntimeError(
                     f"Story Bible is missing for novel {novel_id}"
                 )
@@ -951,7 +1076,12 @@ class NovelProjectStorage:
                 bible_row["characters_json"],
                 [],
             )
+            locations = _json_load(
+                bible_row["locations_json"],
+                [],
+            )
             aligned_characters: list[dict[str, Any]] = []
+            aligned_locations: list[dict[str, Any]] = []
             bindings: list[StoryBibleEntityBinding] = []
             created_entities: list[NovelEntity] = []
             bound_ids: set[str] = set()
@@ -1114,6 +1244,7 @@ class NovelProjectStorage:
                 aligned_characters.append(character)
                 bindings.append(
                     StoryBibleEntityBinding(
+                        entity_type="character",
                         character_index=index,
                         entity_id=entity.entity_id,
                         canonical_name=entity.canonical_name,
@@ -1121,8 +1252,160 @@ class NovelProjectStorage:
                     )
                 )
 
+            for index, raw_location in enumerate(locations):
+                if not isinstance(raw_location, dict):
+                    raise NovelEntityReferenceError(
+                        "Story Bible location must be an object: "
+                        f"index={index}"
+                    )
+
+                location = dict(raw_location)
+                explicit_id = self._story_bible_character_value(
+                    location,
+                    "entity_id",
+                    "location_id",
+                    "id",
+                )
+                name = self._story_bible_character_value(
+                    location,
+                    "canonical_name",
+                    "name",
+                )
+                entity: NovelEntity | None = None
+                action = "existing_id"
+
+                if explicit_id:
+                    entity_row = conn.execute(
+                        """
+                        SELECT * FROM novel_entities
+                        WHERE novel_id = ? AND entity_id = ?
+                        """,
+                        (novel_id, explicit_id),
+                    ).fetchone()
+                    if entity_row is not None:
+                        entity = self._entity_from_row(entity_row)
+                        if entity.entity_type != "location":
+                            raise NovelEntityReferenceError(
+                                "Story Bible location references a "
+                                "non-location entity: "
+                                f"index={index}, entity_id={explicit_id}, "
+                                f"entity_type={entity.entity_type}"
+                            )
+                        if name:
+                            _, name_rows = self._resolve_entity_rows(
+                                conn,
+                                novel_id,
+                                name,
+                                entity_type="location",
+                            )
+                            if explicit_id not in {
+                                row["entity_id"] for row in name_rows
+                            }:
+                                raise NovelEntityReferenceError(
+                                    "Story Bible location ID/name conflict: "
+                                    f"index={index}, entity_id={explicit_id}, "
+                                    f"name={name}"
+                                )
+                    else:
+                        if not name:
+                            raise NovelEntityReferenceError(
+                                "Cannot create a missing Story Bible location "
+                                f"without a name: index={index}, "
+                                f"entity_id={explicit_id}"
+                            )
+                        _, name_rows = self._resolve_entity_rows(
+                            conn,
+                            novel_id,
+                            name,
+                            entity_type="location",
+                        )
+                        if name_rows:
+                            raise NovelEntityReferenceError(
+                                "Story Bible location ID conflicts with an "
+                                f"existing name binding: index={index}, "
+                                f"entity_id={explicit_id}, name={name}"
+                            )
+                        if not payload.create_missing:
+                            raise NovelEntityReferenceError(
+                                "Story Bible location entity is missing: "
+                                f"index={index}, entity_id={explicit_id}"
+                            )
+                        entity = self._create_story_bible_location_entity(
+                            conn,
+                            novel_id,
+                            location,
+                            index=index,
+                            entity_id=explicit_id,
+                            canonical_name=name,
+                            now=now,
+                        )
+                        created_entities.append(entity)
+                        action = "created"
+                else:
+                    if not name:
+                        raise NovelEntityReferenceError(
+                            "Story Bible location requires a name: "
+                            f"index={index}"
+                        )
+                    _, name_rows = self._resolve_entity_rows(
+                        conn,
+                        novel_id,
+                        name,
+                        entity_type="location",
+                    )
+                    if len(name_rows) > 1:
+                        raise NovelEntityReferenceError(
+                            "Story Bible location name is ambiguous: "
+                            f"index={index}, name={name}, candidates="
+                            f"{sorted(row['entity_id'] for row in name_rows)}"
+                        )
+                    if len(name_rows) == 1:
+                        entity = self._entity_from_row(name_rows[0])
+                        action = "resolved_name"
+                    else:
+                        if not payload.create_missing:
+                            raise NovelEntityReferenceError(
+                                "Story Bible location entity is missing: "
+                                f"index={index}, name={name}"
+                            )
+                        entity = self._create_story_bible_location_entity(
+                            conn,
+                            novel_id,
+                            location,
+                            index=index,
+                            entity_id=None,
+                            canonical_name=name,
+                            now=now,
+                        )
+                        created_entities.append(entity)
+                        action = "created"
+
+                assert entity is not None
+                if entity.entity_id in bound_ids:
+                    raise NovelEntityReferenceError(
+                        "Story Bible entity is bound more than once: "
+                        f"entity_id={entity.entity_id}"
+                    )
+                bound_ids.add(entity.entity_id)
+                location["entity_id"] = entity.entity_id
+                aligned_locations.append(location)
+                bindings.append(
+                    StoryBibleEntityBinding(
+                        entity_type="location",
+                        location_index=index,
+                        entity_id=entity.entity_id,
+                        canonical_name=entity.canonical_name,
+                        action=action,
+                    )
+                )
+
             characters_changed = aligned_characters != characters
-            changed = characters_changed or bool(created_entities)
+            locations_changed = aligned_locations != locations
+            changed = (
+                characters_changed
+                or locations_changed
+                or bool(created_entities)
+            )
             if changed:
                 bible = self._advance_canon_revision(
                     conn,
@@ -1131,6 +1414,11 @@ class NovelProjectStorage:
                     characters=(
                         aligned_characters
                         if characters_changed
+                        else None
+                    ),
+                    locations=(
+                        aligned_locations
+                        if locations_changed
                         else None
                     ),
                 )
@@ -1189,6 +1477,57 @@ class NovelProjectStorage:
                 f"index={index}, error={exc.errors()}"
             ) from exc
 
+        return self._insert_entity(
+            conn,
+            novel_id,
+            create,
+            now,
+        )
+
+    def _create_story_bible_location_entity(
+        self,
+        conn: sqlite3.Connection,
+        novel_id: str,
+        location: dict[str, Any],
+        *,
+        index: int,
+        entity_id: str | None,
+        canonical_name: str,
+        now: str,
+    ) -> NovelEntity:
+        raw_aliases = location.get("aliases", [])
+        if raw_aliases is None:
+            raw_aliases = []
+        if not isinstance(raw_aliases, list):
+            raise NovelEntityReferenceError(
+                "Story Bible location aliases must be a list: "
+                f"index={index}"
+            )
+        description = location.get("description")
+        if not isinstance(description, str) or not description.strip():
+            narrative_function = location.get("narrative_function")
+            description = (
+                narrative_function
+                if isinstance(narrative_function, str)
+                else ""
+            )
+        try:
+            create = NovelEntityCreate(
+                entity_id=entity_id,
+                entity_type="location",
+                canonical_name=canonical_name,
+                aliases=raw_aliases,
+                description=description[:8000],
+                metadata={
+                    "source": "story_bible",
+                    "story_bible_location_index": index,
+                },
+            )
+        except ValidationError as exc:
+            raise NovelEntityReferenceError(
+                "Invalid Story Bible location entity: "
+                f"index={index}, error={exc.errors()}"
+            ) from exc
         return self._insert_entity(
             conn,
             novel_id,

@@ -205,6 +205,29 @@ class ConsistencyFixture(unittest.TestCase):
 
 
 class ConsistencyConstraintTests(ConsistencyFixture):
+    def test_missing_active_entity_is_explicit_and_does_not_abort(self) -> None:
+        result = self.engine.build_constraints(
+            self.novel_id,
+            ConsistencyConstraintRequest(
+                user_id="consistency-user",
+                chapter_number=3,
+                active_entity_ids=["char_lan", "main_protagonist"],
+                pov_character_id="main_protagonist",
+                char_budget=1000,
+            ),
+        )
+
+        unresolved = [
+            item
+            for item in result.constraints
+            if item.constraint_id
+            == "entity:unresolved:main_protagonist"
+        ]
+        self.assertEqual(len(unresolved), 1)
+        self.assertEqual(unresolved[0].entity_ids, ["main_protagonist"])
+        self.assertEqual(unresolved[0].source.source_type, "story_bible")
+        self.assertIn("main_protagonist", result.constraint_context)
+
     def test_constraints_are_bounded_current_and_provenanced(self) -> None:
         result = self.engine.build_constraints(
             self.novel_id,
@@ -447,6 +470,7 @@ class ConsistencyCheckTests(ConsistencyFixture):
             self.request("正文没有这句话。", [self.relationship_fact()]),
         )
         self.assertEqual(result.conflicts[0].conflict_type, "unsupported_evidence")
+        self.assertFalse(result.conflicts[0].blocking)
 
     def test_character_knowledge_scope_requires_holder_evidence(self) -> None:
         result = self.engine.check(
@@ -605,6 +629,45 @@ class _GroundingService:
 
 
 class ConsistencyWorkflowTests(ConsistencyFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_unsupported_review_fact_does_not_rewrite_chapter(self) -> None:
+        review = json.dumps(
+            {
+                "approved": True,
+                "summary": "正文可以通过。",
+                "scores": _scores(),
+                "issues": [],
+                "candidate_facts": [self.relationship_fact()],
+            }
+        )
+        manager = SimpleNamespace(
+            execute=AsyncMock(
+                side_effect=[
+                    _agent_result("chapter", "岚和祁隔着长桌保持沉默。"),
+                    _agent_result("review", review),
+                ]
+            )
+        )
+        result = await ChapterWorkflow(
+            manager,
+            grounding_service=_GroundingService(self.novel_service),
+            consistency_service=self.engine,
+        ).run(
+            ChapterWorkflowRequest(
+                user_id="consistency-user",
+                novel_id=self.novel_id,
+                instruction="写第三章",
+                chapter_plan_id="chapter-3",
+                chapter_plan_revision=1,
+            )
+        )
+        self.assertTrue(result.quality_gate_passed)
+        self.assertEqual(result.revision_rounds, 0)
+        self.assertEqual(
+            result.consistency_conflicts[0].conflict_type,
+            "unsupported_evidence",
+        )
+        self.assertFalse(result.consistency_conflicts[0].blocking)
+
     async def test_hard_conflict_blocks_then_rewrite_clears_gate(self) -> None:
         first_review = json.dumps(
             {

@@ -1,4 +1,8 @@
-# NovelForge 产品与工程 Roadmap
+# NovelForge 历史产品与工程 Roadmap（v1）
+
+> 本文档保留 `v1.0.0` 以前的规划历史，不再作为当前开发路线。
+> 当前已确认的产品与工程主路线是
+> [自动优质成书 Roadmap 2.1](AUTONOMOUS_NOVEL_ROADMAP.md)。
 
 ## 1. 产品目标
 
@@ -32,13 +36,13 @@ NovelForge 的目标是在 Windows + Docker 环境中构建一个可以持续、
 当前已发布基线：
 
 ```text
-v1.0.0-rc.2 — Sprint 10D RC 依赖锁定与升级/回滚矩阵
+v1.0.0 — Sprint 10E 完整产品旅程与 Go/No-Go
 ```
 
 当前开发目标：
 
 ```text
-v1.0.0 — Sprint 10E 完整产品旅程与 Go/No-Go
+Roadmap 2.1 R0 — 当前基线收口
 ```
 
 已完成的主干能力：
@@ -63,11 +67,11 @@ v1.0.0 — Sprint 10E 完整产品旅程与 Go/No-Go
 - Chapter Workflow 已形成约束注入、Review 候选事实、确定性冲突、Rewrite 修复和 Re-review 复检闭环；候选事实保持不写回。
 - Approved Workflow 候选事实随 Manuscript revision 冻结，只有显式接受才在同一事务写入 outbox；Memory、FAISS 与 Temporal Graph 通过稳定 ID、逐 sink checkpoint、retry、启动恢复和旧 revision 撤回实现可审计的最终一致回写。
 
-当前验收项：
+历史最终验收项：
 
 ```text
 Sprint 10E - 完整产品旅程与 Go/No-Go
-状态：本地验收与 Go/No-Go 已通过，等待 Hosted CI/Release
+状态：本地验收、Hosted CI 和 Hosted Release 均已通过
 ```
 
 ## 3. 交付路线
@@ -101,7 +105,7 @@ Sprint 10E - 完整产品旅程与 Go/No-Go
 | 10C | 1.0 RC 本地部署硬化 | 已完成 | loopback 默认绑定、Debug 默认关闭、非本机暴露门禁、安全响应头和统一版本身份可验收 |
 | 10D | RC 依赖锁定与升级/回滚矩阵 | 已完成 | Python/Node/镜像/Action 不可变输入、机器可判定兼容矩阵、备份门与隔离旧版本启动探针可验收 |
 | 10E | 完整产品旅程与 Go/No-Go | 已完成 | 从 Project 到确定性 Export 的真实本地 Qwen 旅程、跨重启持久性、用户隔离和九项历史 PASS 聚合已通过 |
-| 1.0 | 插件化与正式发布 | 等待 Hosted 分发 | 本地 Go 已通过；Hosted CI/Release 成功后完成远程分发门禁 |
+| 1.0 | 插件化与正式发布 | 已发布 | 本地 Go、Hosted CI 与 Hosted Release 均已通过 |
 
 ## 4. 近期关键路径
 

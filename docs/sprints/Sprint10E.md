@@ -3,7 +3,7 @@
 ## 状态
 
 ```text
-本地验收通过；Hosted CI/Release 待执行
+本地验收、Hosted CI 与 Hosted Release 均已通过
 目标版本：v1.0.0
 基线版本：v1.0.0-rc.2
 ```

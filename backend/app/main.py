@@ -28,6 +28,7 @@ from app.core.middleware import RequestLogMiddleware
 from app.core.auth import authorize_request, validate_auth_configuration
 from app.core.deployment_security import validate_deployment_security
 from app.fact_projection.service import fact_projection_service
+from app.story_state.service import StoryStateService
 from app.plugins.bootstrap import plugin_catalog_service, plugin_runtime_manager
 from app.plugins.runtime import configured_permission_grants
 from app.plugins.service import validate_plugin_configuration
@@ -121,6 +122,18 @@ async def lifespan(app: FastAPI):
         except Exception:
             logger.exception(
                 "Unexpected accepted fact projection recovery failure. "
+                "Backend will continue; pending projections remain retryable."
+            )
+
+        try:
+            recovered = StoryStateService().recover_incomplete(limit=1000)
+            logger.info(
+                "Accepted Story State projection startup recovery complete: "
+                f"processed={recovered}"
+            )
+        except Exception:
+            logger.exception(
+                "Unexpected Story State projection recovery failure. "
                 "Backend will continue; pending projections remain retryable."
             )
 
@@ -229,10 +242,57 @@ app.include_router(
     dependencies=protected_dependencies,
 )
 
+from app.api.v1.arc_review import router as arc_review_router
+
+app.include_router(
+    arc_review_router,
+    prefix="/api/v1",
+    tags=["Arc Review"],
+    dependencies=protected_dependencies,
+)
+
+from app.api.v1.book_review import router as book_review_router
+
+app.include_router(
+    book_review_router,
+    prefix="/api/v1",
+    tags=["Book Review"],
+    dependencies=protected_dependencies,
+)
+
+from app.api.v1.book_editions import router as book_editions_router
+
+app.include_router(
+    book_editions_router,
+    prefix="/api/v1",
+    tags=["Book Edition"],
+    dependencies=protected_dependencies,
+)
+
 from app.api.v1.planner import router as planner_router
 
 app.include_router(
     planner_router,
+    prefix="/api/v1",
+    tags=["Planner"],
+    dependencies=protected_dependencies,
+)
+
+from app.api.v1.story_bible_generation import (
+    router as story_bible_generation_router,
+)
+
+app.include_router(
+    story_bible_generation_router,
+    prefix="/api/v1",
+    tags=["Planner"],
+    dependencies=protected_dependencies,
+)
+
+from app.api.v1.blueprints import router as blueprint_router
+
+app.include_router(
+    blueprint_router,
     prefix="/api/v1",
     tags=["Planner"],
     dependencies=protected_dependencies,
@@ -244,6 +304,15 @@ app.include_router(
     manuscript_router,
     prefix="/api/v1",
     tags=["Manuscript"],
+    dependencies=protected_dependencies,
+)
+
+from app.api.v1.story_state import router as story_state_router
+
+app.include_router(
+    story_state_router,
+    prefix="/api/v1",
+    tags=["Story State"],
     dependencies=protected_dependencies,
 )
 

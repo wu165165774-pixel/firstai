@@ -72,6 +72,54 @@ class CanonFixture(unittest.TestCase):
 
 
 class StoryBibleAlignmentTests(CanonFixture):
+    def test_alignment_creates_and_binds_locations_atomically(self) -> None:
+        bible = self.service.update_story_bible(
+            self.novel_id,
+            StoryBibleUpdate(
+                expected_revision=1,
+                locations=[
+                    {
+                        "name": "皇室学堂",
+                        "aliases": ["学堂"],
+                        "narrative_function": "主角受辱与觉醒之地",
+                    },
+                    {
+                        "id": "loc_shadow_alley",
+                        "name": "暗巷",
+                    },
+                ],
+            ),
+        )
+
+        result = self.service.align_story_bible_entities(
+            self.novel_id,
+            StoryBibleEntityAlignRequest(
+                expected_revision=bible.revision,
+            ),
+        )
+
+        self.assertTrue(result.changed)
+        self.assertEqual(len(result.created_entities), 2)
+        self.assertEqual(
+            [item.entity_type for item in result.bindings],
+            ["location", "location"],
+        )
+        self.assertTrue(
+            result.story_bible.locations[0]["entity_id"].startswith("loc_")
+        )
+        self.assertEqual(
+            result.story_bible.locations[1]["entity_id"],
+            "loc_shadow_alley",
+        )
+        resolved = self.service.resolve_entity(
+            self.novel_id,
+            EntityResolveRequest(
+                name="学堂",
+                entity_type="location",
+            ),
+        )
+        self.assertEqual(resolved.entity.entity_type, "location")
+
     def test_alignment_creates_and_binds_characters_atomically(self) -> None:
         bible = self.service.update_story_bible(
             self.novel_id,

@@ -107,6 +107,32 @@ class QwenLocalProvider(BaseChatProvider):
             },
         }
 
+        structured_target = (
+            request.metadata.get("generation_target") == "story_bible"
+            or request.metadata.get("generation_target") == "critic_review"
+            or request.metadata.get("planner_target")
+            in {
+                "novel_plan",
+                "story_arc",
+                "chapter_plan",
+            }
+        )
+        if structured_target:
+            # Ollama's OpenAI-compatible endpoint constrains the decoder to
+            # a JSON object, while Pydantic remains the authoritative schema.
+            kwargs["response_format"] = {"type": "json_object"}
+
+        chapter_prose = (
+            request.metadata.get("workflow") == "chapter_production"
+            and request.metadata.get("workflow_stage") in {"draft", "rewrite"}
+        )
+        if chapter_prose:
+            # Ollama's OpenAI endpoint forwards these standard penalties to
+            # llama.cpp. They reduce short-cycle prose loops without changing
+            # structured planning/review sampling.
+            kwargs["frequency_penalty"] = 0.25
+            kwargs["presence_penalty"] = 0.05
+
         if request.max_tokens is not None:
 
             kwargs["max_tokens"] = (

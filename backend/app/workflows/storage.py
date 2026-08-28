@@ -6,6 +6,7 @@ import os
 import sqlite3
 import uuid
 
+from contextlib import contextmanager
 from datetime import (
     datetime,
     timezone,
@@ -68,9 +69,8 @@ class WorkflowRunStorage:
 
         self._init_db()
 
-    def _connect(
-        self,
-    ) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self):
 
         connection = sqlite3.connect(
             self.db_path,
@@ -85,7 +85,10 @@ class WorkflowRunStorage:
             "PRAGMA foreign_keys = ON"
         )
 
-        return connection
+        try:
+            yield connection
+        finally:
+            connection.close()
 
     def _init_db(
         self,
@@ -166,6 +169,34 @@ class WorkflowRunStorage:
                         ON DELETE CASCADE
                 );
 
+                CREATE TABLE IF NOT EXISTS
+                workflow_scene_revisions (
+                    scene_revision_id TEXT NOT NULL,
+                    run_id TEXT NOT NULL,
+                    scene_id TEXT NOT NULL,
+                    scene_order INTEGER NOT NULL,
+                    chapter_plan_id TEXT NOT NULL,
+                    chapter_plan_revision INTEGER NOT NULL,
+                    chapter_number INTEGER NOT NULL,
+                    source_digest TEXT NOT NULL,
+                    retry_index INTEGER NOT NULL,
+                    attempt_index INTEGER NOT NULL,
+                    source_stage TEXT NOT NULL,
+                    content TEXT NOT NULL DEFAULT '',
+                    content_hash TEXT NOT NULL,
+                    validation_valid INTEGER NOT NULL DEFAULT 0,
+                    violation_codes_json TEXT NOT NULL DEFAULT '[]',
+                    candidate_committed INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY(run_id, scene_revision_id),
+                    UNIQUE(run_id, scene_id, retry_index),
+                    FOREIGN KEY(run_id)
+                        REFERENCES workflow_runs(
+                            run_id
+                        )
+                        ON DELETE CASCADE
+                );
+
                 CREATE INDEX IF NOT EXISTS
                 idx_workflow_runs_user_novel
                 ON workflow_runs(
@@ -193,6 +224,14 @@ class WorkflowRunStorage:
                 ON workflow_chapter_versions(
                     run_id,
                     version_index
+                );
+
+                CREATE INDEX IF NOT EXISTS
+                idx_workflow_scene_revisions_run
+                ON workflow_scene_revisions(
+                    run_id,
+                    scene_order,
+                    retry_index
                 );
                 """
             )
@@ -572,6 +611,12 @@ class WorkflowRunStorage:
                     )
                 )
 
+                self._insert_scene_revision_from_step(
+                    conn,
+                    run_id=run_id,
+                    step_payload=step_payload,
+                )
+
                 self._insert_event(
                     conn,
                     run_id=run_id,
@@ -608,7 +653,7 @@ class WorkflowRunStorage:
                 source_stage = (
                     "checkpoint"
                     if step.agent
-                    == "checkpoint"
+                    in {"checkpoint", "scene_checkpoint"}
                     else step.stage
                 )
 
@@ -699,6 +744,89 @@ class WorkflowRunStorage:
 
         return self.get_run(
             run_id
+        )
+
+    @staticmethod
+    def _insert_scene_revision_from_step(
+        conn: sqlite3.Connection,
+        *,
+        run_id: str,
+        step_payload: dict[str, Any],
+    ) -> None:
+        metadata = step_payload.get("metadata")
+        if not isinstance(metadata, dict):
+            return
+        scene_revision_id = str(
+            metadata.get("scene_revision_id") or ""
+        ).strip()
+        scene_id = str(metadata.get("scene_id") or "").strip()
+        source_digest = str(metadata.get("source_digest") or "").strip()
+        chapter_plan_id = str(
+            metadata.get("chapter_plan_id") or ""
+        ).strip()
+        if not scene_revision_id or not scene_id or len(source_digest) != 64:
+            return
+        if not chapter_plan_id:
+            return
+
+        content = str(step_payload.get("content") or "")
+        content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        validation = metadata.get("scene_validation")
+        if not isinstance(validation, dict):
+            validation = {}
+        codes = validation.get("violation_codes")
+        if not isinstance(codes, list):
+            codes = metadata.get("segment_contract_violations", [])
+        codes = [str(item) for item in codes if str(item).strip()][:64]
+
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO workflow_scene_revisions (
+                scene_revision_id,
+                run_id,
+                scene_id,
+                scene_order,
+                chapter_plan_id,
+                chapter_plan_revision,
+                chapter_number,
+                source_digest,
+                retry_index,
+                attempt_index,
+                source_stage,
+                content,
+                content_hash,
+                validation_valid,
+                violation_codes_json,
+                candidate_committed,
+                created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                scene_revision_id,
+                run_id,
+                scene_id,
+                max(
+                    1,
+                    int(
+                        metadata.get("segment_index")
+                        or metadata.get("scene_order")
+                        or 1
+                    ),
+                ),
+                chapter_plan_id,
+                max(1, int(metadata.get("chapter_plan_revision") or 1)),
+                max(1, int(metadata.get("chapter_number") or 1)),
+                source_digest,
+                max(0, int(metadata.get("scene_retry_index") or 0)),
+                max(1, int(step_payload.get("attempt_index") or 1)),
+                str(step_payload.get("stage") or "draft"),
+                content,
+                content_hash,
+                int(bool(validation.get("valid", False))),
+                _json_dumps(codes),
+                int(bool(metadata.get("scene_candidate_committed", False))),
+                str(step_payload.get("metadata", {}).get("created_at") or _utc_now()),
+            ),
         )
 
     def fail_run(
@@ -825,6 +953,16 @@ class WorkflowRunStorage:
                 (
                     run_id,
                 ),
+                ).fetchall()
+
+            scene_revision_rows = conn.execute(
+                """
+                SELECT *
+                FROM workflow_scene_revisions
+                WHERE run_id = ?
+                ORDER BY scene_order ASC, retry_index ASC
+                """,
+                (run_id,),
             ).fetchall()
 
         result["events"] = [
@@ -898,7 +1036,230 @@ class WorkflowRunStorage:
             for version in version_rows
         ]
 
+        result["scene_revisions"] = [
+            {
+                "scene_revision_id": row["scene_revision_id"],
+                "run_id": row["run_id"],
+                "scene_id": row["scene_id"],
+                "scene_order": int(row["scene_order"]),
+                "chapter_plan_id": row["chapter_plan_id"],
+                "chapter_plan_revision": int(
+                    row["chapter_plan_revision"]
+                ),
+                "chapter_number": int(row["chapter_number"]),
+                "source_digest": row["source_digest"],
+                "retry_index": int(row["retry_index"]),
+                "attempt_index": int(row["attempt_index"]),
+                "source_stage": row["source_stage"],
+                "content": row["content"],
+                "content_hash": row["content_hash"],
+                "validation_valid": bool(row["validation_valid"]),
+                "violation_codes": json.loads(
+                    row["violation_codes_json"]
+                ),
+                "candidate_committed": bool(
+                    row["candidate_committed"]
+                ),
+                "created_at": row["created_at"],
+            }
+            for row in scene_revision_rows
+        ]
+
         return result
+
+    def list_scene_revisions(
+        self,
+        run_id: str,
+        *,
+        scene_id: str | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """Read append-only scene candidates for one workflow run."""
+
+        params: list[Any] = [run_id]
+        where = "run_id = ?"
+        if scene_id is not None:
+            where += " AND scene_id = ?"
+            params.append(scene_id)
+        params.append(min(max(int(limit), 1), 1000))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM workflow_scene_revisions
+                WHERE {where}
+                ORDER BY scene_order ASC, retry_index ASC
+                LIMIT ?
+                """,
+                tuple(params),
+            ).fetchall()
+        return [
+            {
+                "scene_revision_id": row["scene_revision_id"],
+                "run_id": row["run_id"],
+                "scene_id": row["scene_id"],
+                "scene_order": int(row["scene_order"]),
+                "chapter_plan_id": row["chapter_plan_id"],
+                "chapter_plan_revision": int(
+                    row["chapter_plan_revision"]
+                ),
+                "chapter_number": int(row["chapter_number"]),
+                "source_digest": row["source_digest"],
+                "retry_index": int(row["retry_index"]),
+                "attempt_index": int(row["attempt_index"]),
+                "source_stage": row["source_stage"],
+                "content": row["content"],
+                "content_hash": row["content_hash"],
+                "validation_valid": bool(row["validation_valid"]),
+                "violation_codes": json.loads(
+                    row["violation_codes_json"]
+                ),
+                "candidate_committed": bool(
+                    row["candidate_committed"]
+                ),
+                "created_at": row["created_at"],
+            }
+            for row in rows
+        ]
+
+    def select_scene_checkpoint(
+        self,
+        run_id: str,
+        *,
+        scene_id: str | None = None,
+        scene_order: int | None = None,
+        source_digest: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Select the longest contiguous, accepted scene prefix in a run lineage.
+
+        Scene revisions are workflow candidates, not manuscript revisions.  A
+        resume may therefore reuse only candidates that were both validated and
+        committed by the Scene Engine, and only when their chapter-plan binding
+        and source digest match the parent request.  The returned prefix is
+        suitable for initializing a segmented workflow; callers must still run
+        the normal review/acceptance gates before anything becomes authoritative.
+        """
+
+        parent = self.get_run(run_id)
+        request = parent.get("request") or {}
+        chapter_plan_id = str(request.get("chapter_plan_id") or "").strip()
+        chapter_plan_revision = request.get("chapter_plan_revision")
+        if not chapter_plan_id or chapter_plan_revision is None:
+            return None
+
+        requested_order: int | None = None
+        if scene_order is not None:
+            requested_order = int(scene_order)
+            if requested_order < 0:
+                raise ValueError("scene_order must be >= 0")
+
+        expected_source_digest = str(source_digest or "").strip()
+        source_digest_clause = ""
+        source_digest_params: tuple[Any, ...] = ()
+        if len(expected_source_digest) == 64:
+            source_digest_clause = " AND source_digest = ?"
+            source_digest_params = (expected_source_digest,)
+
+        # Build the exact ancestor chain.  Sibling runs sharing a root must not
+        # contribute candidates to one another.
+        lineage: list[str] = []
+        current_id: str | None = run_id
+        with self._connect() as conn:
+            while current_id:
+                row = conn.execute(
+                    "SELECT run_id, parent_run_id FROM workflow_runs WHERE run_id = ?",
+                    (current_id,),
+                ).fetchone()
+                if row is None:
+                    break
+                lineage.append(str(row["run_id"]))
+                current_id = row["parent_run_id"]
+
+            if not lineage:
+                return None
+
+            placeholders = ",".join("?" for _ in lineage)
+            candidate_rows = conn.execute(
+                f"""
+                SELECT * FROM workflow_scene_revisions
+                WHERE run_id IN ({placeholders})
+                  AND chapter_plan_id = ?
+                  AND chapter_plan_revision = ?
+                  AND validation_valid = 1
+                  AND candidate_committed = 1
+                  AND content <> ''
+                  {source_digest_clause}
+                ORDER BY scene_order ASC, retry_index DESC,
+                         attempt_index DESC, created_at DESC
+                """,
+                (
+                    *lineage,
+                    chapter_plan_id,
+                    int(chapter_plan_revision),
+                    *source_digest_params,
+                ),
+            ).fetchall()
+
+        if not candidate_rows:
+            return None
+
+        # Prefer the explicitly requested scene identity/order when supplied.
+        if scene_id is not None:
+            scene_id = str(scene_id).strip()
+            matching = [row for row in candidate_rows if row["scene_id"] == scene_id]
+            if not matching:
+                return None
+            requested_order = int(matching[0]["scene_order"])
+
+        # The most recent valid revision for each coordinate wins.  The query is
+        # already ordered accordingly, so the first row per scene_order is used.
+        selected_by_order: dict[int, sqlite3.Row] = {}
+        for row in candidate_rows:
+            order = int(row["scene_order"])
+            if requested_order is not None and order > requested_order:
+                continue
+            if (
+                scene_id is not None
+                and order == requested_order
+                and str(row["scene_id"]) != scene_id
+            ):
+                continue
+            selected_by_order.setdefault(order, row)
+
+        if not selected_by_order or 1 not in selected_by_order:
+            return None
+
+        source_digest = str(selected_by_order[1]["source_digest"])
+        selected: list[sqlite3.Row] = []
+        expected_order = 1
+        while expected_order in selected_by_order:
+            row = selected_by_order[expected_order]
+            if str(row["source_digest"]) != source_digest:
+                break
+            selected.append(row)
+            expected_order += 1
+
+        if not selected:
+            return None
+        if requested_order is not None and len(selected) < requested_order:
+            return None
+
+        prefix_content = "\n\n".join(str(row["content"]) for row in selected).strip()
+        if not prefix_content:
+            return None
+
+        return {
+            "run_id": run_id,
+            "source_run_id": str(selected[-1]["run_id"]),
+            "scene_order": len(selected),
+            "scene_id": str(selected[-1]["scene_id"]),
+            "scene_revision_ids": [str(row["scene_revision_id"]) for row in selected],
+            "scene_ids": [str(row["scene_id"]) for row in selected],
+            "source_digest": source_digest,
+            "chapter_plan_id": chapter_plan_id,
+            "chapter_plan_revision": int(chapter_plan_revision),
+            "prefix_content": prefix_content,
+            "prefix_content_hash": hashlib.sha256(prefix_content.encode("utf-8")).hexdigest(),
+        }
 
     def list_runs(
         self,
@@ -987,6 +1348,20 @@ class WorkflowRunStorage:
                 ._run_row_to_dict(
                     row
                 )
+            )
+
+            # Expose only the identifiers needed to correlate specialized
+            # workspaces with a run, not the complete request metadata.
+            request_payload = value.get("request") or {}
+            request_metadata = request_payload.get("metadata") or {}
+            value["generation_target"] = request_metadata.get(
+                "generation_target"
+            )
+            value["book_revision_branch_id"] = request_metadata.get(
+                "book_revision_branch_id"
+            )
+            value["book_revision_task_id"] = request_metadata.get(
+                "book_revision_task_id"
             )
 
             value.pop(

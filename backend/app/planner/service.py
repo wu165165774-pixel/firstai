@@ -14,6 +14,7 @@ from app.novels.schemas import (
     StoryArc,
     StoryArcCreate,
     StoryBible,
+    normalize_entity_name,
 )
 from app.novels.service import NovelProjectService
 from app.novels.storage import NovelEntityReferenceError
@@ -49,6 +50,12 @@ class PlannerAcceptanceConflictError(RuntimeError):
 
 class PlannerService:
     CONTEXT_CHAR_BUDGET = 3600
+    OUTPUT_ERROR_CHAR_BUDGET = 1800
+    RETRY_MAX_TOKENS = {
+        "novel_plan": 5000,
+        "story_arc": 3600,
+        "chapter_plan": 3200,
+    }
     STORY_ARC_INDEX_LIMIT = 24
     NEARBY_CHAPTER_LIMIT = 12
 
@@ -494,6 +501,12 @@ class PlannerService:
         self,
         novel_id: str,
         request: PlannerGenerateRequest,
+        *,
+        story_bible_candidate: Any | None = None,
+        novel_plan_candidate: NovelPlanCandidate | None = None,
+        existing_story_arc_candidates: list[Any] | None = None,
+        story_arc_candidate: StoryArcCandidate | None = None,
+        nearby_chapter_plan_candidates: list[Any] | None = None,
     ) -> tuple[
         NovelProject,
         StoryBible,
@@ -504,14 +517,64 @@ class PlannerService:
         project = self.novel_service.get_project(novel_id)
         bible = self.novel_service.get_story_bible(novel_id)
         plan = self.novel_service.get_novel_plan(novel_id)
-        bible_context = self._story_bible_context(
-            novel_id,
-            bible,
+        candidate_story_arc_context = (
+            request.target == "story_arc"
+            and story_bible_candidate is not None
+            and novel_plan_candidate is not None
+        )
+        candidate_chapter_context = (
+            request.target == "chapter_plan"
+            and story_bible_candidate is not None
+            and novel_plan_candidate is not None
+            and story_arc_candidate is not None
+        )
+        if story_bible_candidate is not None and (
+            request.target != "novel_plan"
+            and not candidate_story_arc_context
+            and not candidate_chapter_context
+        ):
+            raise PlannerCoordinateError(
+                "Story Bible candidate context requires novel_plan "
+                "generation or paired Story Arc candidate context."
+            )
+        if novel_plan_candidate is not None and not (
+            candidate_story_arc_context or candidate_chapter_context
+        ):
+            raise PlannerCoordinateError(
+                "Novel Plan candidate context is only supported for "
+                "Story Arc generation with Story Bible candidate context."
+            )
+        if existing_story_arc_candidates and not candidate_story_arc_context:
+            raise PlannerCoordinateError(
+                "Story Arc candidate index requires paired Blueprint "
+                "candidate context."
+            )
+        if story_arc_candidate is not None and not candidate_chapter_context:
+            raise PlannerCoordinateError(
+                "Story Arc candidate context is only supported for "
+                "Chapter Plan generation with paired Blueprint context."
+            )
+        if nearby_chapter_plan_candidates and not candidate_chapter_context:
+            raise PlannerCoordinateError(
+                "Chapter candidate index requires paired Blueprint "
+                "candidate context."
+            )
+        bible_context = (
+            self._dump_model(story_bible_candidate)
+            if story_bible_candidate is not None
+            else self._story_bible_context(
+                novel_id,
+                bible,
+            )
         )
 
         selected_arc: StoryArc | None = None
 
-        if request.target in {"story_arc", "chapter_plan"}:
+        if (
+            request.target in {"story_arc", "chapter_plan"}
+            and not candidate_story_arc_context
+            and not candidate_chapter_context
+        ):
             if plan.is_stale:
                 raise PlannerSourceStaleError(
                     "Novel Plan is stale; refresh Novel Plan before "
@@ -521,24 +584,52 @@ class PlannerService:
         if request.target == "novel_plan":
             context = {
                 "project": self._dump_model(project),
-                "story_bible": bible_context,
+                (
+                    "story_bible_candidate"
+                    if story_bible_candidate is not None
+                    else "story_bible"
+                ): bible_context,
                 "current_novel_plan": self._dump_model(plan),
             }
 
         elif request.target == "story_arc":
-            arcs = self.novel_service.list_story_arcs(
-                novel_id,
-                limit=self.STORY_ARC_INDEX_LIMIT,
+            arcs = (
+                list(existing_story_arc_candidates or [])
+                if candidate_story_arc_context
+                else self.novel_service.list_story_arcs(
+                    novel_id,
+                    limit=self.STORY_ARC_INDEX_LIMIT,
+                )
             )
 
             context = {
                 "project": self._dump_model(project),
-                "story_bible": bible_context,
-                "novel_plan": self._dump_model(plan),
-                "existing_story_arcs": [
-                    self._story_arc_index_item(item)
-                    for item in arcs
-                ],
+                (
+                    "story_bible_candidate"
+                    if candidate_story_arc_context
+                    else "story_bible"
+                ): bible_context,
+                (
+                    "novel_plan_candidate"
+                    if candidate_story_arc_context
+                    else "novel_plan"
+                ): self._dump_model(
+                    novel_plan_candidate
+                    if candidate_story_arc_context
+                    else plan
+                ),
+                (
+                    "existing_story_arc_candidates"
+                    if candidate_story_arc_context
+                    else "existing_story_arcs"
+                ): (
+                    [self._dump_model(item) for item in arcs]
+                    if candidate_story_arc_context
+                    else [
+                        self._story_arc_index_item(item)
+                        for item in arcs
+                    ]
+                ),
             }
 
         else:
@@ -546,34 +637,52 @@ class PlannerService:
             assert request.arc_id is not None
             assert request.chapter_number is not None
 
-            selected_arc = self.novel_service.get_story_arc(
-                novel_id,
-                request.arc_id,
-            )
-
-            if selected_arc.is_stale:
-                raise PlannerSourceStaleError(
-                    "Story Arc is stale; refresh Story Arc before "
-                    "generating chapter_plan."
+            if candidate_chapter_context:
+                context = {
+                    "project": self._dump_model(project),
+                    "story_bible_candidate": bible_context,
+                    "novel_plan_candidate": self._dump_model(
+                        novel_plan_candidate
+                    ),
+                    "selected_story_arc_candidate": self._dump_model(
+                        story_arc_candidate
+                    ),
+                    "nearby_chapter_plan_candidates": [
+                        self._dump_model(item)
+                        for item in list(
+                            nearby_chapter_plan_candidates or []
+                        )[-self.NEARBY_CHAPTER_LIMIT :]
+                    ],
+                }
+            else:
+                selected_arc = self.novel_service.get_story_arc(
+                    novel_id,
+                    request.arc_id,
                 )
 
-            chapters = self.novel_service.list_chapter_plans(
-                novel_id,
-                limit=500,
-            )
+                if selected_arc.is_stale:
+                    raise PlannerSourceStaleError(
+                        "Story Arc is stale; refresh Story Arc before "
+                        "generating chapter_plan."
+                    )
 
-            context = {
-                "project": self._dump_model(project),
-                "story_bible": bible_context,
-                "novel_plan": self._dump_model(plan),
-                "selected_story_arc": self._dump_model(
-                    selected_arc
-                ),
-                "nearby_chapter_plans": self._nearby_chapters(
-                    chapters,
-                    request.chapter_number,
-                ),
-            }
+                chapters = self.novel_service.list_chapter_plans(
+                    novel_id,
+                    limit=500,
+                )
+
+                context = {
+                    "project": self._dump_model(project),
+                    "story_bible": bible_context,
+                    "novel_plan": self._dump_model(plan),
+                    "selected_story_arc": self._dump_model(
+                        selected_arc
+                    ),
+                    "nearby_chapter_plans": self._nearby_chapters(
+                        chapters,
+                        request.chapter_number,
+                    ),
+                }
 
         context = self._fit_context(context)
 
@@ -584,6 +693,150 @@ class PlannerService:
             selected_arc,
             context,
         )
+
+    @staticmethod
+    def _validate_candidate_story_arc_references(
+        candidate: StoryArcCandidate,
+        story_bible_candidate: Any,
+        novel_plan_candidate: NovelPlanCandidate,
+    ) -> None:
+        lookup: dict[str, str] = {}
+        for character in story_bible_candidate.characters:
+            canonical = normalize_entity_name(character.canonical_name)
+            for reference in (
+                character.canonical_name,
+                *character.aliases,
+            ):
+                normalized = normalize_entity_name(reference)
+                if normalized:
+                    lookup[normalized] = canonical
+        for arc in novel_plan_candidate.character_arcs:
+            canonical = (
+                lookup.get(normalize_entity_name(arc.character_name))
+                or lookup.get(normalize_entity_name(arc.character_id))
+            )
+            if canonical is None:
+                raise PlannerOutputError(
+                    "Novel Plan candidate character cannot be resolved "
+                    f"against Story Bible candidate: {arc.character_id}"
+                )
+            lookup[normalize_entity_name(arc.character_id)] = canonical
+            if arc.character_name:
+                lookup[normalize_entity_name(arc.character_name)] = canonical
+
+        def resolve(reference: str, source: str) -> str:
+            canonical = lookup.get(normalize_entity_name(reference))
+            if canonical is None:
+                raise PlannerOutputError(
+                    "Story Arc candidate contains an invalid Blueprint "
+                    f"character reference: source={source}, "
+                    f"reference={reference}"
+                )
+            return canonical
+
+        for index, progression in enumerate(
+            candidate.character_progression
+        ):
+            canonical = resolve(
+                progression.character_id,
+                f"character_progression[{index}].character_id",
+            )
+            if progression.character_name:
+                named = resolve(
+                    progression.character_name,
+                    f"character_progression[{index}].character_name",
+                )
+                if named != canonical:
+                    raise PlannerOutputError(
+                        "Story Arc candidate character ID/name conflict: "
+                        f"character_progression[{index}]"
+                    )
+        for beat_index, turning_point in enumerate(
+            candidate.turning_points
+        ):
+            for entity_index, character_id in enumerate(
+                turning_point.character_ids
+            ):
+                resolve(
+                    character_id,
+                    "turning_points"
+                    f"[{beat_index}].character_ids[{entity_index}]",
+                )
+
+    @staticmethod
+    def _validate_candidate_chapter_references(
+        candidate: ChapterPlanCandidate,
+        story_bible_candidate: Any,
+        novel_plan_candidate: NovelPlanCandidate,
+    ) -> None:
+        characters: dict[str, str] = {}
+        locations: set[str] = set()
+        for character in story_bible_candidate.characters:
+            canonical = normalize_entity_name(character.canonical_name)
+            for reference in (
+                character.canonical_name,
+                *character.aliases,
+            ):
+                normalized = normalize_entity_name(reference)
+                if normalized:
+                    characters[normalized] = canonical
+        for location in story_bible_candidate.locations:
+            for reference in (location.name,):
+                normalized = normalize_entity_name(reference)
+                if normalized:
+                    locations.add(normalized)
+        for arc in novel_plan_candidate.character_arcs:
+            canonical = (
+                characters.get(normalize_entity_name(arc.character_name))
+                or characters.get(normalize_entity_name(arc.character_id))
+            )
+            if canonical is None:
+                raise PlannerOutputError(
+                    "Novel Plan candidate character cannot be resolved "
+                    f"against Story Bible candidate: {arc.character_id}"
+                )
+            characters[normalize_entity_name(arc.character_id)] = canonical
+            if arc.character_name:
+                characters[
+                    normalize_entity_name(arc.character_name)
+                ] = canonical
+
+        def require_character(reference: str, source: str) -> None:
+            if normalize_entity_name(reference) not in characters:
+                raise PlannerOutputError(
+                    "Chapter Plan candidate contains an invalid Blueprint "
+                    f"character reference: source={source}, "
+                    f"reference={reference}"
+                )
+
+        if candidate.pov_character_id:
+            require_character(
+                candidate.pov_character_id,
+                "pov_character_id",
+            )
+            if candidate.pov_character_name:
+                require_character(
+                    candidate.pov_character_name,
+                    "pov_character_name",
+                )
+        for beat_index, beat in enumerate(candidate.scene_beats):
+            for entity_index, character_id in enumerate(
+                beat.character_ids
+            ):
+                require_character(
+                    character_id,
+                    "scene_beats"
+                    f"[{beat_index}].character_ids[{entity_index}]",
+                )
+            if (
+                beat.location_id
+                and normalize_entity_name(beat.location_id) not in locations
+            ):
+                raise PlannerOutputError(
+                    "Chapter Plan candidate contains an invalid Blueprint "
+                    f"location reference: scene_beats[{beat_index}]."
+                    f"location_id={beat.location_id}"
+                )
 
     @staticmethod
     def _source_revisions(
@@ -711,18 +964,202 @@ class PlannerService:
             "target": request.target,
             "author_instruction": request.instruction,
             "fixed_coordinates": self._fixed_coordinates(request),
+            "output_limits": {
+                "novel_plan": (
+                    "8-12 main plot beats, 3-6 character arcs, "
+                    "2-5 volume plans"
+                ),
+                "story_arc": (
+                    "at most 6 turning points and 6 character "
+                    "progression entries"
+                ),
+                "chapter_plan": (
+                    "at most 8 scene beats and 6 continuity "
+                    "dependencies"
+                ),
+            }[request.target]
+            + "; at most two concise sentences per prose field and five "
+            "items per string list; prefer complete JSON over extra detail",
             "candidate_json_schema": schema,
             "authoritative_context": context,
         }
+        if (
+            request.target == "novel_plan"
+            and "story_bible_candidate" in context
+        ):
+            payload["character_reference_policy"] = (
+                "Use each Story Bible candidate canonical_name exactly as "
+                "character_id and character_name; use the same exact names "
+                "in main_plot.character_ids. The acceptance boundary will "
+                "replace them with registered entity IDs."
+            )
+        if (
+            request.target == "story_arc"
+            and "novel_plan_candidate" in context
+        ):
+            payload["character_reference_policy"] = (
+                "Use character_id values exactly as provided by "
+                "novel_plan_candidate.character_arcs and matching Story "
+                "Bible candidate names. Do not invent entity IDs."
+            )
+        if (
+            request.target == "chapter_plan"
+            and "selected_story_arc_candidate" in context
+        ):
+            payload["candidate_reference_policy"] = (
+                "Preserve fixed arc_id and chapter_number. Use character "
+                "references from novel_plan_candidate and location names "
+                "from story_bible_candidate exactly; do not invent entity "
+                "IDs."
+            )
 
         return (
             "Generate one planning candidate from the following "
-            "request. Return JSON only.\n\n"
+            "request. Return exactly one complete JSON object only.\n\n"
             + json.dumps(
                 payload,
                 ensure_ascii=False,
                 separators=(",", ":"),
             )
+        )
+
+    @classmethod
+    def _retry_instruction(
+        cls,
+        request: PlannerGenerateRequest,
+        context: dict[str, Any],
+        error: PlannerOutputError,
+        *,
+        truncated: bool,
+    ) -> str:
+        model = candidate_model(request.target)
+        schema = cls._compact_schema(model.model_json_schema())
+        payload = {
+            "target": request.target,
+            "author_instruction": request.instruction,
+            "fixed_coordinates": cls._fixed_coordinates(request),
+            "candidate_json_schema": schema,
+            "authoritative_context": context,
+            "previous_output_error": str(error)[
+                : cls.OUTPUT_ERROR_CHAR_BUDGET
+            ],
+        }
+        if (
+            request.target == "novel_plan"
+            and "story_bible_candidate" in context
+        ):
+            payload["character_reference_policy"] = (
+                "Use each Story Bible candidate canonical_name exactly as "
+                "character_id and character_name; use the same exact names "
+                "in main_plot.character_ids. The acceptance boundary will "
+                "replace them with registered entity IDs."
+            )
+        if (
+            request.target == "story_arc"
+            and "novel_plan_candidate" in context
+        ):
+            payload["character_reference_policy"] = (
+                "Use character_id values exactly as provided by "
+                "novel_plan_candidate.character_arcs and matching Story "
+                "Bible candidate names. Do not invent entity IDs."
+            )
+        if (
+            request.target == "chapter_plan"
+            and "selected_story_arc_candidate" in context
+        ):
+            payload["candidate_reference_policy"] = (
+                "Preserve fixed arc_id and chapter_number. Use character "
+                "references from novel_plan_candidate and location names "
+                "from story_bible_candidate exactly; do not invent entity "
+                "IDs."
+            )
+        target_limits = {
+            "novel_plan": (
+                "Use 8-12 main plot beats, 3-6 character arcs, and "
+                "2-5 volume plans."
+            ),
+            "story_arc": (
+                "Use no more than 6 turning points and 6 character "
+                "progression entries."
+            ),
+            "chapter_plan": (
+                "Use no more than 8 scene beats and 6 continuity "
+                "dependencies."
+            ),
+        }
+        return (
+            "The previous Planner output was "
+            + ("truncated before completion. " if truncated else "invalid. ")
+            + "Regenerate this candidate from scratch; do not explain, "
+            "repair, or continue the previous output. Return exactly one "
+            "complete JSON object matching candidate_json_schema. Output "
+            "JSON only, with valid commas, double-quoted strings, escaped "
+            "line breaks, and every quote, bracket, and brace closed. "
+            + target_limits[request.target]
+            + " Limit every prose field to two concise sentences and every "
+            "string list to five items. Prefer a shorter complete object "
+            "over extra detail. Preserve all fixed coordinates exactly.\n\n"
+            + json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        )
+
+    @classmethod
+    def _retry_max_tokens(
+        cls,
+        request: PlannerGenerateRequest,
+    ) -> int:
+        return max(
+            request.max_tokens or 0,
+            cls.RETRY_MAX_TOKENS[request.target],
+        )
+
+    @staticmethod
+    def _agent_context(
+        *,
+        project: NovelProject,
+        novel_id: str,
+        request: PlannerGenerateRequest,
+        instruction: str,
+        source_revisions: PlannerSourceRevisions,
+        authoritative_context: dict[str, Any],
+        attempt: int,
+        story_bible_context: str = "authoritative",
+        max_tokens: int | None = None,
+    ) -> AgentContext:
+        retry = attempt > 1
+        context_chars = len(
+            json.dumps(
+                authoritative_context,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+        )
+        return AgentContext(
+            user_id=project.user_id,
+            novel_id=novel_id,
+            instruction=instruction,
+            provider=request.provider,
+            model=request.model,
+            use_memory=request.use_memory,
+            use_canon=False,
+            task_mode="creative",
+            reasoning_effort=("none" if retry else request.reasoning_effort),
+            temperature=(0.0 if retry else request.temperature),
+            max_tokens=(
+                request.max_tokens
+                if max_tokens is None
+                else max_tokens
+            ),
+            metadata={
+                "planner_target": request.target,
+                "planner_generation_attempt": attempt,
+                "planner_structured_output_retry": retry,
+                "planner_source_revisions": source_revisions.model_dump(),
+                "planner_persisted": False,
+                "planner_context_mode": "target_aware_compact",
+                "planner_context_chars": context_chars,
+                "planner_prompt_chars": len(instruction),
+                "planner_story_bible_context": story_bible_context,
+            },
         )
 
     @staticmethod
@@ -762,6 +1199,12 @@ class PlannerService:
         self,
         novel_id: str,
         request: PlannerGenerateRequest,
+        *,
+        story_bible_candidate: Any | None = None,
+        novel_plan_candidate: NovelPlanCandidate | None = None,
+        existing_story_arc_candidates: list[Any] | None = None,
+        story_arc_candidate: StoryArcCandidate | None = None,
+        nearby_chapter_plan_candidates: list[Any] | None = None,
     ) -> PlannerGenerateResult:
         (
             project,
@@ -772,6 +1215,15 @@ class PlannerService:
         ) = self._build_context(
             novel_id,
             request,
+            story_bible_candidate=story_bible_candidate,
+            novel_plan_candidate=novel_plan_candidate,
+            existing_story_arc_candidates=(
+                existing_story_arc_candidates
+            ),
+            story_arc_candidate=story_arc_candidate,
+            nearby_chapter_plan_candidates=(
+                nearby_chapter_plan_candidates
+            ),
         )
 
         source_revisions = self._source_revisions(
@@ -786,62 +1238,111 @@ class PlannerService:
             authoritative_context,
         )
 
-        context = AgentContext(
-            user_id=project.user_id,
-            novel_id=novel_id,
-            instruction=instruction,
-            provider=request.provider,
-            model=request.model,
-            use_memory=request.use_memory,
-            use_canon=False,
-            task_mode="creative",
-            reasoning_effort=request.reasoning_effort,
-            temperature=request.temperature,
-            max_tokens=request.max_tokens,
-            metadata={
-                "planner_target": request.target,
-                "planner_source_revisions": (
-                    source_revisions.model_dump()
-                ),
-                "planner_persisted": False,
-                "planner_context_mode": "target_aware_compact",
-                "planner_context_chars": len(
-                    json.dumps(
-                        authoritative_context,
-                        ensure_ascii=False,
-                        separators=(",", ":"),
-                    )
-                ),
-                "planner_prompt_chars": len(instruction),
-            },
-        )
-
         result = await self.agent_manager.execute(
             agent_name="planner",
-            context=context,
+            context=self._agent_context(
+                project=project,
+                novel_id=novel_id,
+                request=request,
+                instruction=instruction,
+                source_revisions=source_revisions,
+                authoritative_context=authoritative_context,
+                attempt=1,
+                story_bible_context=(
+                    "candidate"
+                    if story_bible_candidate is not None
+                    else "authoritative"
+                ),
+            ),
         )
 
-        candidate = parse_candidate(
-            request.target,
-            result.content,
-        )
+        first_output_error: str | None = None
+        first_finish_reason = result.finish_reason
+        final_instruction = instruction
+        try:
+            candidate = parse_candidate(request.target, result.content)
+        except PlannerOutputError as exc:
+            first_output_error = str(exc)
+            retry_instruction = self._retry_instruction(
+                request,
+                authoritative_context,
+                exc,
+                truncated=(
+                    result.finish_reason == "length"
+                    or "Unterminated string" in str(exc)
+                    or "does not contain a JSON object" in str(exc)
+                ),
+            )
+            final_instruction = retry_instruction
+            result = await self.agent_manager.execute(
+                agent_name="planner",
+                context=self._agent_context(
+                    project=project,
+                    novel_id=novel_id,
+                    request=request,
+                    instruction=retry_instruction,
+                    source_revisions=source_revisions,
+                    authoritative_context=authoritative_context,
+                    attempt=2,
+                    story_bible_context=(
+                        "candidate"
+                        if story_bible_candidate is not None
+                        else "authoritative"
+                    ),
+                    max_tokens=self._retry_max_tokens(request),
+                ),
+            )
+            try:
+                candidate = parse_candidate(request.target, result.content)
+            except PlannerOutputError as retry_exc:
+                raise PlannerOutputError(
+                    "Planner structured output remained invalid after "
+                    "one automatic retry "
+                    f"(first_finish_reason={first_finish_reason or 'unknown'}, "
+                    f"retry_finish_reason={result.finish_reason or 'unknown'}): "
+                    f"{retry_exc}"
+                ) from retry_exc
 
         self._validate_fixed_coordinates(
             request,
             candidate,
         )
 
-        try:
-            self.novel_service.validate_planning_entity_references(
-                novel_id,
-                request.target,
+        if (
+            request.target == "story_arc"
+            and story_bible_candidate is not None
+            and novel_plan_candidate is not None
+        ):
+            assert isinstance(candidate, StoryArcCandidate)
+            self._validate_candidate_story_arc_references(
                 candidate,
+                story_bible_candidate,
+                novel_plan_candidate,
             )
-        except NovelEntityReferenceError as exc:
-            raise PlannerOutputError(
-                "Planner candidate contains an invalid canonical "
-                f"entity reference: {exc}"
-            ) from exc
+        elif (
+            request.target == "chapter_plan"
+            and story_bible_candidate is not None
+            and novel_plan_candidate is not None
+            and story_arc_candidate is not None
+        ):
+            assert isinstance(candidate, ChapterPlanCandidate)
+            self._validate_candidate_chapter_references(
+                candidate,
+                story_bible_candidate,
+                novel_plan_candidate,
+            )
+        else:
+            try:
+                self.novel_service.validate_planning_entity_references(
+                    novel_id,
+                    request.target,
+                    candidate,
+                )
+            except NovelEntityReferenceError as exc:
+                raise PlannerOutputError(
+                    "Planner candidate contains an invalid canonical "
+                    f"entity reference: {exc}"
+                ) from exc
 
         metadata = dict(result.metadata or {})
         metadata.update(
@@ -858,9 +1359,35 @@ class PlannerService:
                         separators=(",", ":"),
                     )
                 ),
-                "planner_prompt_chars": len(instruction),
+                "planner_prompt_chars": len(final_instruction),
+                "planner_generation_attempts": (
+                    2 if first_output_error else 1
+                ),
+                "planner_structured_output_retried": bool(
+                    first_output_error
+                ),
+                "planner_first_finish_reason": first_finish_reason,
+                "planner_story_bible_context": (
+                    "candidate"
+                    if story_bible_candidate is not None
+                    else "authoritative"
+                ),
+                "planner_novel_plan_context": (
+                    "candidate"
+                    if novel_plan_candidate is not None
+                    else "authoritative"
+                ),
+                "planner_story_arc_context": (
+                    "candidate"
+                    if story_arc_candidate is not None
+                    else "authoritative"
+                ),
             }
         )
+        if first_output_error:
+            metadata["planner_first_output_error"] = first_output_error[
+                : self.OUTPUT_ERROR_CHAR_BUDGET
+            ]
 
         return PlannerGenerateResult(
             target=request.target,

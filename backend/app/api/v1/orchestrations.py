@@ -7,7 +7,11 @@ from app.orchestrator.schemas import (
     NovelOrchestrationCreateRequest,
     NovelOrchestrationCreateResponse,
     NovelOrchestrationListResponse,
+    NovelOrchestrationRecoveryResponse,
+    NovelOrchestrationRecoveryActionRequest,
     NovelOrchestrationResponse,
+    NovelOrchestrationRevokeAuthorizationRequest,
+    NovelOrchestrationUpdateAuthorizationRequest,
     NovelOrchestrationRetryRequest,
 )
 from app.orchestrator.service import NovelOrchestrationService
@@ -110,6 +114,57 @@ async def get_novel_orchestration(
     return NovelOrchestrationResponse(data=detail)
 
 
+@router.get(
+    "/{novel_id}/orchestrations/{orchestration_id}/recovery",
+    response_model=NovelOrchestrationRecoveryResponse,
+)
+async def assess_novel_orchestration_recovery(
+    novel_id: str,
+    orchestration_id: str,
+    expected_revision: int | None = Query(default=None, ge=1),
+) -> NovelOrchestrationRecoveryResponse:
+    try:
+        assessment = service.assess_recovery(
+            novel_id,
+            orchestration_id,
+            expected_revision=expected_revision,
+        )
+    except NovelOrchestrationNotFoundError as exc:
+        raise _not_found(exc) from exc
+    except NovelOrchestrationConflictError as exc:
+        raise _conflict(exc) from exc
+    return NovelOrchestrationRecoveryResponse(data=assessment)
+
+
+@router.post(
+    "/{novel_id}/orchestrations/{orchestration_id}/recovery",
+    response_model=NovelOrchestrationResponse,
+)
+async def recover_novel_orchestration(
+    novel_id: str,
+    orchestration_id: str,
+    payload: NovelOrchestrationRecoveryActionRequest,
+    request: Request,
+) -> NovelOrchestrationResponse:
+    try:
+        if payload.action in {"retry", "advance", "resume"}:
+            _ensure_worker(request)
+        detail = service.recover(
+            novel_id,
+            orchestration_id,
+            expected_revision=payload.expected_revision,
+            action=payload.action,
+            reset_attempts=payload.reset_attempts,
+        )
+    except NovelOrchestrationNotFoundError as exc:
+        raise _not_found(exc) from exc
+    except NovelOrchestrationConflictError as exc:
+        raise _conflict(exc) from exc
+    except WorkflowAdmissionError as exc:
+        raise _admission(exc) from exc
+    return NovelOrchestrationResponse(data=detail)
+
+
 @router.post(
     "/{novel_id}/orchestrations/{orchestration_id}/advance",
     response_model=NovelOrchestrationResponse,
@@ -181,6 +236,55 @@ async def resume_novel_orchestration(
         raise _conflict(exc) from exc
     except WorkflowAdmissionError as exc:
         raise _admission(exc) from exc
+    return NovelOrchestrationResponse(data=detail)
+
+
+@router.post(
+    "/{novel_id}/orchestrations/{orchestration_id}/revoke-authorization",
+    response_model=NovelOrchestrationResponse,
+)
+async def revoke_novel_orchestration_authorization(
+    novel_id: str,
+    orchestration_id: str,
+    payload: NovelOrchestrationRevokeAuthorizationRequest,
+) -> NovelOrchestrationResponse:
+    try:
+        detail = service.revoke_authorization(
+            novel_id,
+            orchestration_id,
+            expected_revision=payload.expected_revision,
+            reason=payload.reason,
+        )
+    except NovelOrchestrationNotFoundError as exc:
+        raise _not_found(exc) from exc
+    except NovelOrchestrationConflictError as exc:
+        raise _conflict(exc) from exc
+    return NovelOrchestrationResponse(data=detail)
+
+
+@router.post(
+    "/{novel_id}/orchestrations/{orchestration_id}/update-authorization",
+    response_model=NovelOrchestrationResponse,
+)
+async def update_novel_orchestration_authorization(
+    novel_id: str,
+    orchestration_id: str,
+    payload: NovelOrchestrationUpdateAuthorizationRequest,
+) -> NovelOrchestrationResponse:
+    try:
+        detail = service.update_authorization(
+            novel_id,
+            orchestration_id,
+            expected_revision=payload.expected_revision,
+            authorization_id=payload.authorization_id,
+            authorization_revision=payload.authorization_revision,
+            authorization_expires_at=payload.authorization_expires_at,
+            reason=payload.reason,
+        )
+    except NovelOrchestrationNotFoundError as exc:
+        raise _not_found(exc) from exc
+    except NovelOrchestrationConflictError as exc:
+        raise _conflict(exc) from exc
     return NovelOrchestrationResponse(data=detail)
 
 

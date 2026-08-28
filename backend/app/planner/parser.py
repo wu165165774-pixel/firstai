@@ -23,12 +23,74 @@ _CANDIDATE_MODELS = {
     "chapter_plan": ChapterPlanCandidate,
 }
 
+_CANDIDATE_ROOT_KEYS = {
+    "novel_plan": {
+        "story_premise",
+        "core_conflict",
+        "central_question",
+        "ending_direction",
+        "themes",
+        "main_plot",
+        "plot_beats",
+        "character_arcs",
+        "character_development",
+        "volume_plans",
+        "volume_structure",
+    },
+    "story_arc": {
+        "volume_number",
+        "arc_number",
+        "title",
+    },
+    "chapter_plan": {
+        "arc_id",
+        "chapter_number",
+        "title",
+    },
+}
+
 
 def candidate_model(target: PlannerTarget):
     return _CANDIDATE_MODELS[target]
 
 
-def extract_json_object(content: str) -> dict:
+def _top_level_object_starts(text: str) -> list[int]:
+    starts: list[int] = []
+    containers: list[str] = []
+    in_string = False
+    escaped = False
+
+    for index, character in enumerate(text):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                in_string = False
+            continue
+
+        if character == '"':
+            in_string = True
+        elif character == "{":
+            if not containers:
+                starts.append(index)
+            containers.append("{")
+        elif character == "[":
+            containers.append("[")
+        elif character in "}]" and containers:
+            expected = "{" if character == "}" else "["
+            if containers[-1] == expected:
+                containers.pop()
+
+    return starts
+
+
+def extract_json_object(
+    content: str,
+    *,
+    required_root_keys: set[str] | None = None,
+) -> dict:
     text = (content or "").strip()
 
     if not text:
@@ -42,36 +104,65 @@ def extract_json_object(content: str) -> dict:
             lines = lines[:-1]
         text = "\n".join(lines).strip()
 
-    start = text.find("{")
-    end = text.rfind("}")
-
-    if start < 0 or end < start:
+    starts = _top_level_object_starts(text)
+    if not starts:
         raise PlannerOutputError(
             "Planner output does not contain a JSON object."
         )
 
-    raw = text[start : end + 1]
+    decoder = json.JSONDecoder()
+    first_error: json.JSONDecodeError | None = None
 
-    try:
-        value = json.loads(raw)
-    except json.JSONDecodeError as exc:
+    for start in starts:
+        try:
+            value, _ = decoder.raw_decode(text, start)
+        except json.JSONDecodeError as exc:
+            if first_error is None:
+                first_error = exc
+            continue
+
+        if not isinstance(value, dict):
+            continue
+        if required_root_keys and not required_root_keys.issubset(value):
+            continue
+        return value
+
+    if first_error is not None:
         raise PlannerOutputError(
-            f"Planner output is not valid JSON: {exc.msg}"
-        ) from exc
+            f"Planner output is not valid JSON: {first_error.msg}"
+        ) from first_error
 
-    if not isinstance(value, dict):
-        raise PlannerOutputError(
-            "Planner JSON root must be an object."
-        )
-
-    return value
+    raise PlannerOutputError(
+        "Planner output does not contain the required JSON object."
+    )
 
 
 def parse_candidate(
     target: PlannerTarget,
     content: str,
 ) -> PlannerCandidate:
+    required_keys = _CANDIDATE_ROOT_KEYS[target]
     payload = extract_json_object(content)
+    echoed_target = payload.get("target")
+    if echoed_target is not None:
+        if echoed_target != target:
+            raise PlannerOutputError(
+                "Planner JSON target does not match the requested target: "
+                f"expected={target}, actual={echoed_target}."
+            )
+        payload = dict(payload)
+        payload.pop("target")
+    if target == "novel_plan":
+        if not required_keys.intersection(payload):
+            raise PlannerOutputError(
+                "Planner Novel Plan JSON is missing planning fields."
+            )
+    elif not required_keys.issubset(payload):
+        missing = sorted(required_keys.difference(payload))
+        raise PlannerOutputError(
+            "Planner JSON is missing required root fields: "
+            + ", ".join(missing)
+        )
     model = candidate_model(target)
 
     try:

@@ -20,6 +20,7 @@ from app.workflows.schemas import (
 from app.workflows.storage import (
     WorkflowRunStorage,
 )
+from app.workflows.grounding import ChapterWorkflowGrounding
 
 
 def make_result(
@@ -161,6 +162,58 @@ class WorkflowRunPersistenceTests(
         return ChapterWorkflowRequest(
             **payload
         )
+
+    @staticmethod
+    def _scene_grounding_service():
+        grounding = ChapterWorkflowGrounding(
+            message="grounded",
+            metadata={
+                "chapter_number": 1,
+                "chapter_plan_id": "chapter-plan-1",
+                "chapter_plan_revision": 3,
+                "scene_plan_source_digest": "a" * 64,
+            },
+            target_word_count=2000,
+            scene_beats=("第一场", "第二场"),
+            segment_messages=("scene-1", "scene-2"),
+            segment_contracts=({}, {}),
+            opening_state="open",
+            closing_state="closed",
+        )
+
+        class Grounding:
+            novel_service = SimpleNamespace()
+
+            @staticmethod
+            def has_binding(request):
+                return True
+
+            @staticmethod
+            def resolve(request):
+                return grounding
+
+        return Grounding()
+
+    @staticmethod
+    def _empty_consistency_service():
+        class Consistency:
+            @staticmethod
+            def build_constraints(*args, **kwargs):
+                return SimpleNamespace(constraints=[])
+
+            @staticmethod
+            def render_constraints(*args, **kwargs):
+                return ""
+
+            @staticmethod
+            def check(*args, **kwargs):
+                return SimpleNamespace(conflicts=[])
+
+        return Consistency()
+
+    @staticmethod
+    def _unique_segment(offset: int) -> str:
+        return "".join(chr(0x3400 + offset + index) for index in range(1200))
 
     async def test_run_persists_events_and_versions(
         self,
@@ -344,6 +397,64 @@ class WorkflowRunPersistenceTests(
             child.execution_status,
             "succeeded",
         )
+
+    async def test_resume_uses_scene_prefix_and_skips_completed_scenes(self) -> None:
+        grounding = self._scene_grounding_service()
+        parent_manager = SimpleNamespace()
+        parent_manager.execute = AsyncMock(
+            side_effect=[
+                make_result(
+                    agent="chapter",
+                    content=self._unique_segment(0),
+                ),
+                make_result(
+                    agent="chapter",
+                    content="",
+                    success=False,
+                ),
+            ]
+        )
+        request = self._request(
+            chapter_plan_id="chapter-plan-1",
+            chapter_plan_revision=3,
+            scene_retry_attempts=0,
+        )
+        service = WorkflowRunService(
+            parent_manager,
+            self._storage(),
+            grounding_service=grounding,
+            consistency_service=self._empty_consistency_service(),
+        )
+        parent = await service.start(request)
+        self.assertEqual(parent.workflow_status, "draft_failed")
+        self.assertTrue(parent.resumable)
+
+        child_manager = SimpleNamespace()
+        child_manager.execute = AsyncMock(
+            side_effect=[
+                make_result(
+                    agent="chapter",
+                    content=self._unique_segment(2000),
+                ),
+                make_result(
+                    agent="review",
+                    content=review_json(approved=True),
+                ),
+            ]
+        )
+        resumed = await WorkflowRunService(
+            child_manager,
+            self._storage(),
+            grounding_service=grounding,
+            consistency_service=self._empty_consistency_service(),
+        ).resume(parent.run_id, {})
+
+        self.assertEqual(resumed.execution_status, "succeeded")
+        self.assertEqual(resumed.result.metadata["scene_checkpoint"]["scene_order"], 1)
+        self.assertEqual(child_manager.execute.await_count, 2)
+        first_call_context = child_manager.execute.await_args_list[0].kwargs["context"]
+        self.assertIn("scene beat 2 of 2", first_call_context.instruction)
+        self.assertNotIn("scene beat 1 of 2", first_call_context.instruction)
 
     async def test_successful_run_cannot_resume(
         self,
@@ -533,6 +644,26 @@ class WorkflowRunPersistenceTests(
             items[0].user_id,
             "user001",
         )
+
+    async def test_list_exposes_only_safe_book_revision_bindings(self) -> None:
+        storage = self._storage()
+        storage.create_run(self._request(metadata={
+            "generation_target": "book_revision",
+            "book_revision_branch_id": "branch-1",
+            "book_revision_task_id": "task-1",
+            "source_content_hash": "a" * 64,
+        }))
+
+        item = WorkflowRunService(
+            SimpleNamespace(),
+            storage,
+        ).list(novel_id="novel001")[0]
+
+        self.assertEqual(item.generation_target, "book_revision")
+        self.assertEqual(item.book_revision_branch_id, "branch-1")
+        self.assertEqual(item.book_revision_task_id, "task-1")
+        self.assertNotIn("request", item.model_dump())
+        self.assertNotIn("source_content_hash", item.model_dump())
 
     async def test_workflow_failure_is_persisted(
         self,
