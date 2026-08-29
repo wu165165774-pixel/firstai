@@ -377,6 +377,97 @@ class BookRevisionAssessmentBatchRequest(BaseModel):
         return self
 
 
+class BookRevisionActionAuthorizationCreateRequest(BaseModel):
+    """Create a bounded authorization for one exact post-acceptance plan."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    assessment_digest: str = Field(min_length=64, max_length=64)
+    plan_digest: str = Field(min_length=64, max_length=64)
+    actions: list[BookRevisionAssessmentAction] = Field(
+        min_length=1, max_length=5
+    )
+    expires_at: str = Field(min_length=1, max_length=64)
+    idempotency_key: str = Field(min_length=1, max_length=256)
+
+    @model_validator(mode="after")
+    def validate_actions(self) -> "BookRevisionActionAuthorizationCreateRequest":
+        if len(set(self.actions)) != len(self.actions):
+            raise ValueError("actions must not contain duplicates")
+        return self
+
+
+class BookRevisionActionAuthorizationRevokeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    expected_revision: int = Field(ge=1)
+    idempotency_key: str = Field(min_length=1, max_length=256)
+    reason: str = Field(default="", max_length=2000)
+
+
+class BookRevisionAuthorizedBatchRequest(BaseModel):
+    """Execute the exact batch named by a dedicated branch authorization."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    authorization_id: str = Field(min_length=1, max_length=128)
+    authorization_revision: int = Field(ge=1)
+    assessment_digest: str = Field(min_length=64, max_length=64)
+    plan_digest: str = Field(min_length=64, max_length=64)
+    actions: list[BookRevisionAssessmentAction] = Field(
+        min_length=1, max_length=5
+    )
+    idempotency_key: str = Field(min_length=1, max_length=256)
+
+    @model_validator(mode="after")
+    def validate_actions(self) -> "BookRevisionAuthorizedBatchRequest":
+        if len(set(self.actions)) != len(self.actions):
+            raise ValueError("actions must not contain duplicates")
+        return self
+
+
+class BookRevisionActionAuthorization(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    authorization_id: str = Field(min_length=1, max_length=128)
+    branch_id: str = Field(min_length=1, max_length=128)
+    novel_id: str = Field(min_length=1, max_length=128)
+    revision: int = Field(ge=1)
+    status: Literal["active", "revoked", "expired"]
+    assessment_digest: str = Field(min_length=64, max_length=64)
+    plan_digest: str = Field(min_length=64, max_length=64)
+    actions: list[BookRevisionAssessmentAction] = Field(
+        min_length=1, max_length=5
+    )
+    expires_at: str
+    idempotency_key: str = Field(min_length=1, max_length=256)
+    created_at: str
+    updated_at: str
+    revoked_at: str | None = None
+    revocation_reason: str = Field(default="", max_length=2000)
+    authorizes_manuscript_acceptance: Literal[False] = False
+
+
+class BookRevisionActionAuthorizationCreateResponse(BaseModel):
+    code: int = 0
+    message: str = "success"
+    data: BookRevisionActionAuthorization
+    deduplicated: bool = False
+
+
+class BookRevisionActionAuthorizationResponse(BaseModel):
+    code: int = 0
+    message: str = "success"
+    data: BookRevisionActionAuthorization
+    deduplicated: bool = False
+
+
+class BookRevisionActionAuthorizationListResponse(BaseModel):
+    code: int = 0
+    message: str = "success"
+    data: list[BookRevisionActionAuthorization] = Field(default_factory=list)
+
+
 BookRevisionAssessmentBatchStepStatus = Literal[
     "completed", "failed", "processing", "blocked", "skipped"
 ]
@@ -408,6 +499,9 @@ class BookRevisionAssessmentBatchResult(BaseModel):
     actions: list[BookRevisionAssessmentAction] = Field(default_factory=list)
     steps: list[BookRevisionAssessmentBatchStep] = Field(default_factory=list)
     next_action: BookRevisionAssessmentAction | None = None
+    execution_mode: Literal["manual_confirmed", "authorized"] = "manual_confirmed"
+    authorization_id: str | None = Field(default=None, max_length=128)
+    authorization_revision: int | None = Field(default=None, ge=1)
     candidate_only: bool = True
     manuscript_acceptance_performed: bool = False
     writes_performed: bool = False
@@ -421,6 +515,95 @@ class BookRevisionAssessmentBatchResponse(BaseModel):
     code: int = 0
     message: str = "success"
     data: BookRevisionAssessmentBatchResult
+
+
+class BookRevisionActionCoordinatorStartRequest(BaseModel):
+    """Start a durable, authorization-bound, one-step-at-a-time coordinator."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    authorization_id: str = Field(min_length=1, max_length=128)
+    authorization_revision: int = Field(ge=1)
+    assessment_digest: str = Field(min_length=64, max_length=64)
+    plan_digest: str = Field(min_length=64, max_length=64)
+    actions: list[BookRevisionAssessmentAction] = Field(
+        min_length=1, max_length=5
+    )
+    max_attempts_per_action: int = Field(default=3, ge=1, le=5)
+    idempotency_key: str = Field(min_length=1, max_length=256)
+
+    @model_validator(mode="after")
+    def validate_actions(self) -> "BookRevisionActionCoordinatorStartRequest":
+        if len(set(self.actions)) != len(self.actions):
+            raise ValueError("actions must not contain duplicates")
+        return self
+
+
+class BookRevisionActionCoordinatorAdvanceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    expected_revision: int = Field(ge=1)
+    idempotency_key: str = Field(min_length=1, max_length=256)
+
+
+class BookRevisionActionCoordinator(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    coordinator_id: str = Field(min_length=1, max_length=128)
+    branch_id: str = Field(min_length=1, max_length=128)
+    novel_id: str = Field(min_length=1, max_length=128)
+    revision: int = Field(ge=1)
+    status: Literal[
+        "ready", "running", "waiting", "completed", "failed", "cancelled"
+    ]
+    authorization_id: str = Field(min_length=1, max_length=128)
+    authorization_revision: int = Field(ge=1)
+    authorization_status: Literal["active", "revoked", "expired"]
+    assessment_digest: str = Field(min_length=64, max_length=64)
+    latest_assessment_digest: str = Field(min_length=64, max_length=64)
+    plan_digest: str = Field(min_length=64, max_length=64)
+    actions: list[BookRevisionAssessmentAction] = Field(
+        min_length=1, max_length=5
+    )
+    current_action_index: int = Field(ge=0)
+    current_action_attempt: int = Field(ge=0)
+    max_attempts_per_action: int = Field(ge=1, le=5)
+    steps: list[BookRevisionAssessmentBatchStep] = Field(default_factory=list)
+    next_action: BookRevisionAssessmentAction | None = None
+    writes_performed: bool = False
+    candidate_only: bool = True
+    manuscript_acceptance_performed: Literal[False] = False
+    authorizes_manuscript_acceptance: Literal[False] = False
+    blockers: list[BookRevisionAssessmentBlocker] = Field(default_factory=list)
+    lease_expires_at: str | None = None
+    idempotency_key: str = Field(min_length=1, max_length=256)
+    created_at: str
+    updated_at: str
+    completed_at: str | None = None
+    idempotent: bool = False
+    _source_digest: str | None = PrivateAttr(default=None)
+    _active_action_key: str | None = PrivateAttr(default=None)
+    _lease_token: str | None = PrivateAttr(default=None)
+    _last_advance_idempotency_key: str | None = PrivateAttr(default=None)
+
+
+class BookRevisionActionCoordinatorCreateResponse(BaseModel):
+    code: int = 0
+    message: str = "success"
+    data: BookRevisionActionCoordinator
+    deduplicated: bool = False
+
+
+class BookRevisionActionCoordinatorResponse(BaseModel):
+    code: int = 0
+    message: str = "success"
+    data: BookRevisionActionCoordinator
+
+
+class BookRevisionActionCoordinatorListResponse(BaseModel):
+    code: int = 0
+    message: str = "success"
+    data: list[BookRevisionActionCoordinator] = Field(default_factory=list)
 
 
 BookRevisionAssessmentPlanStepStatus = Literal[

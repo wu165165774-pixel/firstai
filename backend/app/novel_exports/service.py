@@ -17,6 +17,9 @@ from app.book_edition.storage import (
     BookEditionNotFoundError,
     BookEditionStorage,
     book_edition_payload_digest,
+    book_edition_payload_digest_v2,
+    book_edition_payload_digest_v3,
+    validate_book_edition_cover_data,
 )
 from app.novels.service import NovelProjectService
 from app.novels.storage import NovelProjectNotFoundError
@@ -28,6 +31,17 @@ EXPORT_FORMAT_VERSION = 1
 PAGE_SIZE = 500
 _ZIP_TIMESTAMP = (1980, 1, 1, 0, 0, 0)
 _SAFE_FILENAME = re.compile(r"[^A-Za-z0-9._-]+")
+_DOCX_PAGE_TWIPS = {
+    "a4": (11906, 16838),
+    "a5": (8391, 11906),
+    "letter": (12240, 15840),
+}
+_DOCX_FONT_NAMES = {
+    "serif": "Times New Roman",
+    "sans-serif": "Arial",
+    "Noto Serif CJK SC": "Noto Serif CJK SC",
+    "Noto Sans CJK SC": "Noto Sans CJK SC",
+}
 T = TypeVar("T")
 
 
@@ -188,17 +202,46 @@ class NovelExportService:
                     "source_workflow_version_id": chapter.source_workflow_version_id,
                 }
             )
+        if edition.cover is not None:
+            if edition._cover_data is None:
+                raise NovelExportIntegrityError(
+                    "Book Edition cover descriptor has no frozen bytes."
+                )
+            try:
+                validate_book_edition_cover_data(
+                    edition.cover, edition._cover_data
+                )
+            except ValueError as exc:
+                raise NovelExportIntegrityError(str(exc)) from exc
+        elif edition._cover_data is not None:
+            raise NovelExportIntegrityError(
+                "Book Edition frozen cover bytes have no descriptor."
+            )
         if edition._payload_digest is not None:
-            current_digest = book_edition_payload_digest(
-                novel_id=edition.novel_id,
-                title=edition.title,
-                snapshot_token=edition.snapshot_token,
-                project_revision=edition.project_revision,
-                story_bible_revision=edition.story_bible_revision,
-                novel_plan_revision=edition.novel_plan_revision,
-                chapters=edition.chapters,
-                review=edition.review,
-                publication=edition.publication,
+            digest_args = {
+                "novel_id": edition.novel_id,
+                "title": edition.title,
+                "snapshot_token": edition.snapshot_token,
+                "project_revision": edition.project_revision,
+                "story_bible_revision": edition.story_bible_revision,
+                "novel_plan_revision": edition.novel_plan_revision,
+                "chapters": edition.chapters,
+                "review": edition.review,
+                "publication": edition.publication,
+            }
+            current_digest = (
+                book_edition_payload_digest_v3(
+                    **digest_args,
+                    layout=edition.layout,
+                    cover=edition.cover,
+                )
+                if edition._payload_digest_version == 3
+                else book_edition_payload_digest_v2(
+                    **digest_args,
+                    cover=edition.cover,
+                )
+                if edition._payload_digest_version == 2
+                else book_edition_payload_digest(**digest_args)
             )
             if current_digest != edition._payload_digest:
                 raise NovelExportIntegrityError(
@@ -224,28 +267,49 @@ class NovelExportService:
             edition.chapters,
             key=lambda item: item.chapter_number,
         )
+        cover_path = (
+            f"assets/cover.{edition.cover.file_extension}"
+            if edition.cover is not None
+            else None
+        )
+        cover_metadata = (
+            {**_model(edition.cover), "path": cover_path}
+            if edition.cover is not None
+            else None
+        )
+        book_metadata = {
+            "title": edition.title,
+            "novel_id": edition.novel_id,
+            "edition_id": edition.edition_id,
+            "edition_number": edition.edition_number,
+            "status": edition.status,
+            "review_status": edition.review_status,
+            "snapshot_token": edition.snapshot_token,
+            "publication": _model(edition.publication),
+            "layout": _model(edition.layout),
+            "project_revision": edition.project_revision,
+            "story_bible_revision": edition.story_bible_revision,
+            "novel_plan_revision": edition.novel_plan_revision,
+            "chapter_count": edition.chapter_count,
+        }
+        if cover_metadata is not None:
+            book_metadata["cover"] = cover_metadata
+        edition_payload = _model(edition)
+        if edition.cover is None:
+            edition_payload.pop("cover", None)
         files: dict[str, bytes] = {
-            "edition.json": _json_bytes(_model(edition)),
-            "book.json": _json_bytes(
-                {
-                    "title": edition.title,
-                    "novel_id": edition.novel_id,
-                    "edition_id": edition.edition_id,
-                    "edition_number": edition.edition_number,
-                    "status": edition.status,
-                    "review_status": edition.review_status,
-                   "snapshot_token": edition.snapshot_token,
-                    "publication": _model(edition.publication),
-                   "project_revision": edition.project_revision,
-                    "story_bible_revision": edition.story_bible_revision,
-                    "novel_plan_revision": edition.novel_plan_revision,
-                    "chapter_count": edition.chapter_count,
-                }
-            ),
+            "edition.json": _json_bytes(edition_payload),
+            "book.json": _json_bytes(book_metadata),
             "planning/edition_chapters.json": _json_bytes(index),
         }
         publication = edition.publication
+        layout = edition.layout
         combined = [f"# {edition.title}"]
+        if cover_path is not None and edition._cover_data is not None:
+            files[cover_path] = edition._cover_data
+            combined.append(
+                f"![{edition.cover.alt_text or edition.title}](../{cover_path})"
+            )
         if publication.subtitle:
             combined.append(f"## {publication.subtitle}")
         if publication.author:
@@ -253,6 +317,14 @@ class NovelExportService:
         copyright_lines = self._publication_copyright_lines(edition)
         if copyright_lines:
             combined.append("## 版权信息\n\n" + "\n\n".join(copyright_lines))
+        if layout.include_toc:
+            combined.append(
+                "## 目录\n\n"
+                + "\n".join(
+                    f"- 第 {chapter.chapter_number} 章 {chapter.title}"
+                    for chapter in chapters
+                )
+            )
         for chapter in chapters:
             path = (
                 "manuscript/chapters/"
@@ -279,6 +351,22 @@ class NovelExportService:
         edition: BookEdition,
         files: dict[str, bytes],
     ) -> dict[str, Any]:
+        edition_metadata = {
+            "edition_id": edition.edition_id,
+            "edition_number": edition.edition_number,
+            "status": edition.status,
+            "review_status": edition.review_status,
+            "snapshot_token": edition.snapshot_token,
+            "publication": _model(edition.publication),
+            "created_at": edition.created_at,
+        }
+        if edition.cover is not None:
+            edition_metadata["cover"] = {
+                **_model(edition.cover),
+                "path": f"assets/cover.{edition.cover.file_extension}",
+            }
+        if edition._payload_digest_version == 3:
+            edition_metadata["formatting"] = _model(edition.layout)
         return {
             "format": EXPORT_FORMAT,
             "format_version": EXPORT_FORMAT_VERSION,
@@ -290,15 +378,7 @@ class NovelExportService:
                 "story_bible_revision": edition.story_bible_revision,
                 "novel_plan_revision": edition.novel_plan_revision,
             },
-            "edition": {
-                "edition_id": edition.edition_id,
-                "edition_number": edition.edition_number,
-                "status": edition.status,
-                "review_status": edition.review_status,
-                "snapshot_token": edition.snapshot_token,
-                "publication": _model(edition.publication),
-                "created_at": edition.created_at,
-            },
+            "edition": edition_metadata,
             "selection": {
                 "source": "book_edition",
                 "manuscript": "frozen_accepted_only",
@@ -321,25 +401,35 @@ class NovelExportService:
         has_copyright_page = bool(
             self._publication_copyright_lines(edition)
         )
-        return {
+        layout = {
+            "title_page": True,
+            "copyright_page": has_copyright_page,
+        }
+        result = {
             "format": EXPORT_FORMAT,
             "format_version": EXPORT_FORMAT_VERSION,
             "edition_id": edition.edition_id,
             "edition_number": edition.edition_number,
             "novel_id": edition.novel_id,
-           "title": edition.title,
+            "title": edition.title,
             "publication": _model(edition.publication),
-           "snapshot_token": edition.snapshot_token,
+            "snapshot_token": edition.snapshot_token,
             "project_revision": edition.project_revision,
             "story_bible_revision": edition.story_bible_revision,
             "novel_plan_revision": edition.novel_plan_revision,
             "chapter_count": edition.chapter_count,
-            "layout": {
-                "title_page": True,
-                "copyright_page": has_copyright_page,
-            },
+            "layout": layout,
             "chapters": self._edition_chapter_index(edition),
         }
+        if edition.cover is not None:
+            result["cover"] = {
+                **_model(edition.cover),
+                "filename": f"cover.{edition.cover.file_extension}",
+            }
+            layout["cover"] = True
+        if edition._payload_digest_version == 3:
+            result["formatting"] = _model(edition.layout)
+        return result
 
     @staticmethod
     def _publication_copyright_lines(edition: BookEdition) -> list[str]:
@@ -370,6 +460,18 @@ class NovelExportService:
         copyright_lines = self._publication_copyright_lines(edition)
         if copyright_lines:
             parts.extend(["## 版权信息", "", *copyright_lines, ""])
+        if edition.layout.include_toc:
+            parts.extend(
+                [
+                    "## 目录",
+                    "",
+                    *(
+                        f"- 第 {chapter.chapter_number} 章 {chapter.title}"
+                        for chapter in chapters
+                    ),
+                    "",
+                ]
+            )
         for chapter in chapters:
             parts.extend(
                 [
@@ -382,34 +484,84 @@ class NovelExportService:
         return "\n".join(parts).rstrip().encode("utf-8") + b"\n"
 
     @staticmethod
-    def _docx_paragraph(text: str, *, style: str | None = None) -> str:
-        style_xml = (
-            f'<w:pPr><w:pStyle w:val="{style}"/></w:pPr>'
-            if style
-            else ""
+    def _docx_paragraph(
+        text: str,
+        *,
+        style: str | None = None,
+        paragraph_properties: str = "",
+    ) -> str:
+        properties: list[str] = []
+        if style:
+            properties.append(f'<w:pStyle w:val="{style}"/>')
+        if paragraph_properties:
+            properties.append(paragraph_properties)
+        properties_xml = (
+            f"<w:pPr>{''.join(properties)}</w:pPr>" if properties else ""
         )
         escaped = xml_escape(text)
         return (
             "<w:p>"
-            f"{style_xml}<w:r><w:t xml:space=\"preserve\">{escaped}</w:t></w:r>"
+            f"{properties_xml}<w:r><w:t xml:space=\"preserve\">{escaped}</w:t></w:r>"
             "</w:p>"
+        )
+
+    @staticmethod
+    def _docx_body_paragraph(text: str, layout: Any) -> str:
+        alignment = "both" if layout.text_align == "justify" else "left"
+        line = int(round(layout.line_spacing * 240))
+        properties = (
+            f'<w:jc w:val="{alignment}"/>'
+            f'<w:spacing w:line="{line}" w:lineRule="auto"/>'
+        )
+        if layout.paragraph_indent_em:
+            first_line_chars = int(round(layout.paragraph_indent_em * 100))
+            properties += f'<w:ind w:firstLineChars="{first_line_chars}"/>'
+        return NovelExportService._docx_paragraph(
+            text,
+            style="BodyText",
+            paragraph_properties=properties,
         )
 
     @staticmethod
     def _docx_page_break() -> str:
         return '<w:p><w:r><w:br w:type="page"/></w:r></w:p>'
 
+    @staticmethod
+    def _docx_cover_paragraph(alt_text: str) -> str:
+        return (
+            '<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:drawing>'
+            '<wp:inline distT="0" distB="0" distL="0" distR="0">'
+            '<wp:extent cx="4114800" cy="5486400"/>'
+            f'<wp:docPr id="1" name="Cover" descr="{xml_escape(alt_text, {chr(34): "&quot;"})}"/>'
+            '<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">'
+            '<pic:pic><pic:nvPicPr><pic:cNvPr id="0" name="Cover"/>'
+            '<pic:cNvPicPr/></pic:nvPicPr><pic:blipFill>'
+            '<a:blip r:embed="rIdCover"/><a:stretch><a:fillRect/></a:stretch>'
+            '</pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/>'
+            '<a:ext cx="4114800" cy="5486400"/></a:xfrm>'
+            '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>'
+            '</pic:pic></a:graphicData></a:graphic></wp:inline>'
+            '</w:drawing></w:r></w:p>'
+        )
+
     def _edition_docx_files(self, edition: BookEdition) -> tuple[dict[str, bytes], bytes]:
         core_manifest = _json_bytes(self._edition_core_manifest(edition))
         publication = edition.publication
+        layout = edition.layout
         copyright_lines = self._publication_copyright_lines(edition)
         chapters = sorted(
             edition.chapters,
             key=lambda item: item.chapter_number,
         )
-        body = [
-            self._docx_paragraph(edition.title, style="Title"),
-        ]
+        body = []
+        if edition.cover is not None:
+            body.append(
+                self._docx_cover_paragraph(
+                    edition.cover.alt_text or edition.title
+                )
+            )
+            body.append(self._docx_page_break())
+        body.append(self._docx_paragraph(edition.title, style="Title"))
         if publication.subtitle:
             body.append(self._docx_paragraph(publication.subtitle, style="Subtitle"))
         if publication.author:
@@ -419,7 +571,18 @@ class NovelExportService:
             body.append(self._docx_paragraph("版权信息", style="Heading1"))
             body.extend(self._docx_paragraph(line) for line in copyright_lines)
             body.append(self._docx_page_break())
-        for chapter in chapters:
+        if layout.include_toc:
+            body.append(self._docx_paragraph("目录", style="Heading1"))
+            body.extend(
+                self._docx_paragraph(
+                    f"第 {chapter.chapter_number} 章 {chapter.title}"
+                )
+                for chapter in chapters
+            )
+            body.append(self._docx_page_break())
+        for chapter_index, chapter in enumerate(chapters):
+            if chapter_index and layout.chapter_page_break:
+                body.append(self._docx_page_break())
             body.append(
                 self._docx_paragraph(
                     f"第 {chapter.chapter_number} 章 {chapter.title}",
@@ -427,12 +590,30 @@ class NovelExportService:
                 )
             )
             for paragraph in chapter.content.splitlines() or [chapter.content]:
-                body.append(self._docx_paragraph(paragraph))
+                body.append(self._docx_body_paragraph(paragraph, layout))
+        page_width, page_height = _DOCX_PAGE_TWIPS[layout.page_size]
+        margin_twips = round(layout.margin_mm * 1440 / 25.4)
+        font_name = xml_escape(_DOCX_FONT_NAMES[layout.font_family])
+        font_half_points = layout.font_size_pt * 2
+        body_style = (
+            '<w:style w:type="paragraph" w:styleId="BodyText">'
+            '<w:name w:val="Body Text"/><w:basedOn w:val="Normal"/>'
+            f'<w:rPr><w:rFonts w:ascii="{font_name}" w:hAnsi="{font_name}" '
+            f'w:eastAsia="{font_name}"/><w:sz w:val="{font_half_points}"/>'
+            f'<w:szCs w:val="{font_half_points}"/></w:rPr>'
+            '</w:style>'
+        )
         document = (
             '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+            '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+            'xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" '
+            'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+            'xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">'
             f"<w:body>{''.join(body)}<w:sectPr>"
-            '<w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>'
+            f'<w:pgSz w:w="{page_width}" w:h="{page_height}"/>'
+            f'<w:pgMar w:top="{margin_twips}" w:right="{margin_twips}" '
+            f'w:bottom="{margin_twips}" w:left="{margin_twips}"/>'
             "</w:sectPr></w:body></w:document>"
         ).encode("utf-8")
         creator = (
@@ -445,18 +626,32 @@ class NovelExportService:
             if publication.description
             else ""
         )
+        cover_content_type = (
+            f'<Default Extension="{edition.cover.file_extension}" '
+            f'ContentType="{edition.cover.media_type}"/>'
+            if edition.cover is not None
+            else ""
+        )
         content_types = (
             '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
             '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
             '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
             '<Default Extension="xml" ContentType="application/xml"/>'
             '<Default Extension="json" ContentType="application/json"/>'
+            f"{cover_content_type}"
             '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
             '<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>'
             '<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>'
             '<Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>'
             "</Types>"
         ).encode("utf-8")
+        cover_relationship = (
+            '<Relationship Id="rIdCover" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" '
+            f'Target="media/cover.{edition.cover.file_extension}"/>'
+            if edition.cover is not None
+            else ""
+        )
         files = {
             "[Content_Types].xml": content_types,
             "_rels/.rels": (
@@ -472,6 +667,7 @@ class NovelExportService:
                 '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
                 '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
                 '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+                f"{cover_relationship}"
                 "</Relationships>"
             ).encode("utf-8"),
             "word/styles.xml": (
@@ -481,6 +677,7 @@ class NovelExportService:
                 '<w:style w:type="paragraph" w:styleId="Title"><w:name w:val="Title"/><w:basedOn w:val="Normal"/><w:uiPriority w:val="1"/></w:style>'
                 '<w:style w:type="paragraph" w:styleId="Subtitle"><w:name w:val="Subtitle"/><w:basedOn w:val="Normal"/><w:uiPriority w:val="2"/></w:style>'
                 '<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:uiPriority w:val="9"/></w:style>'
+                f"{body_style}"
                 "</w:styles>"
             ).encode("utf-8"),
             "docProps/core.xml": (
@@ -497,16 +694,21 @@ class NovelExportService:
                 '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
                 '<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">'
                 "<Application>NovelForge</Application>"
-                f"<Pages>{max(1, edition.chapter_count + 1 + int(bool(copyright_lines)))}</Pages>"
+                f"<Pages>{max(1, edition.chapter_count + 1 + int(bool(copyright_lines)) + int(edition.cover is not None))}</Pages>"
                 "</Properties>"
             ).encode("utf-8"),
             "docProps/edition-manifest.json": core_manifest,
         }
+        if edition.cover is not None and edition._cover_data is not None:
+            files[
+                f"word/media/cover.{edition.cover.file_extension}"
+            ] = edition._cover_data
         return files, core_manifest
 
     def _edition_epub_files(self, edition: BookEdition) -> tuple[dict[str, bytes], bytes]:
         core_manifest = _json_bytes(self._edition_core_manifest(edition))
         publication = edition.publication
+        layout = edition.layout
         copyright_lines = self._publication_copyright_lines(edition)
         epub_metadata = "".join(
             item
@@ -537,8 +739,37 @@ class NovelExportService:
             edition.chapters,
             key=lambda item: item.chapter_number,
         )
+        css_font = {
+            "serif": "serif",
+            "sans-serif": "sans-serif",
+            "Noto Serif CJK SC": "'Noto Serif CJK SC', serif",
+            "Noto Sans CJK SC": "'Noto Sans CJK SC', sans-serif",
+        }[layout.font_family]
+        css_align = "justify" if layout.text_align == "justify" else "left"
+        chapter_break = "break-before: page;" if layout.chapter_page_break else ""
+        stylesheet = (
+            "@page { "
+            f"size: {layout.page_size}; margin: {layout.margin_mm}mm; "
+            "}"
+            "body { "
+            f"font-family: {css_font}; font-size: {layout.font_size_pt}pt; "
+            f"line-height: {layout.line_spacing}; text-align: {css_align}; "
+            "}"
+            "p { "
+            f"text-indent: {layout.paragraph_indent_em}em; "
+            "margin: 0 0 0.75em; "
+            "}"
+            f".chapter {{ {chapter_break} }}"
+            "h1, h2 { text-align: center; }"
+        ).encode("utf-8")
         chapter_items: list[str] = []
         chapter_refs: list[str] = []
+        cover_markup = (
+            f'<img src="images/cover.{edition.cover.file_extension}" '
+            f'alt="{xml_escape(edition.cover.alt_text or edition.title, {chr(34): "&quot;"})}"/>'
+            if edition.cover is not None
+            else ""
+        )
         files: dict[str, bytes] = {
             "mimetype": b"application/epub+zip",
             "META-INF/container.xml": (
@@ -548,10 +779,14 @@ class NovelExportService:
                 "</container>"
             ).encode("utf-8"),
             "OEBPS/edition-manifest.json": core_manifest,
+            "OEBPS/styles/edition.css": stylesheet,
             "OEBPS/title.xhtml": (
                 '<?xml version="1.0" encoding="UTF-8"?>'
                 '<html xmlns="http://www.w3.org/1999/xhtml"><head>'
-                f"<title>{xml_escape(edition.title)}</title></head><body>"
+                f"<title>{xml_escape(edition.title)}</title>"
+                '<link rel="stylesheet" type="text/css" href="styles/edition.css"/>'
+                "</head><body>"
+                f"{cover_markup}"
                 f"<h1>{xml_escape(edition.title)}</h1>"
                 + (
                     f"<h2>{xml_escape(publication.subtitle)}</h2>"
@@ -569,13 +804,43 @@ class NovelExportService:
         front_items = [
             '<item id="title-page" href="title.xhtml" media-type="application/xhtml+xml"/>'
         ]
+        if edition.cover is not None and edition._cover_data is not None:
+            files[
+                f"OEBPS/images/cover.{edition.cover.file_extension}"
+            ] = edition._cover_data
+            front_items.append(
+                '<item id="cover-image" '
+                f'href="images/cover.{edition.cover.file_extension}" '
+                f'media-type="{edition.cover.media_type}" properties="cover-image"/>'
+            )
         front_refs = ['<itemref idref="title-page"/>']
         nav_items = ['<li><a href="title.xhtml">书名页</a></li>']
+        if layout.include_toc:
+            files["OEBPS/contents.xhtml"] = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<html xmlns="http://www.w3.org/1999/xhtml"><head>'
+                '<title>目录</title>'
+                '<link rel="stylesheet" type="text/css" href="styles/edition.css"/>'
+                '</head><body><h1>目录</h1><ol>'
+                + "".join(
+                    f'<li><a href="chapter-{chapter.chapter_number:06d}.xhtml">'
+                    f"第 {chapter.chapter_number} 章 {xml_escape(chapter.title)}</a></li>"
+                    for chapter in chapters
+                )
+                + "</ol></body></html>"
+            ).encode("utf-8")
+            front_items.append(
+                '<item id="contents-page" href="contents.xhtml" media-type="application/xhtml+xml"/>'
+            )
+            front_refs.append('<itemref idref="contents-page"/>')
+            nav_items.append('<li><a href="contents.xhtml">目录</a></li>')
         if copyright_lines:
             files["OEBPS/copyright.xhtml"] = (
                 '<?xml version="1.0" encoding="UTF-8"?>'
                 '<html xmlns="http://www.w3.org/1999/xhtml"><head>'
-                '<title>版权信息</title></head><body><h1>版权信息</h1>'
+                '<title>版权信息</title>'
+                '<link rel="stylesheet" type="text/css" href="styles/edition.css"/>'
+                '</head><body><h1>版权信息</h1>'
                 + "".join(
                     f"<p>{xml_escape(line)}</p>" for line in copyright_lines
                 )
@@ -599,10 +864,17 @@ class NovelExportService:
                 f"<p>{xml_escape(line)}</p>"
                 for line in (chapter.content.splitlines() or [chapter.content])
             )
+            body_tag = (
+                '<body class="chapter">'
+                if layout.chapter_page_break
+                else "<body>"
+            )
             files[f"OEBPS/{href}"] = (
                 '<?xml version="1.0" encoding="UTF-8"?>'
                 '<html xmlns="http://www.w3.org/1999/xhtml"><head>'
-                f"<title>{xml_escape(chapter.title)}</title></head><body>"
+                f"<title>{xml_escape(chapter.title)}</title>"
+                '<link rel="stylesheet" type="text/css" href="styles/edition.css"/>'
+                f"</head>{body_tag}"
                 f"<h1>第 {chapter.chapter_number} 章 {xml_escape(chapter.title)}</h1>"
                 f"{paragraphs}</body></html>"
             ).encode("utf-8")
@@ -617,12 +889,18 @@ class NovelExportService:
             )
             + "</ol></nav></body></html>"
         ).encode("utf-8")
+        cover_metadata = (
+            '<meta name="cover" content="cover-image"/>'
+            if edition.cover is not None
+            else ""
+        )
         files["OEBPS/package.opf"] = (
             '<?xml version="1.0" encoding="UTF-8"?>'
             '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid">'
-            f'<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="bookid">{xml_escape(edition.edition_id)}</dc:identifier><dc:title>{xml_escape(edition.title)}</dc:title><dc:language>{xml_escape(publication.language)}</dc:language>{epub_metadata}<meta property="dcterms:modified">2000-01-01T00:00:00Z</meta></metadata>'
+            f'<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="bookid">{xml_escape(edition.edition_id)}</dc:identifier><dc:title>{xml_escape(edition.title)}</dc:title><dc:language>{xml_escape(publication.language)}</dc:language>{epub_metadata}{cover_metadata}<meta property="dcterms:modified">2000-01-01T00:00:00Z</meta></metadata>'
             '<manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>'
             '<item id="edition-manifest" href="edition-manifest.json" media-type="application/json"/>'
+            '<item id="edition-style" href="styles/edition.css" media-type="text/css"/>'
             + "".join(front_items)
             + "".join(chapter_items)
             + "</manifest><spine>"

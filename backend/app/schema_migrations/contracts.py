@@ -130,6 +130,23 @@ AUTHORITIES = (
                 "writes_performed", "result_json", "blockers_json",
                 "created_at", "completed_at"
             ),
+            "book_revision_action_authorizations": _columns(
+                "authorization_id", "novel_id", "branch_id", "revision",
+                "status", "assessment_digest", "plan_digest", "actions_json",
+                "expires_at", "idempotency_key", "created_at", "updated_at",
+                "revoked_at", "revocation_reason",
+                "revocation_idempotency_key"
+            ),
+            "book_revision_action_coordinators": _columns(
+                "coordinator_id", "novel_id", "branch_id", "revision", "status",
+                "authorization_id", "authorization_revision", "assessment_digest",
+                "latest_assessment_digest", "plan_digest", "actions_json",
+                "current_action_index", "current_action_attempt",
+                "max_attempts_per_action", "steps_json", "writes_performed",
+                "blockers_json", "source_digest", "active_action_key", "lease_token",
+                "lease_expires_at", "idempotency_key", "last_advance_idempotency_key",
+                "created_at", "updated_at", "completed_at"
+            ),
             "manuscript_chapters": _columns(
                 "manuscript_chapter_id", "novel_id", "chapter_plan_id",
                 "chapter_number", "revision", "latest_revision",
@@ -188,6 +205,8 @@ AUTHORITIES = (
             "idx_book_review_finding_events",
             "idx_book_revision_branches_novel",
             "idx_book_revision_assessment_actions",
+            "idx_book_revision_action_authorizations",
+            "idx_book_revision_action_coordinators",
             "idx_fact_projections_replacement",
             "idx_fact_projections_revision", "idx_fact_projections_status",
             "idx_manuscript_chapters_order", "idx_manuscript_revisions_run",

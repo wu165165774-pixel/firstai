@@ -16,6 +16,8 @@ import {
 import { plannerAcceptPayload } from "./lib/planning.js";
 import { promptRevisionSummary } from "./lib/prompts.js";
 import {
+  BOOK_EDITION_COVER_MAX_BYTES,
+  bookEditionCoverPayload,
   canImportWorkflow,
   chapterTitle,
   formatDate,
@@ -30,9 +32,15 @@ import {
   revisionAssessmentActionLabel,
   revisionAssessmentActionIdempotencyKey,
   revisionAssessmentBatchIdempotencyKey,
+  revisionActionAuthorizationIdempotencyKey,
+  revisionAuthorizedBatchIdempotencyKey,
   revisionAssessmentActionSummary,
   revisionAssessmentLabel,
   revisionAssessmentTone,
+  revisionActionCoordinatorAdvanceIdempotencyKey,
+  revisionActionCoordinatorLabel,
+  revisionActionCoordinatorStartIdempotencyKey,
+  revisionActionCoordinatorTone,
   revisionTaskStatus,
   statusLabel,
 } from "./lib/workspace.js";
@@ -105,6 +113,23 @@ const editionPublicationForm = reactive({
   language: "zh-CN",
   copyrightNotice: "",
 });
+const DEFAULT_EDITION_LAYOUT = Object.freeze({
+  page_size: "a4",
+  font_family: "serif",
+  margin_mm: 20,
+  font_size_pt: 11,
+  line_spacing: 1.5,
+  paragraph_indent_em: 0,
+  text_align: "left",
+  chapter_page_break: false,
+  include_toc: false,
+});
+const editionLayoutForm = reactive({ ...DEFAULT_EDITION_LAYOUT });
+const editionCoverInput = ref(null);
+const editionCoverPayload = ref(null);
+const editionCoverFileName = ref("");
+const editionCoverAltText = ref("");
+let editionCoverReadGeneration = 0;
 let quickCreateAbortController = null;
 let quickCreateTimer = null;
 let quickCreateTimeout = null;
@@ -177,6 +202,8 @@ const workspace = reactive({
   bookRevisionActionPlans: {},
   bookRevisionContinuityReports: {},
   bookRevisionAssessmentActions: {},
+  bookRevisionActionAuthorizations: {},
+  bookRevisionActionCoordinators: {},
   editions: [],
 });
 
@@ -416,6 +443,8 @@ async function reloadLibrary() {
     bookRevisionActionPlans: {},
     bookRevisionContinuityReports: {},
     bookRevisionAssessmentActions: {},
+    bookRevisionActionAuthorizations: {},
+    bookRevisionActionCoordinators: {},
     editions: [],
   });
 }
@@ -476,6 +505,8 @@ async function loadWorkspace() {
       bookRevisionActionPlans: {},
       bookRevisionContinuityReports: {},
       bookRevisionAssessmentActions: {},
+      bookRevisionActionAuthorizations: {},
+      bookRevisionActionCoordinators: {},
       editions,
     });
     expandedBookRevisionBranchId.value =
@@ -540,6 +571,7 @@ async function loadWorkspace() {
       // 该报告是只读、按需生成的，不应因页面刷新而丢失。
       await loadBookRevisionContinuityReport({ branch_id: branchId });
       await loadBookRevisionAssessmentActions({ branch_id: branchId });
+      await loadBookRevisionActionAuthorizations({ branch_id: branchId });
     }
     if (!editionPublicationForm.title) {
       editionPublicationForm.title = project.title || "";
@@ -603,6 +635,9 @@ async function freezeBookEdition() {
   if (!selectedNovelId.value || workspace.bookReview?.status !== "pass") return;
   actionBusy.value = "edition";
   try {
+    const layoutChanged = Object.keys(DEFAULT_EDITION_LAYOUT).some(
+      (key) => editionLayoutForm[key] !== DEFAULT_EDITION_LAYOUT[key],
+    );
     const result = await api.createBookEdition(selectedNovelId.value, {
       snapshot_token: workspace.bookReview.snapshot_token,
       expected_project_revision: workspace.bookReview.project_revision,
@@ -616,6 +651,13 @@ async function freezeBookEdition() {
         copyright_notice:
           editionPublicationForm.copyrightNotice.trim() || undefined,
       },
+      layout: layoutChanged ? { ...editionLayoutForm } : undefined,
+      cover: editionCoverPayload.value
+        ? {
+            ...editionCoverPayload.value,
+            alt_text: editionCoverAltText.value.trim(),
+          }
+        : undefined,
     });
     workspace.editions = [
       result,
@@ -632,6 +674,57 @@ async function freezeBookEdition() {
   } finally {
     actionBusy.value = "";
   }
+}
+
+function clearEditionCover() {
+  editionCoverReadGeneration += 1;
+  editionCoverPayload.value = null;
+  editionCoverFileName.value = "";
+  editionCoverAltText.value = "";
+  if (editionCoverInput.value) editionCoverInput.value.value = "";
+}
+
+function selectEditionCover(event) {
+  const input = event.currentTarget;
+  const file = input?.files?.[0];
+  editionCoverReadGeneration += 1;
+  const generation = editionCoverReadGeneration;
+  editionCoverPayload.value = null;
+  editionCoverFileName.value = "";
+  if (!file) return;
+  if (!["image/png", "image/jpeg"].includes(file.type)) {
+    input.value = "";
+    announce("封面仅支持 PNG 或 JPEG 图片", "error");
+    return;
+  }
+  if (file.size < 1 || file.size > BOOK_EDITION_COVER_MAX_BYTES) {
+    input.value = "";
+    announce("封面文件必须大于 0 且不超过 5 MB", "error");
+    return;
+  }
+  const reader = new FileReader();
+  reader.onload = () => {
+    if (generation !== editionCoverReadGeneration) return;
+    try {
+      editionCoverPayload.value = bookEditionCoverPayload({
+        dataUrl: reader.result,
+        mediaType: file.type,
+        byteLength: file.size,
+        altText: editionCoverAltText.value,
+      });
+      editionCoverFileName.value = file.name;
+      announce(`已读取封面：${file.name}`, "success");
+    } catch (error) {
+      input.value = "";
+      explainError(error);
+    }
+  };
+  reader.onerror = () => {
+    if (generation !== editionCoverReadGeneration) return;
+    input.value = "";
+    announce("无法读取封面文件", "error");
+  };
+  reader.readAsDataURL(file);
 }
 
 async function updateBookReviewFinding(finding, next) {
@@ -703,6 +796,14 @@ async function toggleBookRevisionExecutionPlan(branch) {
     Object.prototype.hasOwnProperty.call(
       workspace.bookRevisionAssessmentActions,
       branch.branch_id,
+    ) &&
+    Object.prototype.hasOwnProperty.call(
+      workspace.bookRevisionActionAuthorizations,
+      branch.branch_id,
+    ) &&
+    Object.prototype.hasOwnProperty.call(
+      workspace.bookRevisionActionCoordinators,
+      branch.branch_id,
     )
   ) return;
   bookRevisionPlanLoading.value = branch.branch_id;
@@ -724,6 +825,8 @@ async function toggleBookRevisionExecutionPlan(branch) {
     workspace.bookRevisionActionPlans[branch.branch_id] = actionPlan;
     await loadBookRevisionContinuityReport(branch);
     await loadBookRevisionAssessmentActions(branch);
+    await loadBookRevisionActionAuthorizations(branch);
+    await loadBookRevisionActionCoordinators(branch);
   } catch (error) {
     if (!workspace.bookRevisionExecutionPlans[branch.branch_id]) {
       workspace.bookRevisionExecutionPlans[branch.branch_id] = {
@@ -757,6 +860,8 @@ async function toggleBookRevisionExecutionPlan(branch) {
       };
     }
     await loadBookRevisionAssessmentActions(branch);
+    await loadBookRevisionActionAuthorizations(branch);
+    await loadBookRevisionActionCoordinators(branch);
   } finally {
     bookRevisionPlanLoading.value = "";
     bookRevisionAssessmentLoading.value = "";
@@ -796,6 +901,51 @@ async function loadBookRevisionAssessmentActions(branch) {
   }
 }
 
+async function loadBookRevisionActionAuthorizations(branch) {
+  if (!branch?.branch_id || !selectedNovelId.value) return;
+  const branchId = branch.branch_id;
+  if (
+    Object.prototype.hasOwnProperty.call(
+      workspace.bookRevisionActionAuthorizations,
+      branchId,
+    )
+  ) return;
+  try {
+    workspace.bookRevisionActionAuthorizations[branchId] =
+      await api.listBookRevisionActionAuthorizations(
+        selectedNovelId.value,
+        branchId,
+        20,
+      );
+  } catch (error) {
+    workspace.bookRevisionActionAuthorizations[branchId] = [];
+    announce(error?.message || "书级修订授权记录暂不可用", "warning");
+  }
+}
+
+async function loadBookRevisionActionCoordinators(branch) {
+  if (!branch?.branch_id || !selectedNovelId.value) return;
+  const branchId = branch.branch_id;
+  if (Object.prototype.hasOwnProperty.call(workspace.bookRevisionActionCoordinators, branchId)) return;
+  try {
+    workspace.bookRevisionActionCoordinators[branchId] =
+      await api.listBookRevisionActionCoordinators(selectedNovelId.value, branchId, 20);
+  } catch (error) {
+    workspace.bookRevisionActionCoordinators[branchId] = [];
+    announce(error?.message || "书级修订协调器记录暂不可用", "warning");
+  }
+}
+
+function latestBookRevisionActionCoordinator(branchId) {
+  return (workspace.bookRevisionActionCoordinators[branchId] || [])[0] || null;
+}
+
+function activeBookRevisionActionAuthorization(branchId) {
+  return (workspace.bookRevisionActionAuthorizations[branchId] || []).find(
+    (item) => item.status === "active",
+  ) || null;
+}
+
 async function executeBookRevisionAction(branch, action) {
   if (!branch?.branch_id || !selectedNovelId.value || !action) return;
   const assessment = workspace.bookRevisionAssessments[branch.branch_id];
@@ -827,6 +977,7 @@ async function executeBookRevisionAction(branch, action) {
     delete workspace.bookRevisionActionPlans[branchId];
     delete workspace.bookRevisionContinuityReports[branchId];
     delete workspace.bookRevisionAssessmentActions[branchId];
+    delete workspace.bookRevisionActionAuthorizations[branchId];
     expandedBookRevisionBranchId.value = "";
     await toggleBookRevisionExecutionPlan(branch);
   } catch (error) {
@@ -891,8 +1042,243 @@ async function executeBookRevisionBatch(branch) {
     delete workspace.bookRevisionActionPlans[branchId];
     delete workspace.bookRevisionContinuityReports[branchId];
     delete workspace.bookRevisionAssessmentActions[branchId];
+    delete workspace.bookRevisionActionAuthorizations[branchId];
     expandedBookRevisionBranchId.value = "";
     await toggleBookRevisionExecutionPlan(branch);
+  } catch (error) {
+    explainError(error);
+  } finally {
+    actionBusy.value = "";
+  }
+}
+
+async function authorizeAndExecuteBookRevisionBatch(branch) {
+  if (!branch?.branch_id || !selectedNovelId.value) return;
+  const branchId = branch.branch_id;
+  const plan = workspace.bookRevisionActionPlans[branchId];
+  if (!plan?.assessment_digest || !plan?.plan_digest || plan.status !== "ready") {
+    announce("当前动作编排尚未准备好，不能创建授权", "warning");
+    return;
+  }
+  const actions = (plan.steps || [])
+    .filter((step) => step.status === "ready")
+    .map((step) => step.action);
+  if (!actions.length) {
+    announce("当前没有可授权的接受后动作", "warning");
+    return;
+  }
+  if (
+    typeof globalThis.confirm === "function" &&
+    !globalThis.confirm(
+      `将创建一份 1 小时内有效、仅绑定当前分支与当前 action-plan 的授权，并按顺序执行 ${actions.length} 个动作。该授权不允许自动接受 Manuscript，是否继续？`,
+    )
+  ) return;
+
+  actionBusy.value = `book-revision-authorized-batch:${branchId}`;
+  try {
+    const history = workspace.bookRevisionActionAuthorizations[branchId] || [];
+    let authorization = history.find(
+      (item) =>
+        item.status === "active" &&
+        item.assessment_digest === plan.assessment_digest &&
+        item.plan_digest === plan.plan_digest &&
+        Array.isArray(item.actions) &&
+        item.actions.join(",") === actions.join(","),
+    );
+    if (!authorization) {
+      authorization = await api.createBookRevisionActionAuthorization(
+        selectedNovelId.value,
+        branchId,
+        {
+          assessment_digest: plan.assessment_digest,
+          plan_digest: plan.plan_digest,
+          actions,
+          expires_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+          idempotency_key: revisionActionAuthorizationIdempotencyKey(
+            branchId,
+            plan.plan_digest,
+            actions,
+            history,
+          ),
+        },
+      );
+      workspace.bookRevisionActionAuthorizations[branchId] = [
+        authorization,
+        ...history.filter(
+          (item) => item.authorization_id !== authorization.authorization_id,
+        ),
+      ];
+    }
+    const result = await api.executeAuthorizedBookRevisionAssessmentBatch(
+      selectedNovelId.value,
+      branchId,
+      {
+        authorization_id: authorization.authorization_id,
+        authorization_revision: authorization.revision,
+        assessment_digest: authorization.assessment_digest,
+        plan_digest: authorization.plan_digest,
+        actions: authorization.actions,
+        idempotency_key: revisionAuthorizedBatchIdempotencyKey(
+          authorization,
+          workspace.bookRevisionAssessmentActions[branchId],
+        ),
+      },
+    );
+    announce(
+      result.status === "completed"
+        ? "授权范围内的接受后动作已完成"
+        : result.status === "processing"
+          ? "授权动作仍在处理中，可从 checkpoint 恢复"
+          : "授权动作已安全停止，请查看阻断原因",
+      result.status === "completed" ? "success" : "warning",
+    );
+    delete workspace.bookRevisionExecutionPlans[branchId];
+    delete workspace.bookRevisionAssessments[branchId];
+    delete workspace.bookRevisionActionPlans[branchId];
+    delete workspace.bookRevisionContinuityReports[branchId];
+    delete workspace.bookRevisionAssessmentActions[branchId];
+    delete workspace.bookRevisionActionAuthorizations[branchId];
+    expandedBookRevisionBranchId.value = "";
+    await toggleBookRevisionExecutionPlan(branch);
+  } catch (error) {
+    explainError(error);
+  } finally {
+    actionBusy.value = "";
+  }
+}
+
+async function startBookRevisionActionCoordinator(branch) {
+  if (!branch?.branch_id || !selectedNovelId.value) return;
+  const branchId = branch.branch_id;
+  const assessment = workspace.bookRevisionAssessments[branchId];
+  const plan = workspace.bookRevisionActionPlans[branchId];
+  if (!assessment?.assessment_digest || !plan?.plan_digest || plan.status !== "ready") {
+    announce("当前动作计划尚未准备好，不能启动协调器", "warning");
+    return;
+  }
+  const actions = (plan.steps || [])
+    .filter((step) => step.status === "ready")
+    .map((step) => step.action);
+  if (!actions.length) {
+    announce("当前没有可协调的接受后动作", "warning");
+    return;
+  }
+  actionBusy.value = `book-revision-coordinator-start:${branchId}`;
+  try {
+    const history = workspace.bookRevisionActionAuthorizations[branchId] || [];
+    let authorization = history.find(
+      (item) =>
+        item.status === "active" &&
+        item.assessment_digest === plan.assessment_digest &&
+        item.plan_digest === plan.plan_digest &&
+        Array.isArray(item.actions) && item.actions.join(",") === actions.join(","),
+    );
+    if (!authorization) {
+      authorization = await api.createBookRevisionActionAuthorization(
+        selectedNovelId.value,
+        branchId,
+        {
+          assessment_digest: plan.assessment_digest,
+          plan_digest: plan.plan_digest,
+          actions,
+          expires_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+          idempotency_key: revisionActionAuthorizationIdempotencyKey(
+            branchId, plan.plan_digest, actions, history,
+          ),
+        },
+      );
+      workspace.bookRevisionActionAuthorizations[branchId] = [
+        authorization,
+        ...history.filter((item) => item.authorization_id !== authorization.authorization_id),
+      ];
+    }
+    const coordinator = await api.createBookRevisionActionCoordinator(
+      selectedNovelId.value,
+      branchId,
+      {
+        authorization_id: authorization.authorization_id,
+        authorization_revision: authorization.revision,
+        assessment_digest: authorization.assessment_digest,
+        plan_digest: authorization.plan_digest,
+        actions: authorization.actions,
+        max_attempts_per_action: 3,
+        idempotency_key: revisionActionCoordinatorStartIdempotencyKey(
+          branchId, authorization, authorization.actions,
+        ),
+      },
+    );
+    workspace.bookRevisionActionCoordinators[branchId] = [
+      coordinator,
+      ...(workspace.bookRevisionActionCoordinators[branchId] || []).filter(
+        (item) => item.coordinator_id !== coordinator.coordinator_id,
+      ),
+    ];
+    announce("已启动授权协调器；每次继续只推进一个动作", "success");
+  } catch (error) {
+    explainError(error);
+  } finally {
+    actionBusy.value = "";
+  }
+}
+
+async function advanceBookRevisionActionCoordinator(branch, coordinator) {
+  if (!branch?.branch_id || !selectedNovelId.value || !coordinator?.coordinator_id) return;
+  const branchId = branch.branch_id;
+  if (["completed", "failed", "cancelled"].includes(coordinator.status)) {
+    announce("该协调器已经停止，不能继续推进", "warning");
+    return;
+  }
+  actionBusy.value = `book-revision-coordinator-advance:${coordinator.coordinator_id}`;
+  try {
+    const result = await api.advanceBookRevisionActionCoordinator(
+      selectedNovelId.value,
+      branchId,
+      coordinator.coordinator_id,
+      {
+        expected_revision: coordinator.revision,
+        idempotency_key: revisionActionCoordinatorAdvanceIdempotencyKey(coordinator),
+      },
+    );
+    workspace.bookRevisionActionCoordinators[branchId] = [
+      result,
+      ...(workspace.bookRevisionActionCoordinators[branchId] || []).filter(
+        (item) => item.coordinator_id !== result.coordinator_id,
+      ),
+    ];
+    delete workspace.bookRevisionAssessments[branchId];
+    delete workspace.bookRevisionActionPlans[branchId];
+    delete workspace.bookRevisionAssessmentActions[branchId];
+    delete workspace.bookRevisionContinuityReports[branchId];
+    expandedBookRevisionBranchId.value = "";
+    await toggleBookRevisionExecutionPlan(branch);
+    announce(
+      result.status === "completed" ? "授权协调器已完成" : `协调器${revisionActionCoordinatorLabel(result.status)}`,
+      result.status === "completed" ? "success" : "info",
+    );
+  } catch (error) {
+    explainError(error);
+  } finally {
+    actionBusy.value = "";
+  }
+}
+
+async function revokeBookRevisionActionAuthorization(branch, authorization) {
+  if (!branch?.branch_id || !authorization?.authorization_id) return;
+  actionBusy.value = `book-revision-authorization-revoke:${authorization.authorization_id}`;
+  try {
+    await api.revokeBookRevisionActionAuthorization(
+      selectedNovelId.value,
+      branch.branch_id,
+      authorization.authorization_id,
+      {
+        expected_revision: authorization.revision,
+        idempotency_key: `book-revision-authorization-revoke:${authorization.authorization_id}:r${authorization.revision}`,
+        reason: "author_revoked",
+      },
+    );
+    delete workspace.bookRevisionActionAuthorizations[branch.branch_id];
+    await loadBookRevisionActionAuthorizations(branch);
+    announce("书级修订动作授权已撤销", "success");
   } catch (error) {
     explainError(error);
   } finally {
@@ -907,6 +1293,7 @@ async function retryBookRevisionExecutionPlan(branch) {
   delete workspace.bookRevisionActionPlans[branch.branch_id];
   delete workspace.bookRevisionContinuityReports[branch.branch_id];
   delete workspace.bookRevisionAssessmentActions[branch.branch_id];
+  delete workspace.bookRevisionActionAuthorizations[branch.branch_id];
   expandedBookRevisionBranchId.value = "";
   await toggleBookRevisionExecutionPlan(branch);
 }
@@ -1874,6 +2261,7 @@ async function updateAuthorization() {
 watch(userId, (value) => localStorage.setItem("novelforge.userId", value.trim()));
 watch(selectedNovelId, () => {
   selectedBookFindingIds.value = [];
+  clearEditionCover();
   Object.assign(editionPublicationForm, {
     title: "",
     author: "",
@@ -1883,6 +2271,7 @@ watch(selectedNovelId, () => {
     language: "zh-CN",
     copyrightNotice: "",
   });
+  Object.assign(editionLayoutForm, DEFAULT_EDITION_LAYOUT);
 });
 watch(selectedRevisionNumber, () => loadProjection());
 watch(
@@ -2058,6 +2447,18 @@ onMounted(async () => {
                 <label>语言<input v-model="editionPublicationForm.language" maxlength="16" placeholder="zh-CN" /></label>
                 <label>版权声明<input v-model="editionPublicationForm.copyrightNotice" maxlength="1000" placeholder="可选" /></label>
                 <label class="edition-publication-wide">简介<textarea v-model="editionPublicationForm.description" rows="2" maxlength="4000" placeholder="可选的成书简介"></textarea></label>
+                <label class="edition-publication-wide">封面图片（可选）<input ref="editionCoverInput" type="file" accept="image/png,image/jpeg" @change="selectEditionCover" /><small>PNG/JPEG，最大 5 MB；图片会随 Edition 一起冻结。</small></label>
+                <label v-if="editionCoverPayload" class="edition-publication-wide">封面替代文本<input v-model="editionCoverAltText" maxlength="512" :placeholder="editionPublicationForm.title || workspace.project?.title || '封面说明'" /></label>
+                <div v-if="editionCoverPayload" class="edition-publication-wide edition-cover-summary"><span>已选择：{{ editionCoverFileName }}</span><button type="button" class="quiet-button compact" @click="clearEditionCover">移除封面</button></div>
+                <label>页面尺寸<select v-model="editionLayoutForm.page_size"><option value="a4">A4</option><option value="a5">A5</option><option value="letter">Letter</option></select></label>
+                <label>字体<select v-model="editionLayoutForm.font_family"><option value="serif">衬线</option><option value="sans-serif">无衬线</option><option value="Noto Serif CJK SC">思源宋体</option><option value="Noto Sans CJK SC">思源黑体</option></select></label>
+                <label>版心边距（毫米）<input v-model.number="editionLayoutForm.margin_mm" type="number" min="8" max="40" step="1" /></label>
+                <label>字号（磅）<input v-model.number="editionLayoutForm.font_size_pt" type="number" min="9" max="18" step="1" /></label>
+                <label>行距<select v-model.number="editionLayoutForm.line_spacing"><option :value="1">单倍</option><option :value="1.15">1.15 倍</option><option :value="1.5">1.5 倍</option><option :value="2">双倍</option><option :value="2.5">2.5 倍</option></select></label>
+                <label>首行缩进（字符）<input v-model.number="editionLayoutForm.paragraph_indent_em" type="number" min="0" max="4" step="0.5" /></label>
+                <label>正文对齐<select v-model="editionLayoutForm.text_align"><option value="left">左对齐</option><option value="justify">两端对齐</option></select></label>
+                <label class="edition-layout-toggle"><input v-model="editionLayoutForm.chapter_page_break" type="checkbox" />章节单独换页</label>
+                <label class="edition-layout-toggle"><input v-model="editionLayoutForm.include_toc" type="checkbox" />生成目录页</label>
               </div>
              <button type="button" class="primary-button" :disabled="actionBusy !== '' || workspace.bookReview.status !== 'pass'" @click="freezeBookEdition">{{ actionBusy === 'edition' ? '冻结中…' : '冻结当前 Edition' }}</button>
             </template>
@@ -2066,7 +2467,7 @@ onMounted(async () => {
           <article class="panel edition-list-card">
             <div class="panel-heading"><div><p class="eyebrow">FROZEN EDITIONS</p><h2>成书版本</h2></div><span>{{ workspace.editions.length }}</span></div>
             <div v-for="edition in workspace.editions" :key="edition.edition_id" class="edition-row">
-              <div><strong>Edition {{ edition.edition_number }} · {{ edition.title }}</strong><small>{{ formatDate(edition.created_at) }} · {{ edition.chapter_count }} 章 · r{{ edition.project_revision }}</small></div>
+              <div><strong>Edition {{ edition.edition_number }} · {{ edition.title }}</strong><small>{{ formatDate(edition.created_at) }} · {{ edition.chapter_count }} 章 · r{{ edition.project_revision }}{{ edition.cover ? ' · 含封面' : '' }}</small></div>
               <div class="edition-row-actions">
                 <b class="status-chip success">已冻结</b>
                 <button type="button" class="quiet-button compact" :disabled="actionBusy !== ''" @click="exportBookEdition(edition)">{{ actionBusy === `edition-export-${edition.edition_id}` ? "导出中…" : "ZIP" }}</button>
@@ -2106,8 +2507,31 @@ onMounted(async () => {
                           <span :class="['status-chip', step.status === 'completed' ? 'success' : step.status === 'blocked' ? 'danger' : 'pending']">{{ statusLabel(step.status) }}</span>
                         </li>
                       </ol>
-                      <small>步骤按依赖顺序执行；每一步仍需当前 assessment digest，批量动作必须显式确认计划。</small>
+                      <small>步骤按依赖顺序执行；手动批量需要逐次确认。专用授权只绑定当前分支、digest 和动作白名单，最长 24 小时，且不允许自动接受 Manuscript。</small>
                       <button v-if="workspace.bookRevisionActionPlans[branch.branch_id].status === 'ready'" type="button" class="quiet-button compact" :disabled="actionBusy !== ''" @click="executeBookRevisionBatch(branch)">{{ actionBusy === `book-revision-batch:${branch.branch_id}` ? '编排执行中…' : '确认并按计划执行' }}</button>
+                      <button v-if="workspace.bookRevisionActionPlans[branch.branch_id].status === 'ready'" type="button" class="quiet-button compact" :disabled="actionBusy !== ''" @click="authorizeAndExecuteBookRevisionBatch(branch)">{{ actionBusy === `book-revision-authorized-batch:${branch.branch_id}` ? '授权执行中…' : '授权 1 小时并执行' }}</button>
+                      <div v-if="workspace.bookRevisionActionAuthorizations[branch.branch_id]?.length" class="revision-action-history">
+                        <div class="revision-execution-head"><strong>书级修订专用授权</strong><span>{{ workspace.bookRevisionActionAuthorizations[branch.branch_id].length }} 条</span></div>
+                        <article v-for="authorization in workspace.bookRevisionActionAuthorizations[branch.branch_id].slice(0, 3)" :key="authorization.authorization_id">
+                          <div><b>r{{ authorization.revision }} · {{ authorization.actions.length }} 个动作</b><span :class="['status-chip', authorization.status === 'active' ? 'success' : 'pending']">{{ statusLabel(authorization.status) }}</span></div>
+                          <small>有效至 {{ formatDate(authorization.expires_at) }} · 不授权正文接受</small>
+                          <button v-if="authorization.status === 'active'" type="button" class="link-button" :disabled="actionBusy !== ''" @click="revokeBookRevisionActionAuthorization(branch, authorization)">{{ actionBusy === `book-revision-authorization-revoke:${authorization.authorization_id}` ? '撤销中…' : '撤销授权' }}</button>
+                        </article>
+                      </div>
+                      <div class="revision-action-coordinator">
+                        <div class="revision-execution-head"><strong>跨请求授权协调器</strong><span v-if="latestBookRevisionActionCoordinator(branch.branch_id)" :class="['status-chip', revisionActionCoordinatorTone(latestBookRevisionActionCoordinator(branch.branch_id).status)]">{{ revisionActionCoordinatorLabel(latestBookRevisionActionCoordinator(branch.branch_id).status) }}</span><span v-else class="status-chip pending">未启动</span></div>
+                        <template v-if="latestBookRevisionActionCoordinator(branch.branch_id)">
+                          <div class="revision-assessment-grid">
+                            <span>当前动作 <b>{{ latestBookRevisionActionCoordinator(branch.branch_id).next_action ? revisionAssessmentActionLabel(latestBookRevisionActionCoordinator(branch.branch_id).next_action) : '无' }}</b></span>
+                            <span>动作进度 <b>{{ latestBookRevisionActionCoordinator(branch.branch_id).current_action_index }}/{{ latestBookRevisionActionCoordinator(branch.branch_id).actions.length }}</b></span>
+                            <span>本动作尝试 <b>{{ latestBookRevisionActionCoordinator(branch.branch_id).current_action_attempt }}/{{ latestBookRevisionActionCoordinator(branch.branch_id).max_attempts_per_action }}</b></span>
+                          </div>
+                          <small>协调器状态会跨浏览器刷新保留；每次只推进一个动作，不接受 Manuscript。</small>
+                          <button v-if="['ready', 'waiting', 'running'].includes(latestBookRevisionActionCoordinator(branch.branch_id).status)" type="button" class="quiet-button compact" :disabled="actionBusy !== ''" @click="advanceBookRevisionActionCoordinator(branch, latestBookRevisionActionCoordinator(branch.branch_id))">{{ actionBusy === `book-revision-coordinator-advance:${latestBookRevisionActionCoordinator(branch.branch_id).coordinator_id}` ? '继续中…' : '继续一步' }}</button>
+                          <small v-if="latestBookRevisionActionCoordinator(branch.branch_id).blockers?.length" class="revision-execution-blockers">{{ latestBookRevisionActionCoordinator(branch.branch_id).blockers.slice(0, 2).map((item) => item.message).join('；') }}</small>
+                        </template>
+                        <button v-else-if="workspace.bookRevisionActionPlans[branch.branch_id].status === 'ready'" type="button" class="quiet-button compact" :disabled="actionBusy !== ''" @click="startBookRevisionActionCoordinator(branch)">{{ actionBusy === `book-revision-coordinator-start:${branch.branch_id}` ? '启动中…' : '启动授权协调器' }}</button>
+                      </div>
                     </div>
                     <div v-if="workspace.bookRevisionAssessments[branch.branch_id].recommended_actions?.length" class="revision-assessment-actions">
                       <button v-for="action in bookRevisionActionOptions(workspace.bookRevisionAssessments[branch.branch_id])" :key="action" type="button" class="quiet-button compact" :disabled="actionBusy !== ''" @click="executeBookRevisionAction(branch, action)">{{ actionBusy === `book-revision-action:${branch.branch_id}:${action}` ? '执行中…' : revisionAssessmentActionLabel(action) }}</button>

@@ -3,16 +3,20 @@
 ## 1. 快照信息
 
 - 项目：NovelForge
-- 快照日期：2026-08-27
+- 快照日期：2026-08-29
 - 已发布版本：`v1.0.0`
-- 当前 HEAD：`5c452db`
-- Schema 版本：5
-- 当前阶段：Roadmap 2.1 R7 — Book Review、Book Edition 冻结、书级修订分支与 Edition-bound ZIP/DOCX/EPUB 导出首个纵切（尚未发布）
+- 当前 HEAD：`4f7647b`（checkpoint commit，未打 tag）
+- Schema 版本：8
+- 当前阶段：Roadmap 2.1 R7 — Book Review、Book Edition 冻结、书级修订分支、专用授权和跨请求协调器首个纵切（尚未发布）
 - 当前主路线：[自动优质成书 Roadmap 2.1](AUTONOMOUS_NOVEL_ROADMAP.md)
 
 `v1.0.0` 已完成本地 Go/No-Go、Hosted CI 和 Hosted Release。当前工作区包含一批尚未提交、尚未形成新版本的发布后增强；它们不能被描述为已发布功能。
 
 本文只记录当前真实实现，不再重复拼接早期 Sprint 快照。历史演进保存在 `docs/sprints/`、`docs/CHANGELOG.md` 和 Git 历史中。
+
+当前 Compose 挂载的实际 `data/novels.db` 只读 `PRAGMA user_version=1`；代码目标 Schema 为 v8。生产/验收数据尚未由本轮自动迁移，升级必须沿用离线备份与显式 migration 流程。
+
+书级修订协调器 Worker 为显式 opt-in profile：完成 Schema migration 后可运行 `docker-compose --profile book-revision -f docker-compose.yml -f docker-compose.worker.yml up -d book-revision-worker`；默认 Compose 不启动该服务。
 
 ---
 
@@ -249,20 +253,21 @@ git diff --check: exit 0
 
 R0 文档收口时的旧计数保留在历史记录中；当前会话再次确认 Backend full regression 709/709、Frontend 52/52、Python compileall、bundle 校验（677147 bytes）、Compose config、Backend 健康、Recovery GET/POST OpenAPI 路由和 `git diff --check`。Book Brief 改动后通过内存契约；当前 Blueprint workspace、全书 compilation、Global Director、Arc/Chapter batches、validator、Arc/Chapter 历史编辑/恢复及可恢复完整统一接受源码实际通过 31/31 内存 SQLite service/API tests，完整审核 UI通过 Frontend 44/44 和 App/BlueprintStudio SFC parse/script/template compile。Sprint 11D 的 Story State schema/storage/service/API/Grounding/migration 聚焦测试实际通过 17/17，full-book acceptance 到 StoryStatePlan 持久化/幂等专项测试通过 1/1。宿主 Python 仍缺少 `pytest`、`loguru` 和锁定运行依赖 `httpx`/`faiss`，宿主 Vite fresh build 仍受 Node 子进程 `spawn EPERM` 限制。
 
-本轮 R6 Arc Review、Recovery Assessment 与受控恢复动作，以及 R7 Book Review finding ledger、Book Edition/Edition Export、书级修订分支、按需执行计划、修订 Workflow 入队/状态可见性、接受后 action ledger 和专用连续性复查报告纵切在 Compose backend 容器中实际验证：Backend full regression、Book Review 聚焦、Schema migration、Frontend 和 bundle 的最终数字见下方最新验证记录。接受后多章投影/replay 动作已补逐章成功、失败和阻断结果，单章异常不会丢失已完成章节的审计摘要；动作整体仍 fail-closed。随后又补入跨请求逐章 checkpoint：动作先写入 `processing`，每章完成后更新同一 attempt；失败/中断后使用新的 `retry:N` 幂等键只续跑未完成章节，已完成/no-change/not-required 章节不重复执行。checkpoint 带隐藏 accepted-source 指纹，Book Review 仅因投影状态变化产生新 digest 时仍可安全继承进度，章节 ID/revision/hash 变化则拒绝继承。接受后动作另有 15 分钟 processing 租约：活动租约拒绝并发 retry，过期租约追加 `action_lease_expired` blocker 后安全接管；单动作与批量动作每次持久化 checkpoint 时都会刷新隐藏租约心跳，并发门禁以心跳优先、旧记录以 `created_at` 兼容回退。心跳不进入 API `result`，也不需要数据库迁移。新增只读动作编排计划，并在其上增加显式计划确认的有限批量执行：请求绑定 assessment digest、plan digest、排序后的动作白名单和 `confirm_plan=true`；每一步重新读取计划并复用单动作 gate，失败/处理中即停止，嵌套 action ledger 与已完成步骤保留。该确认不是 Orchestrator 生产授权替代品，也不自动接受 Manuscript。宿主 Vite fresh build 仍受 Node `spawn EPERM` 限制。Book Edition、finding handling、revision branch action 和 continuity report 均不自动接受 Manuscript 或修改规划；只有 accepted revision 才能进入事实投影和 Story State replay。
+本轮 R6 Arc Review、Recovery Assessment 与受控恢复动作，以及 R7 Book Review finding ledger、Book Edition/Edition Export、书级修订分支、按需执行计划、修订 Workflow 入队/状态可见性、接受后 action ledger 和专用连续性复查报告纵切在 Compose backend 容器中实际验证：Backend full regression、Book Review 聚焦、Schema migration、Frontend 和 bundle 的最终数字见下方最新验证记录。接受后多章投影/replay 动作已补逐章成功、失败和阻断结果，单章异常不会丢失已完成章节的审计摘要；动作整体仍 fail-closed。随后又补入跨请求逐章 checkpoint：动作先写入 `processing`，每章完成后更新同一 attempt；失败/中断后使用新的 `retry:N` 幂等键只续跑未完成章节，已完成/no-change/not-required 章节不重复执行。checkpoint 带隐藏 accepted-source 指纹，Book Review 仅因投影状态变化产生新 digest 时仍可安全继承进度，章节 ID/revision/hash 变化则拒绝继承。接受后动作另有 15 分钟 processing 租约：活动租约拒绝并发 retry，过期租约追加 `action_lease_expired` blocker 后安全接管；单动作与批量动作每次持久化 checkpoint 时都会刷新隐藏租约心跳，并发门禁以心跳优先、旧记录以 `created_at` 兼容回退。心跳不进入 API `result`，也不需要数据库迁移。新增只读动作编排计划，并在其上增加显式计划确认的有限批量执行：请求绑定 assessment digest、plan digest、排序后的动作白名单和 `confirm_plan=true`；每一步重新读取计划并复用单动作 gate，失败/处理中即停止，嵌套 action ledger 与已完成步骤保留。Schema v7 又新增书级修订专用授权记录：授权仅绑定当前 novel/branch、assessment digest、plan digest、有序动作白名单、revision 与最长 24 小时 expiry；可查询、幂等创建、乐观撤销，并在授权批量执行的每一步前复核。授权证据写入 batch ledger，撤销/过期/范围漂移 fail closed，且固定 `authorizes_manuscript_acceptance=false`。Book Edition 进一步支持最大 5 MB 的 PNG/JPEG 封面：冻结 bytes 仅保存在私有 payload，API 只返回描述符；含封面的 Edition 使用 v2 seal，ZIP/DOCX/EPUB 返回前统一校验描述符、bytes、hash 和 seal，并分别交付原图、DrawingML 图片关系和 EPUB cover-image。宿主 Vite fresh build 仍受 Node `spawn EPERM` 限制。Book Edition、finding handling、revision branch action 和 continuity report 均不自动接受 Manuscript 或修改规划；只有 accepted revision 才能进入事实投影和 Story State replay。
 
 ---
 
-本次 R7 checkpoint 租约续期与 Edition 完整性增量后的最终复核：
+本次 R7 书级修订专用授权纵切后的最终复核：
 
 ```text
-Backend full regression: 762/762 passed in Docker (284.472s)
-Book Review focused: 25/25 passed
-Book Edition focused: 12/12 passed
+Backend full regression: 776/776 passed in Docker (312.517s)
+Book Review focused: 32/32 passed
+Book Revision Worker focused: 4/4 passed
+Book Edition focused: 15/15 passed
 Schema migration focused: 11/11 passed
 Release engineering focused: 15/15 passed
-Frontend tests: 70/70 passed
-Vue bundle verification: passed (766997 bytes)
+Frontend tests: 76/76 passed
+Vue bundle verification: passed (810053 bytes)
 Python compileall: passed
 docker-compose config --quiet: passed
 docker-compose worker merge config: passed
@@ -287,12 +292,13 @@ git diff --check: exit 0
 - Arc Review 通过 `GET /api/v1/novels/{novel_id}/arcs/{arc_id}/review` 汇总当前 Arc/Chapter Plan stale、accepted Manuscript 覆盖、实际/目标字数、Workflow Committee 质量证据、Critic failures 和 Story State due/overdue；只读、accepted-only、支持 `expected_arc_revision` 乐观门禁，输出 `pass`/`review_required`/`not_ready` 与 path 级 findings。
 - Orchestration Recovery Assessment 通过 `GET /api/v1/novels/{novel_id}/orchestrations/{orchestration_id}/recovery` 汇总当前章节、Workflow/Committee 证据、规划绑定、前置 accepted checkpoint、候选接受状态、Arc Review 状态和受影响后续章节；支持 `expected_revision` 乐观门禁，输出 fail-closed 恢复状态、建议动作、阻断原因和可复用 checkpoint。该接口只读，不 enqueue、retry、accept 或修改任何权威状态。
 - 受控恢复动作通过同路径 `POST` 提供，但必须先通过同一 `expected_revision` 的评估；仅允许评估明确授权的 `retry`、`advance`、`resume`，候选接受、刷新规划和 Arc Review 继续由各自领域接口完成，任何不安全动作均返回 409。成功动作追加 `orchestration_recovery_action` 事件，记录评估 revision、状态、建议动作、受影响章节和可复用 checkpoint。
-- 书级编辑修订分支与下游影响分析已完成首个纵切：分支冻结 Book Review snapshot、Project revision、accepted Manuscript revision/hash 和规划 revisions，确定性计算直接章节、下游章节、连续性复查、事实投影复查、Story State replay 起点、受影响 Arc 和 planning refresh 标志；创建幂等、快照/Project revision 门禁、GET 列表/详情和前端 finding 选择均已接入。执行计划按分支展开时读取，ready task 可通过专用接口复用既有异步 Workflow；Workflow 列表只暴露受限的生成目标/branch/task 绑定，前端显示最新运行状态并复用显式 Manuscript import。Grounding 与 import 都回查真实 branch/task、规划 revisions 与 accepted source hash。分支和 Workflow candidate 均不直接改写正文或权威状态，仍需显式 accept。封面二进制和可配置高级版式输出仍待补。
+- 书级编辑修订分支与下游影响分析已完成首个纵切：分支冻结 Book Review snapshot、Project revision、accepted Manuscript revision/hash 和规划 revisions，确定性计算直接章节、下游章节、连续性复查、事实投影复查、Story State replay 起点、受影响 Arc 和 planning refresh 标志；创建幂等、快照/Project revision 门禁、GET 列表/详情和前端 finding 选择均已接入。执行计划按分支展开时读取，ready task 可通过专用接口复用既有异步 Workflow；Workflow 列表只暴露受限的生成目标/branch/task 绑定，前端显示最新运行状态并复用显式 Manuscript import。Grounding 与 import 都回查真实 branch/task、规划 revisions 与 accepted source hash。分支和 Workflow candidate 均不直接改写正文或权威状态，仍需显式 accept。基础可配置冻结版式已完成，复杂模板、页眉页脚与高级分页控制仍待补。
 - R7 首个书级审核纵切已接入 `GET /api/v1/novels/{novel_id}/book-review`：只读汇总当前 Novel Plan/Story Arc/Chapter Plan、accepted Manuscript、Workflow/Committee 质量证据、字数偏差、跨章精确重复、stale、Story State 义务和稳定 `snapshot_token`；未接受候选不计入，来源 revision 不匹配和缺章会 fail closed。
 - R7 Book Edition 首个冻结纵切已接入 `POST/GET /api/v1/novels/{novel_id}/editions`：仅允许 `Book Review.status == pass` 的 accepted-only 快照，冻结规划/正文 revision、正文 hash、Workflow 来源和审核报告；相同 snapshot 幂等，Project revision 竞态返回 409，Edition 为 append-only 且不回写任何权威故事状态。
-- R7 Edition-bound 导出已接入：ZIP 使用 `GET /api/v1/novels/{novel_id}/editions/{edition_id}/export`，DOCX/EPUB 使用同路径追加 `/docx` 或 `/epub`；三种格式只读取冻结 Edition payload，校验章节坐标、chapter_count、正文 hash、冻结 Book Review 坐标和新 Edition 的隐藏全载荷 seal，DOCX/EPUB 包内保存 Edition manifest，ZIP 另提供阅读 Markdown、章节 Markdown 和原始正文 `.txt` 对账文件。旧 Edition 没有 seal 时兼容回退到 Book Review 坐标对账；删除章节、损坏 JSON 或 seal 不匹配均在返回任何文件前 fail closed，API 不泄漏底层损坏内容。冻结出版元数据映射到 `book.json`、DOCX core properties 和 EPUB package metadata，并生成确定性标题页/版权页：Markdown 包含副标题、作者与版权信息，DOCX 使用分页，EPUB 把 title/copyright XHTML 写入目录、manifest 和 spine；空元数据只生成标题页，不伪造版权内容。重复导出确定性一致，并提供 Edition ID/编号响应头。24 章、约 70 万字符的大型样本已完成 ZIP/DOCX/EPUB 交叉验证。旧 `/novels/{novel_id}/export` 保持兼容，不宣称使用冻结 Edition。
+- R7 Edition-bound 导出已接入：ZIP 使用 `GET /api/v1/novels/{novel_id}/editions/{edition_id}/export`，DOCX/EPUB 使用同路径追加 `/docx` 或 `/epub`；三种格式只读取冻结 Edition payload，校验章节坐标、chapter_count、正文 hash、冻结 Book Review 坐标和新 Edition 的隐藏全载荷 seal，DOCX/EPUB 包内保存 Edition manifest，ZIP 另提供阅读 Markdown、章节 Markdown 和原始正文 `.txt` 对账文件。旧 Edition 没有 seal 时兼容回退到 Book Review 坐标对账；删除章节、损坏 JSON 或 seal 不匹配均在返回任何文件前 fail closed，API 不泄漏底层损坏内容。冻结出版元数据映射到 `book.json`、DOCX core properties 和 EPUB package metadata，并生成确定性标题页/版权页：Markdown 包含副标题、作者与版权信息，DOCX 使用分页，EPUB 把 title/copyright XHTML 写入目录、manifest 和 spine；空元数据只生成标题页，不伪造版权内容。可选封面接收 PNG/JPEG、解码后最大 5 MB，API 仅返回 media type/extension/length/hash/alt text，私有 bytes 绑定 v2 seal；ZIP、DOCX、EPUB 分别内嵌原图、DrawingML 和 cover-image，任何封面载荷或 seal 损坏都拒绝导出。现在支持可配置冻结版式（A4/A5/Letter、字体/字号、边距、行距、首行缩进、对齐、章节换页和可选目录页），显式版式绑定 v3 payload seal；复杂模板、页眉页脚与高级分页控制仍待补。重复导出确定性一致，并提供 Edition ID/编号响应头。24 章、约 70 万字符的大型样本已完成 ZIP/DOCX/EPUB 交叉验证。旧 `/novels/{novel_id}/export` 保持兼容，不宣称使用冻结 Edition。
 - R7 finding 人工处理纵切已接入：稳定 `finding_id` 绑定 Book Review snapshot、code、path 和 evidence digest；GET Book Review 保持只读，只有显式 PATCH 才写入独立 handling ledger 和追加事件。状态支持 `open`、`acknowledged`、`resolved`、`wont_fix`，使用乐观 revision；快照变化后旧记录标记 stale，任何人工状态都不会改变机器 status 或绕过 Edition 门禁。
 - R7 Book Revision Branch 首个纵切已接入：`POST /api/v1/novels/{novel_id}/book-review/revision-branches` 创建 candidate-only、append-only 分支；execution plan 按需读取，`.../tasks/{task_id}/enqueue` 只把 ready task 放入现有 Workflow 队列。冻结 accepted 正文作为 Writer 修订基线，并在执行计划、Worker Grounding、Manuscript import 三处 fail closed 校验来源。前端已关联最新 Workflow 并提供显式 import，但不会自动 import、accept 或投影。
+- Schema v8 书级修订跨请求协调器已接入：启动时冻结专用授权、assessment/plan digest、accepted-source 指纹和有序动作白名单；列表/详情/创建与 `/advance` 每次最多推进一个动作，持久化 revision、attempt、lease、checkpoint 和 blocker，支持浏览器刷新/请求中断后恢复。长耗时嵌套动作期间由请求内异步 heartbeat 持久化续租，心跳丢失在最终 compare-and-swap 处 fail closed。新增 opt-in `book-revision-worker` Compose profile，按更新时间公平调度 ready/可恢复协调器，每个协调器每轮最多一步，活动 waiting/running lease 跳过，过期 lease 通过同一授权/来源/乐观锁门禁恢复；Worker 在 novels schema 未 current 时不初始化 branch storage。授权撤销、过期、来源或范围漂移、并发 lease 和乐观 revision 冲突均 fail closed；协调器不 enqueue、import 或 accept Manuscript。
 - 正文审核现在明确区分 accepted 与 pending candidate：Manuscript chapter 列表/详情只读计算并暴露最新候选的 `latest_source_workflow_run_id`，正文页显示书级修订分支或普通章节 Workflow 来源，并提供候选相对 accepted 基线的首处变化和有限片段预览。书级修订分支另有只读 post-acceptance assessment，比较冻结来源与当前 accepted revision/hash，识别候选待接受、分支候选已接受及分支外改动，读取 Fact Projection/Story State outbox 状态，列出连续性复查、事实投影复查和 Story State replay 范围，并给出带 `assessment_digest` 的 fail-closed 推荐动作；评估本身不 enqueue、accept、reproject、replay 或写权威状态。新增专用只读连续性报告 `.../post-acceptance-assessment/continuity-recheck`，按分支受影响章节筛选当前 Book Review findings，生成稳定 `report_digest`，并在前端分支面板展示检查范围、问题数和重试入口。`.../post-acceptance-assessment/actions` 显式动作 API 与 append-only action ledger 支持 `refresh_book_review`、`retry_fact_projection`、`retry_story_state_projection`、`run_continuity_recheck`、`replay_story_state`；均要求当前 digest 和幂等键，过期评估返回 409，失败动作保留 blocker/审计证据，只有 accepted revision 才允许投影或重放。前端现可直接执行当前评估推荐动作，按稳定幂等键记录并在刷新后恢复最近 20 条动作审计；投影/复查结果按多章完成与失败数量汇总，失败/中断后按确定性 `retry:N` 新 attempt 续跑未完成章节，processing 记录可恢复，仍不自动接受 Manuscript 或绕过任何门禁。
 - 接受候选后的全书编排推进已收紧：书级修订候选不会推进普通全书任务；普通全书任务只有在当前 step 的 `manuscript_chapter_id`、`candidate_revision` 和 `workflow_run_id` 与刚接受候选全部精确匹配时才会推进，避免并行运行或旧候选被误消费。
 - 多题材长篇质量基准和人工盲评。
@@ -326,4 +332,4 @@ R0 当前基线收口
   -> R8 长篇质量基准与发布
 ```
 
-R0 已收口。R1/R2 功能闭环已完成。R3-R5 的 accepted-only Story State、Scene Engine 和专项质量委员会已接入；R6 授权、Arc Review 与恢复纵切已接入；R7 Book Review、finding ledger、Edition 与三格式导出、修订分支、按需执行计划、ready task Workflow 入队和首个显式接受后受控动作链已接入。多章动作已具备逐章结果审计、跨请求 checkpoint、显式 retry 断点续跑、checkpoint 租约续期和有限批量执行；大型/损坏 Edition 导出验证与基础标题页/版权页已完成。封面二进制、可配置高级版式、书级修订专用授权 scope、单个长耗时步骤的独立 worker 心跳/规模压测与人工质量校准仍是下一步。现有 Orchestrator 授权仅覆盖绑定章节 Workflow 的候选自动接受，不能直接扩大为书级分支投影/replay 授权。
+R0 已收口。R1/R2 功能闭环已完成。R3-R5 的 accepted-only Story State、Scene Engine 和专项质量委员会已接入；R6 授权、Arc Review 与恢复纵切已接入；R7 Book Review、finding ledger、Edition 与三格式导出、修订分支、按需执行计划、ready task Workflow 入队、显式接受后受控动作链和书级修订专用授权 scope 首个纵切已接入。多章动作已具备逐章结果审计、跨请求 checkpoint、显式 retry 断点续跑、checkpoint 租约续期、有限批量执行和精确授权审计；大型/损坏 Edition 导出验证、基础标题页/版权页、冻结封面二进制和可配置冻结版式已完成。schema v8 授权驱动的跨请求自动协调器已接入，单步长动作具备请求内 lease heartbeat，opt-in 独立 worker 调度首个纵切已接入；复杂出版模板、规模压测与人工质量校准仍是下一步。现有章节 Orchestrator 授权仍只覆盖绑定 Chapter Workflow 的候选自动接受，不能挪作书级动作授权。

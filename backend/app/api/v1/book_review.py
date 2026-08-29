@@ -8,8 +8,10 @@ from app.book_review.finding_storage import (
 )
 from app.book_review.branch_service import BookRevisionBranchService
 from app.book_review.branch_storage import (
+    BookRevisionAuthorizationNotFoundError,
     BookRevisionBranchConflictError,
     BookRevisionBranchNotFoundError,
+    BookRevisionCoordinatorNotFoundError,
 )
 from app.book_review.schemas import (
     BookReviewFindingListResponse,
@@ -29,6 +31,17 @@ from app.book_review.schemas import (
     BookRevisionAssessmentActionListResponse,
     BookRevisionAssessmentBatchRequest,
     BookRevisionAssessmentBatchResponse,
+    BookRevisionActionAuthorizationCreateRequest,
+    BookRevisionActionAuthorizationCreateResponse,
+    BookRevisionActionAuthorizationListResponse,
+    BookRevisionActionAuthorizationResponse,
+    BookRevisionActionAuthorizationRevokeRequest,
+    BookRevisionAuthorizedBatchRequest,
+    BookRevisionActionCoordinatorStartRequest,
+    BookRevisionActionCoordinatorAdvanceRequest,
+    BookRevisionActionCoordinatorCreateResponse,
+    BookRevisionActionCoordinatorResponse,
+    BookRevisionActionCoordinatorListResponse,
     BookRevisionTaskEnqueueResponse,
 )
 from app.book_review.service import (
@@ -298,6 +311,198 @@ async def execute_book_revision_assessment_action_batch(
             novel_id, branch_id, payload
         )
     except (NovelProjectNotFoundError, BookRevisionBranchNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except BookRevisionBranchConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return BookRevisionAssessmentBatchResponse(data=result)
+
+
+@router.post(
+    "/{novel_id}/book-review/revision-branches/{branch_id}/post-acceptance-assessment/action-plan/authorizations",
+    response_model=BookRevisionActionAuthorizationCreateResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_book_revision_action_authorization(
+    novel_id: str,
+    branch_id: str,
+    payload: BookRevisionActionAuthorizationCreateRequest,
+) -> BookRevisionActionAuthorizationCreateResponse:
+    try:
+        authorization, deduplicated = _branch_service().create_action_authorization(
+            novel_id, branch_id, payload
+        )
+    except (NovelProjectNotFoundError, BookRevisionBranchNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except BookRevisionBranchConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return BookRevisionActionAuthorizationCreateResponse(
+        data=authorization,
+        deduplicated=deduplicated,
+    )
+
+
+@router.get(
+    "/{novel_id}/book-review/revision-branches/{branch_id}/post-acceptance-assessment/action-plan/authorizations",
+    response_model=BookRevisionActionAuthorizationListResponse,
+)
+async def list_book_revision_action_authorizations(
+    novel_id: str,
+    branch_id: str,
+    limit: int = Query(default=100, ge=1, le=500),
+) -> BookRevisionActionAuthorizationListResponse:
+    try:
+        limit_value = int(getattr(limit, "default", limit))
+        authorizations = _branch_service().list_action_authorizations(
+            novel_id, branch_id, limit=limit_value
+        )
+    except (NovelProjectNotFoundError, BookRevisionBranchNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return BookRevisionActionAuthorizationListResponse(data=authorizations)
+
+
+@router.post(
+    "/{novel_id}/book-review/revision-branches/{branch_id}/post-acceptance-assessment/action-plan/authorizations/{authorization_id}/revoke",
+    response_model=BookRevisionActionAuthorizationResponse,
+)
+async def revoke_book_revision_action_authorization(
+    novel_id: str,
+    branch_id: str,
+    authorization_id: str,
+    payload: BookRevisionActionAuthorizationRevokeRequest,
+) -> BookRevisionActionAuthorizationResponse:
+    try:
+        authorization, deduplicated = _branch_service().revoke_action_authorization(
+            novel_id, branch_id, authorization_id, payload
+        )
+    except (
+        NovelProjectNotFoundError,
+        BookRevisionBranchNotFoundError,
+        BookRevisionAuthorizationNotFoundError,
+    ) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except BookRevisionBranchConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return BookRevisionActionAuthorizationResponse(
+        data=authorization,
+        deduplicated=deduplicated,
+    )
+
+
+@router.post(
+    "/{novel_id}/book-review/revision-branches/{branch_id}/post-acceptance-assessment/coordinators",
+    response_model=BookRevisionActionCoordinatorCreateResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_book_revision_action_coordinator(
+    novel_id: str,
+    branch_id: str,
+    payload: BookRevisionActionCoordinatorStartRequest,
+) -> BookRevisionActionCoordinatorCreateResponse:
+    try:
+        coordinator, deduplicated = _branch_service().create_action_coordinator(
+            novel_id, branch_id, payload
+        )
+    except (
+        NovelProjectNotFoundError,
+        BookRevisionBranchNotFoundError,
+        BookRevisionAuthorizationNotFoundError,
+        BookRevisionCoordinatorNotFoundError,
+    ) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except BookRevisionBranchConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return BookRevisionActionCoordinatorCreateResponse(
+        data=coordinator,
+        deduplicated=deduplicated,
+    )
+
+
+@router.get(
+    "/{novel_id}/book-review/revision-branches/{branch_id}/post-acceptance-assessment/coordinators",
+    response_model=BookRevisionActionCoordinatorListResponse,
+)
+async def list_book_revision_action_coordinators(
+    novel_id: str,
+    branch_id: str,
+    limit: int = Query(default=100, ge=1, le=500),
+) -> BookRevisionActionCoordinatorListResponse:
+    try:
+        coordinators = _branch_service().list_action_coordinators(
+            novel_id, branch_id, limit=int(getattr(limit, "default", limit))
+        )
+    except (NovelProjectNotFoundError, BookRevisionBranchNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return BookRevisionActionCoordinatorListResponse(data=coordinators)
+
+
+@router.get(
+    "/{novel_id}/book-review/revision-branches/{branch_id}/post-acceptance-assessment/coordinators/{coordinator_id}",
+    response_model=BookRevisionActionCoordinatorResponse,
+)
+async def get_book_revision_action_coordinator(
+    novel_id: str,
+    branch_id: str,
+    coordinator_id: str,
+) -> BookRevisionActionCoordinatorResponse:
+    try:
+        coordinator = _branch_service().get_action_coordinator(
+            novel_id, branch_id, coordinator_id
+        )
+    except (
+        NovelProjectNotFoundError,
+        BookRevisionBranchNotFoundError,
+        BookRevisionCoordinatorNotFoundError,
+    ) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return BookRevisionActionCoordinatorResponse(data=coordinator)
+
+
+@router.post(
+    "/{novel_id}/book-review/revision-branches/{branch_id}/post-acceptance-assessment/coordinators/{coordinator_id}/advance",
+    response_model=BookRevisionActionCoordinatorResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def advance_book_revision_action_coordinator(
+    novel_id: str,
+    branch_id: str,
+    coordinator_id: str,
+    payload: BookRevisionActionCoordinatorAdvanceRequest,
+) -> BookRevisionActionCoordinatorResponse:
+    try:
+        coordinator = await _branch_service().advance_action_coordinator(
+            novel_id, branch_id, coordinator_id, payload
+        )
+    except (
+        NovelProjectNotFoundError,
+        BookRevisionBranchNotFoundError,
+        BookRevisionCoordinatorNotFoundError,
+        BookRevisionAuthorizationNotFoundError,
+    ) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except BookRevisionBranchConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return BookRevisionActionCoordinatorResponse(data=coordinator)
+
+
+@router.post(
+    "/{novel_id}/book-review/revision-branches/{branch_id}/post-acceptance-assessment/action-plan/authorized-execute",
+    response_model=BookRevisionAssessmentBatchResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def execute_authorized_book_revision_assessment_action_batch(
+    novel_id: str,
+    branch_id: str,
+    payload: BookRevisionAuthorizedBatchRequest,
+) -> BookRevisionAssessmentBatchResponse:
+    try:
+        result = await _branch_service().execute_authorized_assessment_action_batch(
+            novel_id, branch_id, payload
+        )
+    except (
+        NovelProjectNotFoundError,
+        BookRevisionBranchNotFoundError,
+        BookRevisionAuthorizationNotFoundError,
+    ) as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except BookRevisionBranchConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

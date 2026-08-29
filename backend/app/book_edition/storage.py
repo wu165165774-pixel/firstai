@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import uuid
 
@@ -14,6 +16,8 @@ from typing import Any
 from .schemas import (
     BookEdition,
     BookEditionChapter,
+    BookEditionCover,
+    BookEditionLayout,
     BookEditionPublicationMetadata,
 )
 
@@ -28,6 +32,10 @@ class BookEditionConflictError(RuntimeError):
 
 _PUBLICATION_METADATA_KEY = "_publication_metadata"
 _EDITION_PAYLOAD_DIGEST_KEY = "_edition_payload_digest_v1"
+_EDITION_PAYLOAD_DIGEST_V2_KEY = "_edition_payload_digest_v2"
+_EDITION_PAYLOAD_DIGEST_V3_KEY = "_edition_payload_digest_v3"
+_EDITION_COVER_ASSET_KEY = "_edition_cover_asset_v1"
+_EDITION_LAYOUT_KEY = "_edition_layout_v1"
 
 
 def _utc_now() -> str:
@@ -74,6 +82,93 @@ def book_edition_payload_digest(
         "publication": publication.model_dump(mode="json"),
     }
     return hashlib.sha256(_json_dump(payload).encode("utf-8")).hexdigest()
+
+
+def book_edition_payload_digest_v2(
+    *,
+    novel_id: str,
+    title: str,
+    snapshot_token: str,
+    project_revision: int,
+    story_bible_revision: int,
+    novel_plan_revision: int,
+    chapters: list[BookEditionChapter],
+    review: dict[str, Any],
+    publication: BookEditionPublicationMetadata,
+    cover: BookEditionCover | None,
+) -> str:
+    payload = {
+        "novel_id": novel_id,
+        "title": title,
+        "snapshot_token": snapshot_token,
+        "project_revision": project_revision,
+        "story_bible_revision": story_bible_revision,
+        "novel_plan_revision": novel_plan_revision,
+        "chapters": [item.model_dump(mode="json") for item in chapters],
+        "review": review,
+        "publication": publication.model_dump(mode="json"),
+        "cover": cover.model_dump(mode="json") if cover is not None else None,
+    }
+    return hashlib.sha256(_json_dump(payload).encode("utf-8")).hexdigest()
+
+
+def book_edition_payload_digest_v3(
+    *,
+    novel_id: str,
+    title: str,
+    snapshot_token: str,
+    project_revision: int,
+    story_bible_revision: int,
+    novel_plan_revision: int,
+    chapters: list[BookEditionChapter],
+    review: dict[str, Any],
+    publication: BookEditionPublicationMetadata,
+    layout: BookEditionLayout,
+    cover: BookEditionCover | None,
+) -> str:
+    """Seal an Edition payload that includes an explicit formatting profile."""
+    payload = {
+        "novel_id": novel_id,
+        "title": title,
+        "snapshot_token": snapshot_token,
+        "project_revision": project_revision,
+        "story_bible_revision": story_bible_revision,
+        "novel_plan_revision": novel_plan_revision,
+        "chapters": [item.model_dump(mode="json") for item in chapters],
+        "review": review,
+        "publication": publication.model_dump(mode="json"),
+        "layout": layout.model_dump(mode="json"),
+        "cover": cover.model_dump(mode="json") if cover is not None else None,
+    }
+    return hashlib.sha256(_json_dump(payload).encode("utf-8")).hexdigest()
+
+
+def validate_book_edition_cover_data(
+    cover: BookEditionCover,
+    data: bytes,
+) -> None:
+    expected_extension = {
+        "image/png": "png",
+        "image/jpeg": "jpg",
+    }[cover.media_type]
+    if cover.file_extension != expected_extension:
+        raise ValueError("Book Edition cover extension does not match media type.")
+    if len(data) != cover.byte_length or not data or len(data) > 5_000_000:
+        raise ValueError("Book Edition cover byte length mismatch.")
+    if hashlib.sha256(data).hexdigest() != cover.content_hash:
+        raise ValueError("Book Edition cover content hash mismatch.")
+    if cover.media_type == "image/png" and not data.startswith(
+        b"\x89PNG\r\n\x1a\n"
+    ):
+        raise ValueError("Book Edition cover is not a valid PNG payload.")
+    if cover.media_type == "image/png" and not data.endswith(
+        b"IEND\xaeB`\x82"
+    ):
+        raise ValueError("Book Edition cover is not a complete PNG payload.")
+    if cover.media_type == "image/jpeg" and not (
+        data.startswith(b"\xff\xd8\xff") and data.endswith(b"\xff\xd9")
+    ):
+        raise ValueError("Book Edition cover is not a valid JPEG payload.")
 
 
 class BookEditionStorage:
@@ -141,7 +236,56 @@ class BookEditionStorage:
         publication = BookEditionPublicationMetadata.model_validate(
             stored_review.pop(_PUBLICATION_METADATA_KEY, {})
         )
-        payload_digest = stored_review.pop(_EDITION_PAYLOAD_DIGEST_KEY, None)
+        layout_payload = stored_review.pop(_EDITION_LAYOUT_KEY, None)
+        layout = (
+            BookEditionLayout.model_validate(layout_payload)
+            if layout_payload is not None
+            else BookEditionLayout()
+        )
+        cover_asset = stored_review.pop(_EDITION_COVER_ASSET_KEY, None)
+        cover: BookEditionCover | None = None
+        cover_data: bytes | None = None
+        if cover_asset is not None:
+            if not isinstance(cover_asset, dict):
+                raise ValueError("Book Edition cover asset is malformed.")
+            cover = BookEditionCover.model_validate(
+                cover_asset.get("descriptor")
+            )
+            try:
+                cover_data = base64.b64decode(
+                    str(cover_asset.get("data_base64") or ""),
+                    validate=True,
+                )
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Book Edition cover asset is malformed.") from exc
+            validate_book_edition_cover_data(cover, cover_data)
+        payload_digest_v3 = stored_review.pop(
+            _EDITION_PAYLOAD_DIGEST_V3_KEY, None
+        )
+        payload_digest_v2 = stored_review.pop(
+            _EDITION_PAYLOAD_DIGEST_V2_KEY, None
+        )
+        payload_digest_v1 = stored_review.pop(_EDITION_PAYLOAD_DIGEST_KEY, None)
+        for value in (payload_digest_v1, payload_digest_v2, payload_digest_v3):
+            if value is not None and (
+                not isinstance(value, str)
+                or re.fullmatch(r"[0-9a-f]{64}", value) is None
+            ):
+                raise ValueError("Book Edition payload digest is malformed.")
+        if sum(
+            value is not None
+            for value in (payload_digest_v1, payload_digest_v2, payload_digest_v3)
+        ) > 1:
+            raise ValueError("Book Edition payload digest is ambiguous.")
+        if cover is not None and payload_digest_v2 is None and payload_digest_v3 is None:
+            raise ValueError("Book Edition cover requires a v2 or v3 payload digest.")
+        if cover is None and payload_digest_v2 is not None:
+            raise ValueError("Book Edition v2 payload digest requires a cover asset.")
+        if layout_payload is not None and payload_digest_v3 is None:
+            raise ValueError("Book Edition layout requires a v3 payload digest.")
+        if payload_digest_v3 is not None and layout_payload is None:
+            raise ValueError("Book Edition v3 payload digest requires a layout.")
+        payload_digest = payload_digest_v3 or payload_digest_v2 or payload_digest_v1
         edition = BookEdition(
             edition_id=str(row["edition_id"]),
             novel_id=str(row["novel_id"]),
@@ -156,11 +300,17 @@ class BookEditionStorage:
             chapter_count=len(chapters),
             chapters=chapters,
             publication=publication,
+            layout=layout,
+            cover=cover,
             review=stored_review,
             created_at=str(row["created_at"]),
             updated_at=str(row["updated_at"]),
         )
         edition._payload_digest = payload_digest
+        edition._payload_digest_version = (
+            3 if payload_digest_v3 is not None else 2 if payload_digest_v2 is not None else 1 if payload_digest_v1 is not None else None
+        )
+        edition._cover_data = cover_data
         return edition
 
     def get(self, novel_id: str, edition_id: str) -> BookEdition:
@@ -205,24 +355,81 @@ class BookEditionStorage:
         chapters: list[BookEditionChapter],
         review: dict[str, Any],
         publication: BookEditionPublicationMetadata | None = None,
+        layout: BookEditionLayout | None = None,
+        cover: BookEditionCover | None = None,
+        cover_data: bytes | None = None,
     ) -> tuple[BookEdition, bool]:
         now = _utc_now()
         publication = publication or BookEditionPublicationMetadata()
+        explicit_layout = layout is not None
+        layout = layout or BookEditionLayout()
+        if cover is None:
+            if cover_data is not None:
+                raise BookEditionConflictError(
+                    "Book Edition cover bytes require a cover descriptor."
+                )
+        else:
+            if cover_data is None:
+                raise BookEditionConflictError(
+                    "Book Edition cover descriptor requires frozen bytes."
+                )
+            try:
+                validate_book_edition_cover_data(cover, cover_data)
+            except ValueError as exc:
+                raise BookEditionConflictError(str(exc)) from exc
         stored_review = dict(review)
         stored_review[_PUBLICATION_METADATA_KEY] = publication.model_dump(
             mode="json"
         )
-        stored_review[_EDITION_PAYLOAD_DIGEST_KEY] = book_edition_payload_digest(
-            novel_id=novel_id,
-            title=title,
-            snapshot_token=snapshot_token,
-            project_revision=project_revision,
-            story_bible_revision=story_bible_revision,
-            novel_plan_revision=novel_plan_revision,
-            chapters=chapters,
-            review=review,
-            publication=publication,
-        )
+        if cover is not None and cover_data is not None:
+            stored_review[_EDITION_COVER_ASSET_KEY] = {
+                "descriptor": cover.model_dump(mode="json"),
+                "data_base64": base64.b64encode(cover_data).decode("ascii"),
+            }
+        if explicit_layout:
+            stored_review[_EDITION_LAYOUT_KEY] = layout.model_dump(mode="json")
+            stored_review[_EDITION_PAYLOAD_DIGEST_V3_KEY] = (
+                book_edition_payload_digest_v3(
+                    novel_id=novel_id,
+                    title=title,
+                    snapshot_token=snapshot_token,
+                    project_revision=project_revision,
+                    story_bible_revision=story_bible_revision,
+                    novel_plan_revision=novel_plan_revision,
+                    chapters=chapters,
+                    review=review,
+                    publication=publication,
+                    layout=layout,
+                    cover=cover,
+                )
+            )
+        elif cover is not None and cover_data is not None:
+            stored_review[_EDITION_PAYLOAD_DIGEST_V2_KEY] = (
+                book_edition_payload_digest_v2(
+                    novel_id=novel_id,
+                    title=title,
+                    snapshot_token=snapshot_token,
+                    project_revision=project_revision,
+                    story_bible_revision=story_bible_revision,
+                    novel_plan_revision=novel_plan_revision,
+                    chapters=chapters,
+                    review=review,
+                    publication=publication,
+                    cover=cover,
+                )
+            )
+        else:
+            stored_review[_EDITION_PAYLOAD_DIGEST_KEY] = book_edition_payload_digest(
+                novel_id=novel_id,
+                title=title,
+                snapshot_token=snapshot_token,
+                project_revision=project_revision,
+                story_bible_revision=story_bible_revision,
+                novel_plan_revision=novel_plan_revision,
+                chapters=chapters,
+                review=review,
+                publication=publication,
+            )
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             project = conn.execute(
@@ -259,6 +466,18 @@ class BookEditionStorage:
                     raise BookEditionConflictError(
                         "An Edition already exists for this snapshot token "
                         "with different publication metadata."
+                    )
+                if edition.cover != cover:
+                    conn.rollback()
+                    raise BookEditionConflictError(
+                        "An Edition already exists for this snapshot token "
+                        "with a different cover asset."
+                    )
+                if edition.layout != layout:
+                    conn.rollback()
+                    raise BookEditionConflictError(
+                        "An Edition already exists for this snapshot token "
+                        "with a different layout."
                     )
                 conn.commit()
                 return edition, True

@@ -33,3 +33,11 @@ test("Nginx declares browser security headers", () => {
     assert.match(nginx, new RegExp(header));
   }
 });
+
+
+test("Nginx admits the bounded Book Edition cover request", () => {
+  const nginx = readFileSync(new URL("../nginx.conf", import.meta.url), "utf8");
+  const apiLocation = nginx.match(/location \/api\/ \{([\s\S]*?)\n    \}/)?.[1] || "";
+  assert.match(apiLocation, /client_max_body_size 8m;/);
+  assert.match(apiLocation, /proxy_pass http:\/\/backend:8000;/);
+});

@@ -1,16 +1,22 @@
 from __future__ import annotations
 
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 from app.api.v1 import book_review as book_review_api
 from app.book_review.schemas import BookReviewFindingUpdateRequest
 from app.book_review.branch_service import BookRevisionBranchService
 from app.book_review.branch_storage import BookRevisionBranchStorage
+from app.book_review.coordinator_worker import BookRevisionCoordinatorWorker
 from app.book_review.schemas import (
     BookRevisionAssessmentActionRequest,
     BookRevisionAssessmentBatchRequest,
+    BookRevisionActionCoordinatorAdvanceRequest,
+    BookRevisionActionCoordinatorStartRequest,
+    BookRevisionActionAuthorizationCreateRequest,
+    BookRevisionActionAuthorizationRevokeRequest,
+    BookRevisionAuthorizedBatchRequest,
     BookRevisionBranchCreateRequest,
 )
 from app.book_review.service import BookReviewService
@@ -44,6 +50,312 @@ class BookReviewTests(ManuscriptFixture, unittest.TestCase):
                 expected_manuscript_revision=imported.chapter.revision,
             ),
         )
+
+    def _prepare_action_coordinator(self, *, max_attempts: int = 3):
+        """Build a ready coordinator using only the existing branch APIs."""
+        repeated = "重复段落" * 50
+        self._accept(self.chapter_one, repeated)
+        self._accept(self.chapter_two, repeated)
+        review_service = BookReviewService(
+            novel_service=self.novel_service,
+            manuscript_service=self.service,
+            workflow_storage=self.workflow_storage,
+        )
+        report = review_service.review(self.project.novel_id)
+        finding = next(
+            item
+            for item in report.findings
+            if item.code == "cross_chapter_exact_repetition"
+        )
+        branch_service = BookRevisionBranchService(
+            novel_service=self.novel_service,
+            manuscript_service=self.service,
+            review_service=review_service,
+            storage=BookRevisionBranchStorage(self.novel_db),
+        )
+        branch, _ = branch_service.create(
+            self.project.novel_id,
+            BookRevisionBranchCreateRequest(
+                snapshot_token=report.snapshot_token,
+                expected_project_revision=report.project_revision,
+                finding_ids=[finding.finding_id],
+                idempotency_key="coordinator-branch",
+            ),
+        )
+        for task in branch_service.execution_plan(
+            self.project.novel_id, branch.branch_id
+        ).tasks:
+            chapter = self.chapter_one if task.chapter_number == 1 else self.chapter_two
+            run_id = self.create_workflow(
+                chapter=chapter,
+                contents=[self._long_content(f"协调器修订第 {task.chapter_number} 章")],
+                request_metadata=task.workflow_metadata,
+                result_metadata=task.workflow_metadata,
+            )
+            current = next(
+                item
+                for item in self.service.list_chapters(self.project.novel_id)
+                if item.chapter_number == task.chapter_number
+            )
+            imported = self.import_run(run_id, expected=current.revision)
+            self.service.accept_revision(
+                self.project.novel_id,
+                imported.chapter.manuscript_chapter_id,
+                imported.imported_revisions[-1].revision,
+                ManuscriptAcceptRequest(
+                    expected_manuscript_revision=imported.chapter.revision,
+                ),
+            )
+
+        plan = branch_service.assessment_action_plan(
+            self.project.novel_id, branch.branch_id
+        )
+        ready_actions = [item.action for item in plan.steps if item.status == "ready"]
+        self.assertTrue(ready_actions)
+        authorization, _ = branch_service.create_action_authorization(
+            self.project.novel_id,
+            branch.branch_id,
+            BookRevisionActionAuthorizationCreateRequest(
+                assessment_digest=plan.assessment_digest,
+                plan_digest=plan.plan_digest,
+                actions=[ready_actions[0]],
+                expires_at=(datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat(),
+                idempotency_key="coordinator-authorization",
+            ),
+        )
+        coordinator, deduplicated = branch_service.create_action_coordinator(
+            self.project.novel_id,
+            branch.branch_id,
+            BookRevisionActionCoordinatorStartRequest(
+                authorization_id=authorization.authorization_id,
+                authorization_revision=authorization.revision,
+                assessment_digest=plan.assessment_digest,
+                plan_digest=plan.plan_digest,
+                actions=authorization.actions,
+                max_attempts_per_action=max_attempts,
+                idempotency_key="coordinator-start",
+            ),
+        )
+        self.assertFalse(deduplicated)
+        return branch_service, branch, authorization, coordinator
+
+    def test_action_coordinator_advances_one_step_and_is_idempotent(self):
+        branch_service, branch, authorization, coordinator = (
+            self._prepare_action_coordinator()
+        )
+        action = __import__("asyncio").run(
+            branch_service.advance_action_coordinator(
+                self.project.novel_id,
+                branch.branch_id,
+                coordinator.coordinator_id,
+                BookRevisionActionCoordinatorAdvanceRequest(
+                    expected_revision=coordinator.revision,
+                    idempotency_key="coordinator-advance-1",
+                ),
+            )
+        )
+        self.assertEqual(action.status, "completed")
+        self.assertEqual(action.current_action_index, 1)
+        self.assertEqual(action.next_action, None)
+        self.assertEqual(len(action.steps), 1)
+        self.assertEqual(action.steps[0].status, "completed")
+        self.assertEqual(action.authorization_status, "active")
+        self.assertFalse(action.manuscript_acceptance_performed)
+        self.assertFalse(action.authorizes_manuscript_acceptance)
+
+        replay = __import__("asyncio").run(
+            branch_service.advance_action_coordinator(
+                self.project.novel_id,
+                branch.branch_id,
+                coordinator.coordinator_id,
+                BookRevisionActionCoordinatorAdvanceRequest(
+                    expected_revision=action.revision,
+                    idempotency_key="coordinator-advance-1",
+                ),
+            )
+        )
+        self.assertTrue(replay.idempotent)
+        self.assertEqual(replay.revision, action.revision)
+        self.assertEqual(replay.steps, action.steps)
+
+    def test_action_coordinator_heartbeat_keeps_long_step_owned(self):
+        branch_service, branch, _authorization, coordinator = (
+            self._prepare_action_coordinator()
+        )
+        heartbeat_service = BookRevisionBranchService(
+            novel_service=self.novel_service,
+            manuscript_service=self.service,
+            review_service=branch_service.review_service,
+            storage=branch_service.storage,
+            assessment_action_lease_seconds=1,
+        )
+        original_execute = heartbeat_service.execute_assessment_action
+        observed_expiry = []
+
+        async def slow_success(novel_id, branch_id, payload):
+            import asyncio
+
+            await asyncio.sleep(1.2)
+            active = heartbeat_service.storage.get_action_coordinator(
+                novel_id, branch_id, coordinator.coordinator_id
+            )
+            observed_expiry.append(active.lease_expires_at)
+            return SimpleNamespace(
+                status="completed",
+                action_id="slow-completed",
+                assessment_digest=payload.assessment_digest,
+                result={},
+                blockers=[],
+                writes_performed=False,
+            )
+
+        heartbeat_service.execute_assessment_action = slow_success
+        try:
+            result = __import__("asyncio").run(
+                heartbeat_service.advance_action_coordinator(
+                    self.project.novel_id,
+                    branch.branch_id,
+                    coordinator.coordinator_id,
+                    BookRevisionActionCoordinatorAdvanceRequest(
+                        expected_revision=coordinator.revision,
+                        idempotency_key="coordinator-heartbeat",
+                    ),
+                )
+            )
+        finally:
+            heartbeat_service.execute_assessment_action = original_execute
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(len(observed_expiry), 1)
+        self.assertGreater(
+            datetime.fromisoformat(observed_expiry[0]), datetime.now(timezone.utc)
+        )
+
+    def test_action_coordinator_worker_advances_persisted_ready_row(self):
+        branch_service, branch, _authorization, coordinator = (
+            self._prepare_action_coordinator()
+        )
+        worker = BookRevisionCoordinatorWorker(
+            branch_service=branch_service,
+            batch_size=10,
+            enabled=True,
+        )
+
+        first = __import__("asyncio").run(worker.run_once())
+        self.assertEqual(first.scanned, 1)
+        self.assertEqual(first.attempted, 1)
+        self.assertEqual(first.completed, 1)
+
+        stored = branch_service.get_action_coordinator(
+            self.project.novel_id,
+            branch.branch_id,
+            coordinator.coordinator_id,
+        )
+        self.assertEqual(stored.status, "completed")
+        self.assertEqual(stored.current_action_index, 1)
+        self.assertEqual(len(stored.steps), 1)
+        second = __import__("asyncio").run(worker.run_once())
+        self.assertEqual(second.scanned, 0)
+        self.assertEqual(second.attempted, 0)
+
+    def test_action_coordinator_stops_after_max_attempts(self):
+        branch_service, branch, _authorization, coordinator = (
+            self._prepare_action_coordinator(max_attempts=2)
+        )
+        original_execute = branch_service.execute_assessment_action
+
+        async def always_fail(novel_id, branch_id, payload):
+            return SimpleNamespace(
+                status="failed",
+                action_id=f"failed-{payload.idempotency_key}",
+                assessment_digest=payload.assessment_digest,
+                result={},
+                blockers=[],
+                writes_performed=False,
+            )
+
+        branch_service.execute_assessment_action = always_fail
+        try:
+            first = __import__("asyncio").run(
+                branch_service.advance_action_coordinator(
+                    self.project.novel_id,
+                    branch.branch_id,
+                    coordinator.coordinator_id,
+                    BookRevisionActionCoordinatorAdvanceRequest(
+                        expected_revision=coordinator.revision,
+                        idempotency_key="coordinator-fail-1",
+                    ),
+                )
+            )
+            self.assertEqual(first.status, "ready")
+            self.assertEqual(first.current_action_attempt, 1)
+            self.assertEqual(first.current_action_index, 0)
+            self.assertTrue(first.blockers == [])
+
+            second = __import__("asyncio").run(
+                branch_service.advance_action_coordinator(
+                    self.project.novel_id,
+                    branch.branch_id,
+                    coordinator.coordinator_id,
+                    BookRevisionActionCoordinatorAdvanceRequest(
+                        expected_revision=first.revision,
+                        idempotency_key="coordinator-fail-2",
+                    ),
+                )
+            )
+            self.assertEqual(second.status, "failed")
+            self.assertEqual(second.current_action_attempt, 2)
+            self.assertEqual(second.current_action_index, 0)
+            self.assertEqual(second.steps[-1].status, "failed")
+        finally:
+            branch_service.execute_assessment_action = original_execute
+
+        with self.assertRaisesRegex(RuntimeError, "terminal"):
+            __import__("asyncio").run(
+                branch_service.advance_action_coordinator(
+                    self.project.novel_id,
+                    branch.branch_id,
+                    coordinator.coordinator_id,
+                    BookRevisionActionCoordinatorAdvanceRequest(
+                        expected_revision=second.revision,
+                        idempotency_key="coordinator-fail-3",
+                    ),
+                )
+            )
+
+    def test_action_coordinator_fails_closed_when_authorization_is_revoked(self):
+        branch_service, branch, authorization, coordinator = (
+            self._prepare_action_coordinator()
+        )
+        revoked, _ = branch_service.revoke_action_authorization(
+            self.project.novel_id,
+            branch.branch_id,
+            authorization.authorization_id,
+            BookRevisionActionAuthorizationRevokeRequest(
+                expected_revision=authorization.revision,
+                idempotency_key="coordinator-revoke",
+                reason="作者暂停书级自动修订",
+            ),
+        )
+        self.assertEqual(revoked.status, "revoked")
+
+        with self.assertRaisesRegex(RuntimeError, "authorization"):
+            __import__("asyncio").run(
+                branch_service.advance_action_coordinator(
+                    self.project.novel_id,
+                    branch.branch_id,
+                    coordinator.coordinator_id,
+                    BookRevisionActionCoordinatorAdvanceRequest(
+                        expected_revision=coordinator.revision,
+                        idempotency_key="coordinator-after-revoke",
+                    ),
+                )
+            )
+        stored = branch_service.get_action_coordinator(
+            self.project.novel_id, branch.branch_id, coordinator.coordinator_id
+        )
+        self.assertEqual(stored.status, "ready")
+        self.assertEqual(stored.authorization_status, "revoked")
+        self.assertEqual(stored.revision, coordinator.revision)
 
     def test_book_review_counts_only_accepted_chapters_and_is_read_only(self):
         self._accept(self.chapter_one, self._long_content("第一章推进"))
@@ -1050,6 +1362,219 @@ class BookReviewTests(ManuscriptFixture, unittest.TestCase):
                         }
                     ),
                 )
+            )
+
+    def test_post_acceptance_action_authorization_is_scoped_revocable_and_audited(self):
+        repeated = "重复段落" * 50
+        self._accept(self.chapter_one, repeated)
+        self._accept(self.chapter_two, repeated)
+        review_service = BookReviewService(
+            novel_service=self.novel_service,
+            manuscript_service=self.service,
+            workflow_storage=self.workflow_storage,
+        )
+        report = review_service.review(self.project.novel_id)
+        finding = next(
+            item for item in report.findings
+            if item.code == "cross_chapter_exact_repetition"
+        )
+        branch_service = BookRevisionBranchService(
+            novel_service=self.novel_service,
+            manuscript_service=self.service,
+            review_service=review_service,
+            storage=BookRevisionBranchStorage(self.novel_db),
+        )
+        branch, _ = branch_service.create(
+            self.project.novel_id,
+            BookRevisionBranchCreateRequest(
+                snapshot_token=report.snapshot_token,
+                expected_project_revision=report.project_revision,
+                finding_ids=[finding.finding_id],
+                idempotency_key="authorized-assessment-batch",
+            ),
+        )
+        for task in branch_service.execution_plan(
+            self.project.novel_id, branch.branch_id
+        ).tasks:
+            chapter = (
+                self.chapter_one
+                if task.chapter_number == 1
+                else self.chapter_two
+            )
+            run_id = self.create_workflow(
+                chapter=chapter,
+                contents=[self._long_content(f"授权修订第 {task.chapter_number} 章")],
+                request_metadata=task.workflow_metadata,
+                result_metadata=task.workflow_metadata,
+            )
+            current = next(
+                item for item in self.service.list_chapters(self.project.novel_id)
+                if item.chapter_number == task.chapter_number
+            )
+            imported = self.import_run(run_id, expected=current.revision)
+            self.service.accept_revision(
+                self.project.novel_id,
+                imported.chapter.manuscript_chapter_id,
+                imported.imported_revisions[-1].revision,
+                ManuscriptAcceptRequest(
+                    expected_manuscript_revision=imported.chapter.revision,
+                ),
+            )
+
+        plan = branch_service.assessment_action_plan(
+            self.project.novel_id, branch.branch_id
+        )
+        ready_actions = [item.action for item in plan.steps if item.status == "ready"]
+        self.assertTrue(ready_actions)
+        create_payload = BookRevisionActionAuthorizationCreateRequest(
+            assessment_digest=plan.assessment_digest,
+            plan_digest=plan.plan_digest,
+            actions=[ready_actions[0]],
+            expires_at=(
+                datetime.now(timezone.utc) + timedelta(minutes=30)
+            ).isoformat(),
+            idempotency_key="branch-action-authorization",
+        )
+        authorization, deduplicated = branch_service.create_action_authorization(
+            self.project.novel_id, branch.branch_id, create_payload
+        )
+        self.assertFalse(deduplicated)
+        self.assertEqual(authorization.status, "active")
+        self.assertEqual(authorization.revision, 1)
+        self.assertEqual(authorization.actions, [ready_actions[0]])
+        self.assertFalse(authorization.authorizes_manuscript_acceptance)
+        repeated_authorization, deduplicated = (
+            branch_service.create_action_authorization(
+                self.project.novel_id, branch.branch_id, create_payload
+            )
+        )
+        self.assertTrue(deduplicated)
+        self.assertEqual(
+            repeated_authorization.authorization_id,
+            authorization.authorization_id,
+        )
+
+        execute_payload = BookRevisionAuthorizedBatchRequest(
+            authorization_id=authorization.authorization_id,
+            authorization_revision=authorization.revision,
+            assessment_digest=authorization.assessment_digest,
+            plan_digest=authorization.plan_digest,
+            actions=authorization.actions,
+            idempotency_key="authorized-batch-execution",
+        )
+        result = __import__("asyncio").run(
+            branch_service.execute_authorized_assessment_action_batch(
+                self.project.novel_id, branch.branch_id, execute_payload
+            )
+        )
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.execution_mode, "authorized")
+        self.assertEqual(result.authorization_id, authorization.authorization_id)
+        self.assertEqual(result.authorization_revision, 1)
+        self.assertFalse(result.manuscript_acceptance_performed)
+        ledger = branch_service.storage.get_assessment_action_by_key(
+            self.project.novel_id,
+            branch.branch_id,
+            execute_payload.idempotency_key,
+        )
+        self.assertEqual(ledger.result["execution_mode"], "authorized")
+        self.assertEqual(
+            ledger.result["authorization_id"], authorization.authorization_id
+        )
+        replayed_create, replayed_create_deduplicated = (
+            branch_service.create_action_authorization(
+                self.project.novel_id, branch.branch_id, create_payload
+            )
+        )
+        self.assertTrue(replayed_create_deduplicated)
+        self.assertEqual(
+            replayed_create.authorization_id,
+            authorization.authorization_id,
+        )
+
+        revoke_payload = BookRevisionActionAuthorizationRevokeRequest(
+            expected_revision=1,
+            idempotency_key="revoke-branch-action-authorization",
+            reason="作者撤销后续执行权限",
+        )
+        revoked, revoke_deduplicated = branch_service.revoke_action_authorization(
+            self.project.novel_id,
+            branch.branch_id,
+            authorization.authorization_id,
+            revoke_payload,
+        )
+        self.assertFalse(revoke_deduplicated)
+        self.assertEqual(revoked.status, "revoked")
+        self.assertEqual(revoked.revision, 2)
+        replay = __import__("asyncio").run(
+            branch_service.execute_authorized_assessment_action_batch(
+                self.project.novel_id, branch.branch_id, execute_payload
+            )
+        )
+        self.assertTrue(replay.idempotent)
+        self.assertEqual(replay.batch_id, result.batch_id)
+        with self.assertRaisesRegex(RuntimeError, "authorization"):
+            __import__("asyncio").run(
+                branch_service.execute_authorized_assessment_action_batch(
+                    self.project.novel_id,
+                    branch.branch_id,
+                    execute_payload.model_copy(
+                        update={"idempotency_key": "revoked-new-execution"}
+                    ),
+                )
+            )
+        repeated_revoke, revoke_deduplicated = (
+            branch_service.revoke_action_authorization(
+                self.project.novel_id,
+                branch.branch_id,
+                authorization.authorization_id,
+                revoke_payload,
+            )
+        )
+        self.assertTrue(revoke_deduplicated)
+        self.assertEqual(repeated_revoke.revision, 2)
+
+        previous_review = book_review_api.service
+        previous_branch = book_review_api.branch_service
+        book_review_api.service = review_service
+        book_review_api.branch_service = branch_service
+        try:
+            listed = __import__("asyncio").run(
+                book_review_api.list_book_revision_action_authorizations(
+                    self.project.novel_id, branch.branch_id
+                )
+            )
+            self.assertEqual(len(listed.data), 1)
+            from app.main import app
+            paths = app.openapi().get("paths", {})
+            authorization_path = "/api/v1/novels/{novel_id}/book-review/revision-branches/{branch_id}/post-acceptance-assessment/action-plan/authorizations"
+            authorized_execute_path = "/api/v1/novels/{novel_id}/book-review/revision-branches/{branch_id}/post-acceptance-assessment/action-plan/authorized-execute"
+            coordinator_path = "/api/v1/novels/{novel_id}/book-review/revision-branches/{branch_id}/post-acceptance-assessment/coordinators"
+            coordinator_detail_path = coordinator_path + "/{coordinator_id}"
+            coordinator_advance_path = coordinator_detail_path + "/advance"
+            self.assertIn("post", paths[authorization_path])
+            self.assertIn("get", paths[authorization_path])
+            self.assertIn("post", paths[authorized_execute_path])
+            self.assertIn("post", paths[coordinator_path])
+            self.assertIn("get", paths[coordinator_path])
+            self.assertIn("get", paths[coordinator_detail_path])
+            self.assertIn("post", paths[coordinator_advance_path])
+        finally:
+            book_review_api.service = previous_review
+            book_review_api.branch_service = previous_branch
+
+    def test_post_acceptance_action_authorization_rejects_unsafe_expiry(self):
+        with self.assertRaisesRegex(RuntimeError, "timezone"):
+            BookRevisionBranchService._normalize_authorization_expiry(
+                datetime.now().isoformat()
+            )
+        with self.assertRaisesRegex(RuntimeError, "future"):
+            BookRevisionBranchService._normalize_authorization_expiry(
+                (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+            )
+        with self.assertRaisesRegex(RuntimeError, "24 hours"):
+            BookRevisionBranchService._normalize_authorization_expiry(
+                (datetime.now(timezone.utc) + timedelta(days=2)).isoformat()
             )
 
     def test_post_acceptance_projection_action_continues_after_chapter_failure(self):

@@ -514,6 +514,53 @@ export const api = {
       `/novels/${novelId}/book-review/revision-branches/${branchId}/post-acceptance-assessment/action-plan/execute`,
       { method: "POST", body: payload },
     ),
+  listBookRevisionActionAuthorizations: (novelId, branchId, limit = 100) =>
+    request(
+      `/novels/${novelId}/book-review/revision-branches/${branchId}/post-acceptance-assessment/action-plan/authorizations?limit=${encodeURIComponent(limit)}`,
+    ),
+  createBookRevisionActionAuthorization: (novelId, branchId, payload) =>
+    request(
+      `/novels/${novelId}/book-review/revision-branches/${branchId}/post-acceptance-assessment/action-plan/authorizations`,
+      { method: "POST", body: payload },
+    ),
+  revokeBookRevisionActionAuthorization: (
+    novelId,
+    branchId,
+    authorizationId,
+    payload,
+  ) =>
+    request(
+      `/novels/${novelId}/book-review/revision-branches/${branchId}/post-acceptance-assessment/action-plan/authorizations/${authorizationId}/revoke`,
+      { method: "POST", body: payload },
+    ),
+  listBookRevisionActionCoordinators: (novelId, branchId, limit = 100) =>
+    request(
+      `/novels/${novelId}/book-review/revision-branches/${branchId}/post-acceptance-assessment/coordinators?limit=${encodeURIComponent(limit)}`,
+    ),
+  createBookRevisionActionCoordinator: (novelId, branchId, payload) =>
+    request(
+      `/novels/${novelId}/book-review/revision-branches/${branchId}/post-acceptance-assessment/coordinators`,
+      { method: "POST", body: payload },
+    ),
+  getBookRevisionActionCoordinator: (novelId, branchId, coordinatorId) =>
+    request(
+      `/novels/${novelId}/book-review/revision-branches/${branchId}/post-acceptance-assessment/coordinators/${coordinatorId}`,
+    ),
+  advanceBookRevisionActionCoordinator: (
+    novelId,
+    branchId,
+    coordinatorId,
+    payload,
+  ) =>
+    request(
+      `/novels/${novelId}/book-review/revision-branches/${branchId}/post-acceptance-assessment/coordinators/${coordinatorId}/advance`,
+      { method: "POST", body: payload },
+    ),
+  executeAuthorizedBookRevisionAssessmentBatch: (novelId, branchId, payload) =>
+    request(
+      `/novels/${novelId}/book-review/revision-branches/${branchId}/post-acceptance-assessment/action-plan/authorized-execute`,
+      { method: "POST", body: payload },
+    ),
   getBookRevisionExecutionPlan: (novelId, branchId) =>
     request(
       `/novels/${novelId}/book-review/revision-branches/${branchId}/execution-plan`,

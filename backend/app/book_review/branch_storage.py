@@ -3,13 +3,19 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import uuid
 
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from .schemas import BookRevisionBranch, BookRevisionAssessmentActionResult
+from .schemas import (
+    BookRevisionActionAuthorization,
+    BookRevisionActionCoordinator,
+    BookRevisionAssessmentActionResult,
+    BookRevisionBranch,
+)
 
 
 class BookRevisionBranchNotFoundError(LookupError):
@@ -17,6 +23,14 @@ class BookRevisionBranchNotFoundError(LookupError):
 
 
 class BookRevisionBranchConflictError(RuntimeError):
+    pass
+
+
+class BookRevisionAuthorizationNotFoundError(LookupError):
+    pass
+
+
+class BookRevisionCoordinatorNotFoundError(LookupError):
     pass
 
 
@@ -104,6 +118,62 @@ class BookRevisionBranchStorage:
                 );
                 CREATE INDEX IF NOT EXISTS idx_book_revision_assessment_actions
                 ON book_revision_assessment_actions(novel_id, branch_id, created_at DESC);
+                CREATE TABLE IF NOT EXISTS book_revision_action_authorizations (
+                    authorization_id TEXT PRIMARY KEY,
+                    novel_id TEXT NOT NULL,
+                    branch_id TEXT NOT NULL,
+                    revision INTEGER NOT NULL DEFAULT 1,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    assessment_digest TEXT NOT NULL,
+                    plan_digest TEXT NOT NULL,
+                    actions_json TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    revoked_at TEXT,
+                    revocation_reason TEXT NOT NULL DEFAULT '',
+                    revocation_idempotency_key TEXT,
+                    FOREIGN KEY(novel_id) REFERENCES novel_projects(novel_id) ON DELETE CASCADE,
+                    FOREIGN KEY(branch_id) REFERENCES book_revision_branches(branch_id) ON DELETE CASCADE,
+                    UNIQUE(branch_id, idempotency_key)
+                );
+                CREATE INDEX IF NOT EXISTS idx_book_revision_action_authorizations
+                ON book_revision_action_authorizations(novel_id, branch_id, created_at DESC);
+                CREATE TABLE IF NOT EXISTS book_revision_action_coordinators (
+                    coordinator_id TEXT PRIMARY KEY,
+                    novel_id TEXT NOT NULL,
+                    branch_id TEXT NOT NULL,
+                    revision INTEGER NOT NULL DEFAULT 1,
+                    status TEXT NOT NULL DEFAULT 'ready',
+                    authorization_id TEXT NOT NULL,
+                    authorization_revision INTEGER NOT NULL,
+                    assessment_digest TEXT NOT NULL,
+                    latest_assessment_digest TEXT NOT NULL,
+                    plan_digest TEXT NOT NULL,
+                    actions_json TEXT NOT NULL,
+                    current_action_index INTEGER NOT NULL DEFAULT 0,
+                    current_action_attempt INTEGER NOT NULL DEFAULT 0,
+                    max_attempts_per_action INTEGER NOT NULL DEFAULT 3,
+                    steps_json TEXT NOT NULL DEFAULT '[]',
+                    writes_performed INTEGER NOT NULL DEFAULT 0,
+                    blockers_json TEXT NOT NULL DEFAULT '[]',
+                    source_digest TEXT NOT NULL,
+                    active_action_key TEXT,
+                    lease_token TEXT,
+                    lease_expires_at TEXT,
+                    idempotency_key TEXT NOT NULL,
+                    last_advance_idempotency_key TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    completed_at TEXT,
+                    FOREIGN KEY(novel_id) REFERENCES novel_projects(novel_id) ON DELETE CASCADE,
+                    FOREIGN KEY(branch_id) REFERENCES book_revision_branches(branch_id) ON DELETE CASCADE,
+                    FOREIGN KEY(authorization_id) REFERENCES book_revision_action_authorizations(authorization_id),
+                    UNIQUE(branch_id, idempotency_key)
+                );
+                CREATE INDEX IF NOT EXISTS idx_book_revision_action_coordinators
+                ON book_revision_action_coordinators(novel_id, branch_id, created_at DESC);
                 """
             )
             conn.commit()
@@ -356,6 +426,659 @@ class BookRevisionBranchStorage:
                 (novel_id, branch_id, min(max(int(limit), 1), 500)),
             ).fetchall()
         return [self._action_from_row(row) for row in rows]
+
+    @staticmethod
+    def _authorization_from_row(row: sqlite3.Row) -> BookRevisionActionAuthorization:
+        status = str(row["status"])
+        if status == "active":
+            try:
+                expires_at = datetime.fromisoformat(str(row["expires_at"]))
+                if expires_at.tzinfo is None:
+                    status = "expired"
+                elif expires_at <= datetime.now(timezone.utc):
+                    status = "expired"
+            except (TypeError, ValueError):
+                # An unreadable expiry must never remain executable.
+                status = "expired"
+        return BookRevisionActionAuthorization(
+            authorization_id=str(row["authorization_id"]),
+            branch_id=str(row["branch_id"]),
+            novel_id=str(row["novel_id"]),
+            revision=int(row["revision"]),
+            status=status,
+            assessment_digest=str(row["assessment_digest"]),
+            plan_digest=str(row["plan_digest"]),
+            actions=list(_json_load(row["actions_json"], []) or []),
+            expires_at=str(row["expires_at"]),
+            idempotency_key=str(row["idempotency_key"]),
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+            revoked_at=(str(row["revoked_at"]) if row["revoked_at"] else None),
+            revocation_reason=str(row["revocation_reason"] or ""),
+            authorizes_manuscript_acceptance=False,
+        )
+
+    def create_action_authorization(
+        self,
+        authorization: BookRevisionActionAuthorization,
+    ) -> tuple[BookRevisionActionAuthorization, bool]:
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT * FROM book_revision_action_authorizations "
+                "WHERE novel_id = ? AND branch_id = ? AND idempotency_key = ?",
+                (
+                    authorization.novel_id,
+                    authorization.branch_id,
+                    authorization.idempotency_key,
+                ),
+            ).fetchone()
+            if existing is not None:
+                stored = self._authorization_from_row(existing)
+                if (
+                    stored.assessment_digest != authorization.assessment_digest
+                    or stored.plan_digest != authorization.plan_digest
+                    or stored.actions != authorization.actions
+                    or stored.expires_at != authorization.expires_at
+                ):
+                    conn.rollback()
+                    raise BookRevisionBranchConflictError(
+                        "Authorization idempotency key already exists with different inputs."
+                    )
+                conn.commit()
+                return stored, True
+            conn.execute(
+                """
+                INSERT INTO book_revision_action_authorizations (
+                    authorization_id, novel_id, branch_id, revision, status,
+                    assessment_digest, plan_digest, actions_json, expires_at,
+                    idempotency_key, created_at, updated_at, revoked_at,
+                    revocation_reason, revocation_idempotency_key
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '', NULL)
+                """,
+                (
+                    authorization.authorization_id,
+                    authorization.novel_id,
+                    authorization.branch_id,
+                    authorization.revision,
+                    "active",
+                    authorization.assessment_digest,
+                    authorization.plan_digest,
+                    _json_dump(authorization.actions),
+                    authorization.expires_at,
+                    authorization.idempotency_key,
+                    authorization.created_at,
+                    authorization.updated_at,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM book_revision_action_authorizations "
+                "WHERE authorization_id = ?",
+                (authorization.authorization_id,),
+            ).fetchone()
+            conn.commit()
+        assert row is not None
+        return self._authorization_from_row(row), False
+
+    def get_action_authorization_by_key(
+        self,
+        novel_id: str,
+        branch_id: str,
+        idempotency_key: str,
+    ) -> BookRevisionActionAuthorization | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM book_revision_action_authorizations "
+                "WHERE novel_id = ? AND branch_id = ? AND idempotency_key = ?",
+                (novel_id, branch_id, idempotency_key),
+            ).fetchone()
+        return self._authorization_from_row(row) if row is not None else None
+
+    def get_action_authorization(
+        self,
+        novel_id: str,
+        branch_id: str,
+        authorization_id: str,
+    ) -> BookRevisionActionAuthorization:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM book_revision_action_authorizations "
+                "WHERE novel_id = ? AND branch_id = ? AND authorization_id = ?",
+                (novel_id, branch_id, authorization_id),
+            ).fetchone()
+        if row is None:
+            raise BookRevisionAuthorizationNotFoundError(
+                f"Book revision action authorization not found: {authorization_id}"
+            )
+        return self._authorization_from_row(row)
+
+    def list_action_authorizations(
+        self,
+        novel_id: str,
+        branch_id: str,
+        *,
+        limit: int = 100,
+    ) -> list[BookRevisionActionAuthorization]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM book_revision_action_authorizations "
+                "WHERE novel_id = ? AND branch_id = ? "
+                "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (novel_id, branch_id, min(max(int(limit), 1), 500)),
+            ).fetchall()
+        return [self._authorization_from_row(row) for row in rows]
+
+    def revoke_action_authorization(
+        self,
+        novel_id: str,
+        branch_id: str,
+        authorization_id: str,
+        *,
+        expected_revision: int,
+        idempotency_key: str,
+        reason: str,
+    ) -> tuple[BookRevisionActionAuthorization, bool]:
+        now = _utc_now()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM book_revision_action_authorizations "
+                "WHERE novel_id = ? AND branch_id = ? AND authorization_id = ?",
+                (novel_id, branch_id, authorization_id),
+            ).fetchone()
+            if row is None:
+                conn.rollback()
+                raise BookRevisionAuthorizationNotFoundError(
+                    f"Book revision action authorization not found: {authorization_id}"
+                )
+            if str(row["status"]) == "revoked":
+                if (
+                    str(row["revocation_idempotency_key"] or "") == idempotency_key
+                    and str(row["revocation_reason"] or "") == reason
+                ):
+                    conn.commit()
+                    return self._authorization_from_row(row), True
+                conn.rollback()
+                raise BookRevisionBranchConflictError(
+                    "Book revision action authorization is already revoked."
+                )
+            current = self._authorization_from_row(row)
+            if current.status == "expired":
+                conn.rollback()
+                raise BookRevisionBranchConflictError(
+                    "Expired book revision action authorization cannot be revoked."
+                )
+            if current.revision != expected_revision:
+                conn.rollback()
+                raise BookRevisionBranchConflictError(
+                    "Book revision action authorization revision conflict: "
+                    f"expected={expected_revision}, current={current.revision}."
+                )
+            conn.execute(
+                """
+                UPDATE book_revision_action_authorizations
+                SET revision = revision + 1, status = 'revoked',
+                    updated_at = ?, revoked_at = ?, revocation_reason = ?,
+                    revocation_idempotency_key = ?
+                WHERE authorization_id = ? AND novel_id = ? AND branch_id = ?
+                """,
+                (
+                    now,
+                    now,
+                    reason,
+                    idempotency_key,
+                    authorization_id,
+                    novel_id,
+                    branch_id,
+                ),
+            )
+            updated = conn.execute(
+                "SELECT * FROM book_revision_action_authorizations "
+                "WHERE authorization_id = ?",
+                (authorization_id,),
+            ).fetchone()
+            conn.commit()
+        assert updated is not None
+        return self._authorization_from_row(updated), False
+
+    @staticmethod
+    def _coordinator_from_row(row: sqlite3.Row) -> BookRevisionActionCoordinator:
+        actions = list(_json_load(row["actions_json"], []) or [])
+        current_action_index = int(row["current_action_index"])
+        coordinator = BookRevisionActionCoordinator(
+            coordinator_id=str(row["coordinator_id"]),
+            branch_id=str(row["branch_id"]),
+            novel_id=str(row["novel_id"]),
+            revision=int(row["revision"]),
+            status=str(row["status"]),
+            authorization_id=str(row["authorization_id"]),
+            authorization_revision=int(row["authorization_revision"]),
+            authorization_status="active",
+            assessment_digest=str(row["assessment_digest"]),
+            latest_assessment_digest=str(row["latest_assessment_digest"]),
+            plan_digest=str(row["plan_digest"]),
+            actions=actions,
+            current_action_index=current_action_index,
+            current_action_attempt=int(row["current_action_attempt"]),
+            max_attempts_per_action=int(row["max_attempts_per_action"]),
+            steps=list(_json_load(row["steps_json"], []) or []),
+            next_action=(
+                actions[current_action_index]
+                if current_action_index < len(actions)
+                else None
+            ),
+            writes_performed=bool(row["writes_performed"]),
+            candidate_only=True,
+            manuscript_acceptance_performed=False,
+            authorizes_manuscript_acceptance=False,
+            blockers=list(_json_load(row["blockers_json"], []) or []),
+            lease_expires_at=(
+                str(row["lease_expires_at"])
+                if row["lease_expires_at"]
+                else None
+            ),
+            idempotency_key=str(row["idempotency_key"]),
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+            completed_at=(
+                str(row["completed_at"]) if row["completed_at"] else None
+            ),
+        )
+        coordinator._source_digest = str(row["source_digest"])
+        coordinator._active_action_key = (
+            str(row["active_action_key"])
+            if row["active_action_key"]
+            else None
+        )
+        coordinator._lease_token = (
+            str(row["lease_token"]) if row["lease_token"] else None
+        )
+        coordinator._last_advance_idempotency_key = (
+            str(row["last_advance_idempotency_key"])
+            if row["last_advance_idempotency_key"]
+            else None
+        )
+        return coordinator
+
+    def create_action_coordinator(
+        self,
+        coordinator: BookRevisionActionCoordinator,
+    ) -> tuple[BookRevisionActionCoordinator, bool]:
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT * FROM book_revision_action_coordinators "
+                "WHERE novel_id = ? AND branch_id = ? AND idempotency_key = ?",
+                (
+                    coordinator.novel_id,
+                    coordinator.branch_id,
+                    coordinator.idempotency_key,
+                ),
+            ).fetchone()
+            if existing is not None:
+                stored = self._coordinator_from_row(existing)
+                if (
+                    stored.authorization_id != coordinator.authorization_id
+                    or stored.authorization_revision
+                    != coordinator.authorization_revision
+                    or stored.assessment_digest != coordinator.assessment_digest
+                    or stored.plan_digest != coordinator.plan_digest
+                    or stored.actions != coordinator.actions
+                    or stored.max_attempts_per_action
+                    != coordinator.max_attempts_per_action
+                    or stored._source_digest != coordinator._source_digest
+                ):
+                    conn.rollback()
+                    raise BookRevisionBranchConflictError(
+                        "Coordinator idempotency key already exists with different inputs."
+                    )
+                conn.commit()
+                return stored, True
+            conn.execute(
+                """
+                INSERT INTO book_revision_action_coordinators (
+                    coordinator_id, novel_id, branch_id, revision, status,
+                    authorization_id, authorization_revision,
+                    assessment_digest, latest_assessment_digest, plan_digest,
+                    actions_json, current_action_index, current_action_attempt,
+                    max_attempts_per_action, steps_json, writes_performed,
+                    blockers_json, source_digest, active_action_key,
+                    lease_token, lease_expires_at, idempotency_key,
+                    last_advance_idempotency_key, created_at, updated_at,
+                    completed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                          NULL, NULL, NULL, ?, NULL, ?, ?, NULL)
+                """,
+                (
+                    coordinator.coordinator_id,
+                    coordinator.novel_id,
+                    coordinator.branch_id,
+                    coordinator.revision,
+                    coordinator.status,
+                    coordinator.authorization_id,
+                    coordinator.authorization_revision,
+                    coordinator.assessment_digest,
+                    coordinator.latest_assessment_digest,
+                    coordinator.plan_digest,
+                    _json_dump(coordinator.actions),
+                    coordinator.current_action_index,
+                    coordinator.current_action_attempt,
+                    coordinator.max_attempts_per_action,
+                    _json_dump(
+                        [item.model_dump(mode="json") for item in coordinator.steps]
+                    ),
+                    int(coordinator.writes_performed),
+                    _json_dump(
+                        [item.model_dump(mode="json") for item in coordinator.blockers]
+                    ),
+                    coordinator._source_digest,
+                    coordinator.idempotency_key,
+                    coordinator.created_at,
+                    coordinator.updated_at,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM book_revision_action_coordinators "
+                "WHERE coordinator_id = ?",
+                (coordinator.coordinator_id,),
+            ).fetchone()
+            conn.commit()
+        assert row is not None
+        return self._coordinator_from_row(row), False
+
+    def get_action_coordinator(
+        self,
+        novel_id: str,
+        branch_id: str,
+        coordinator_id: str,
+    ) -> BookRevisionActionCoordinator:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM book_revision_action_coordinators "
+                "WHERE novel_id = ? AND branch_id = ? AND coordinator_id = ?",
+                (novel_id, branch_id, coordinator_id),
+            ).fetchone()
+        if row is None:
+            raise BookRevisionCoordinatorNotFoundError(
+                f"Book revision action coordinator not found: {coordinator_id}"
+            )
+        return self._coordinator_from_row(row)
+
+    def get_action_coordinator_by_key(
+        self,
+        novel_id: str,
+        branch_id: str,
+        idempotency_key: str,
+    ) -> BookRevisionActionCoordinator | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM book_revision_action_coordinators "
+                "WHERE novel_id = ? AND branch_id = ? AND idempotency_key = ?",
+                (novel_id, branch_id, idempotency_key),
+            ).fetchone()
+        return self._coordinator_from_row(row) if row is not None else None
+
+    def list_action_coordinators(
+        self,
+        novel_id: str,
+        branch_id: str,
+        *,
+        limit: int = 100,
+    ) -> list[BookRevisionActionCoordinator]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM book_revision_action_coordinators "
+                "WHERE novel_id = ? AND branch_id = ? "
+                "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (novel_id, branch_id, min(max(int(limit), 1), 500)),
+            ).fetchall()
+        return [self._coordinator_from_row(row) for row in rows]
+
+    def list_action_coordinators_for_worker(
+        self,
+        *,
+        limit: int = 100,
+        now: datetime | None = None,
+    ) -> list[BookRevisionActionCoordinator]:
+        """List coordinator ticks that may be picked up by a scheduler.
+
+        Waiting rows are returned for the service-level nested-action lease
+        check. Running rows are returned only when their durable coordinator
+        lease has an explicit expiry in the past; malformed timestamps are
+        intentionally excluded and therefore remain fail-closed.
+        """
+        current = now or datetime.now(timezone.utc)
+        now_iso = current.isoformat()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM book_revision_action_coordinators
+                WHERE status IN ('ready', 'waiting')
+                   OR (
+                        status = 'running'
+                        AND lease_expires_at IS NOT NULL
+                        AND lease_expires_at <= ?
+                   )
+                ORDER BY updated_at ASC, rowid ASC
+                LIMIT ?
+                """,
+                (now_iso, min(max(int(limit), 1), 500)),
+            ).fetchall()
+        return [self._coordinator_from_row(row) for row in rows]
+
+    @staticmethod
+    def _coordinator_lease_active(coordinator: BookRevisionActionCoordinator) -> bool:
+        if not coordinator.lease_expires_at:
+            return False
+        try:
+            expires_at = datetime.fromisoformat(coordinator.lease_expires_at)
+            if expires_at.tzinfo is None:
+                return True
+            return expires_at > datetime.now(timezone.utc)
+        except (TypeError, ValueError):
+            return True
+
+    def claim_action_coordinator(
+        self,
+        novel_id: str,
+        branch_id: str,
+        coordinator_id: str,
+        *,
+        expected_revision: int,
+        idempotency_key: str,
+        lease_seconds: int,
+    ) -> tuple[BookRevisionActionCoordinator, bool, bool]:
+        """Claim one coordinator tick.
+
+        Returns ``(coordinator, idempotent, claimed)``.  An active duplicate
+        observes the in-flight lease; the same key may recover it only after
+        expiry.  A different key must always pass optimistic revision.
+        """
+        now = datetime.now(timezone.utc)
+        expires_at = now + timedelta(seconds=max(int(lease_seconds), 1))
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM book_revision_action_coordinators "
+                "WHERE novel_id = ? AND branch_id = ? AND coordinator_id = ?",
+                (novel_id, branch_id, coordinator_id),
+            ).fetchone()
+            if row is None:
+                conn.rollback()
+                raise BookRevisionCoordinatorNotFoundError(
+                    f"Book revision action coordinator not found: {coordinator_id}"
+                )
+            current = self._coordinator_from_row(row)
+            same_transition = (
+                current._last_advance_idempotency_key == idempotency_key
+            )
+            if same_transition and current.status != "running":
+                conn.commit()
+                return current.model_copy(update={"idempotent": True}), True, False
+            if (
+                current.status == "running"
+                and self._coordinator_lease_active(current)
+            ):
+                if same_transition:
+                    conn.commit()
+                    return current.model_copy(update={"idempotent": True}), True, False
+                conn.rollback()
+                raise BookRevisionBranchConflictError(
+                    "Book revision coordinator already has an active advance lease."
+                )
+            if not same_transition and current.revision != expected_revision:
+                conn.rollback()
+                raise BookRevisionBranchConflictError(
+                    "Book revision coordinator revision conflict: "
+                    f"expected={expected_revision}, current={current.revision}."
+                )
+            if current.status in {"completed", "failed", "cancelled"}:
+                conn.rollback()
+                raise BookRevisionBranchConflictError(
+                    f"Book revision coordinator is terminal: {current.status}."
+                )
+            attempt = current.current_action_attempt
+            active_action_key = current._active_action_key
+            if active_action_key is None:
+                attempt += 1
+                active_action_key = (
+                    f"book-revision-coordinator-step:{coordinator_id}:"
+                    f"{current.current_action_index}:attempt:{attempt}"
+                )
+            lease_token = f"book_revision_coordinator_lease_{uuid.uuid4().hex}"
+            conn.execute(
+                """
+                UPDATE book_revision_action_coordinators
+                SET revision = revision + 1, status = 'running',
+                    current_action_attempt = ?, active_action_key = ?,
+                    lease_token = ?, lease_expires_at = ?,
+                    last_advance_idempotency_key = ?, updated_at = ?
+                WHERE coordinator_id = ? AND novel_id = ? AND branch_id = ?
+                """,
+                (
+                    attempt,
+                    active_action_key,
+                    lease_token,
+                    expires_at.isoformat(),
+                    idempotency_key,
+                    now.isoformat(),
+                    coordinator_id,
+                    novel_id,
+                    branch_id,
+                ),
+            )
+            claimed_row = conn.execute(
+                "SELECT * FROM book_revision_action_coordinators "
+                "WHERE coordinator_id = ?",
+                (coordinator_id,),
+            ).fetchone()
+            conn.commit()
+        assert claimed_row is not None
+        return self._coordinator_from_row(claimed_row), same_transition, True
+
+    def refresh_action_coordinator_lease(
+        self,
+        novel_id: str,
+        branch_id: str,
+        coordinator_id: str,
+        *,
+        expected_revision: int,
+        lease_token: str,
+        lease_seconds: int,
+    ) -> BookRevisionActionCoordinator:
+        """Extend a running coordinator lease without changing its revision."""
+        now = datetime.now(timezone.utc)
+        expires_at = now + timedelta(seconds=max(int(lease_seconds), 1))
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            cursor = conn.execute(
+                """
+                UPDATE book_revision_action_coordinators
+                SET lease_expires_at = ?, updated_at = ?
+                WHERE coordinator_id = ? AND novel_id = ? AND branch_id = ?
+                  AND revision = ? AND status = 'running' AND lease_token = ?
+                """,
+                (
+                    expires_at.isoformat(),
+                    now.isoformat(),
+                    coordinator_id,
+                    novel_id,
+                    branch_id,
+                    expected_revision,
+                    lease_token,
+                ),
+            )
+            if cursor.rowcount != 1:
+                conn.rollback()
+                raise BookRevisionBranchConflictError(
+                    "Book revision coordinator heartbeat lost its lease."
+                )
+            row = conn.execute(
+                "SELECT * FROM book_revision_action_coordinators "
+                "WHERE coordinator_id = ?",
+                (coordinator_id,),
+            ).fetchone()
+            conn.commit()
+        assert row is not None
+        return self._coordinator_from_row(row)
+
+    def finish_action_coordinator_tick(
+        self,
+        coordinator: BookRevisionActionCoordinator,
+        *,
+        expected_revision: int,
+        lease_token: str,
+    ) -> BookRevisionActionCoordinator:
+        now = _utc_now()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            cursor = conn.execute(
+                """
+                UPDATE book_revision_action_coordinators
+                SET revision = revision + 1, status = ?,
+                    latest_assessment_digest = ?, current_action_index = ?,
+                    current_action_attempt = ?, steps_json = ?,
+                    writes_performed = ?, blockers_json = ?,
+                    active_action_key = ?, lease_token = NULL,
+                    lease_expires_at = NULL, updated_at = ?, completed_at = ?
+                WHERE coordinator_id = ? AND novel_id = ? AND branch_id = ?
+                  AND revision = ? AND status = 'running' AND lease_token = ?
+                """,
+                (
+                    coordinator.status,
+                    coordinator.latest_assessment_digest,
+                    coordinator.current_action_index,
+                    coordinator.current_action_attempt,
+                    _json_dump(
+                        [item.model_dump(mode="json") for item in coordinator.steps]
+                    ),
+                    int(coordinator.writes_performed),
+                    _json_dump(
+                        [item.model_dump(mode="json") for item in coordinator.blockers]
+                    ),
+                    coordinator._active_action_key,
+                    now,
+                    coordinator.completed_at,
+                    coordinator.coordinator_id,
+                    coordinator.novel_id,
+                    coordinator.branch_id,
+                    expected_revision,
+                    lease_token,
+                ),
+            )
+            if cursor.rowcount != 1:
+                conn.rollback()
+                raise BookRevisionBranchConflictError(
+                    "Book revision coordinator advance lease was lost."
+                )
+            row = conn.execute(
+                "SELECT * FROM book_revision_action_coordinators "
+                "WHERE coordinator_id = ?",
+                (coordinator.coordinator_id,),
+            ).fetchone()
+            conn.commit()
+        assert row is not None
+        return self._coordinator_from_row(row)
 
     def create(
         self,

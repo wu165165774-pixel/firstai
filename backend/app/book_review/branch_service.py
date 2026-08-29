@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
 import uuid
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from app.manuscripts.service import ManuscriptService
 from app.manuscripts.storage import ManuscriptNotFoundError, ManuscriptStorage
@@ -18,6 +19,7 @@ from app.workflows.schemas import ChapterWorkflowRequest
 from .branch_storage import (
     BookRevisionBranchConflictError,
     BookRevisionBranchNotFoundError,
+    BookRevisionAuthorizationNotFoundError,
     BookRevisionBranchStorage,
 )
 from .schemas import (
@@ -26,6 +28,13 @@ from .schemas import (
     BookRevisionBranch,
     BookRevisionBranchChapterSource,
     BookRevisionBranchCreateRequest,
+    BookRevisionActionAuthorization,
+    BookRevisionActionAuthorizationCreateRequest,
+    BookRevisionActionAuthorizationRevokeRequest,
+    BookRevisionActionCoordinator,
+    BookRevisionActionCoordinatorStartRequest,
+    BookRevisionActionCoordinatorAdvanceRequest,
+    BookRevisionAuthorizedBatchRequest,
     BookRevisionExecutionPlan,
     BookRevisionBranchImpact,
     BookRevisionAssessmentBlocker,
@@ -51,6 +60,7 @@ class BookRevisionBranchService:
     """Plan revision work without mutating Manuscript or story authorities."""
 
     DEFAULT_ASSESSMENT_ACTION_LEASE_SECONDS = 15 * 60
+    MAX_ACTION_AUTHORIZATION_SECONDS = 24 * 60 * 60
 
     def __init__(
         self,
@@ -113,6 +123,589 @@ class BookRevisionBranchService:
     def get(self, novel_id: str, branch_id: str) -> BookRevisionBranch:
         self.novel_service.get_project(novel_id)
         return self.storage.get(novel_id, branch_id)
+
+    @classmethod
+    def _normalize_authorization_expiry(
+        cls,
+        value: str,
+        *,
+        require_future: bool = True,
+    ) -> str:
+        try:
+            expires_at = datetime.fromisoformat(value)
+        except (TypeError, ValueError) as exc:
+            raise BookRevisionBranchConflictError(
+                "Authorization expiry must be a valid ISO-8601 timestamp."
+            ) from exc
+        if expires_at.tzinfo is None:
+            raise BookRevisionBranchConflictError(
+                "Authorization expiry must include a timezone."
+            )
+        normalized = expires_at.astimezone(timezone.utc)
+        now = datetime.now(timezone.utc)
+        if require_future and normalized <= now:
+            raise BookRevisionBranchConflictError(
+                "Authorization expiry must be in the future."
+            )
+        if (
+            require_future
+            and normalized
+            > now + timedelta(seconds=cls.MAX_ACTION_AUTHORIZATION_SECONDS)
+        ):
+            raise BookRevisionBranchConflictError(
+                "Book revision action authorization cannot exceed 24 hours."
+            )
+        return normalized.isoformat()
+
+    @staticmethod
+    def _validate_batch_scope(
+        plan: BookRevisionAssessmentPlan,
+        actions: list[BookRevisionAssessmentAction],
+        *,
+        require_ready: bool = False,
+        completed_actions: set[BookRevisionAssessmentAction] | None = None,
+    ) -> None:
+        plan_steps = {item.action: item for item in plan.steps}
+        positions: list[int] = []
+        for action_name in actions:
+            step = plan_steps.get(action_name)
+            if step is None:
+                raise BookRevisionBranchConflictError(
+                    f"Action is not present in the current plan: {action_name}."
+                )
+            if require_ready and step.status != "ready":
+                raise BookRevisionBranchConflictError(
+                    f"Authorization can only include ready actions: {action_name}."
+                )
+            positions.append(step.sequence)
+        if positions != sorted(positions):
+            raise BookRevisionBranchConflictError(
+                "Batch actions must follow the action-plan dependency order."
+            )
+        selected = set(actions)
+        completed = completed_actions or set()
+        for action_name in actions:
+            step = plan_steps[action_name]
+            for dependency in step.depends_on:
+                dependency_step = plan_steps.get(dependency)
+                if (
+                    dependency not in selected
+                    and dependency_step is not None
+                    and dependency not in completed
+                    and dependency_step.status not in {"completed", "not_required"}
+                ):
+                    raise BookRevisionBranchConflictError(
+                        f"Batch action {action_name} requires unfinished dependency {dependency}."
+                    )
+
+    def create_action_authorization(
+        self,
+        novel_id: str,
+        branch_id: str,
+        payload: BookRevisionActionAuthorizationCreateRequest,
+    ) -> tuple[BookRevisionActionAuthorization, bool]:
+        """Persist a revocable, plan-bound scope without accepting Manuscript."""
+        self.get(novel_id, branch_id)
+        existing = self.storage.get_action_authorization_by_key(
+            novel_id, branch_id, payload.idempotency_key
+        )
+        normalized_expiry = self._normalize_authorization_expiry(
+            payload.expires_at,
+            require_future=existing is None,
+        )
+        if existing is not None:
+            if (
+                existing.assessment_digest != payload.assessment_digest
+                or existing.plan_digest != payload.plan_digest
+                or existing.actions != list(payload.actions)
+                or existing.expires_at != normalized_expiry
+            ):
+                raise BookRevisionBranchConflictError(
+                    "Authorization idempotency key already exists with different inputs."
+                )
+            return existing, True
+        assessment = self.post_acceptance_assessment(novel_id, branch_id)
+        if assessment.assessment_digest != payload.assessment_digest:
+            raise BookRevisionBranchConflictError(
+                "Post-acceptance assessment is stale; refresh it before authorizing."
+            )
+        plan = self.assessment_action_plan(novel_id, branch_id)
+        if plan.plan_digest != payload.plan_digest:
+            raise BookRevisionBranchConflictError(
+                "Post-acceptance action plan is stale; refresh it before authorizing."
+            )
+        if plan.status != "ready":
+            raise BookRevisionBranchConflictError(
+                "Post-acceptance action plan is not ready for authorization."
+            )
+        actions = list(payload.actions)
+        self._validate_batch_scope(plan, actions, require_ready=True)
+        now = datetime.now(timezone.utc).isoformat()
+        authorization = BookRevisionActionAuthorization(
+            authorization_id=f"book_revision_authorization_{uuid.uuid4().hex}",
+            branch_id=branch_id,
+            novel_id=novel_id,
+            revision=1,
+            status="active",
+            assessment_digest=payload.assessment_digest,
+            plan_digest=payload.plan_digest,
+            actions=actions,
+            expires_at=normalized_expiry,
+            idempotency_key=payload.idempotency_key,
+            created_at=now,
+            updated_at=now,
+            authorizes_manuscript_acceptance=False,
+        )
+        return self.storage.create_action_authorization(authorization)
+
+    def get_action_authorization(
+        self,
+        novel_id: str,
+        branch_id: str,
+        authorization_id: str,
+    ) -> BookRevisionActionAuthorization:
+        self.get(novel_id, branch_id)
+        return self.storage.get_action_authorization(
+            novel_id, branch_id, authorization_id
+        )
+
+    def list_action_authorizations(
+        self,
+        novel_id: str,
+        branch_id: str,
+        *,
+        limit: int = 100,
+    ) -> list[BookRevisionActionAuthorization]:
+        self.get(novel_id, branch_id)
+        return self.storage.list_action_authorizations(
+            novel_id, branch_id, limit=limit
+        )
+
+    def revoke_action_authorization(
+        self,
+        novel_id: str,
+        branch_id: str,
+        authorization_id: str,
+        payload: BookRevisionActionAuthorizationRevokeRequest,
+    ) -> tuple[BookRevisionActionAuthorization, bool]:
+        self.get(novel_id, branch_id)
+        return self.storage.revoke_action_authorization(
+            novel_id,
+            branch_id,
+            authorization_id,
+            expected_revision=payload.expected_revision,
+            idempotency_key=payload.idempotency_key,
+            reason=payload.reason,
+        )
+
+    def _coordinator_with_authorization_status(
+        self,
+        coordinator: BookRevisionActionCoordinator,
+    ) -> BookRevisionActionCoordinator:
+        """Decorate persisted coordinator state with the current auth status."""
+        try:
+            authorization = self.storage.get_action_authorization(
+                coordinator.novel_id,
+                coordinator.branch_id,
+                coordinator.authorization_id,
+            )
+        except BookRevisionAuthorizationNotFoundError:
+            return coordinator.model_copy(update={"authorization_status": "revoked"})
+        return coordinator.model_copy(
+            update={"authorization_status": authorization.status}
+        )
+
+    def create_action_coordinator(
+        self,
+        novel_id: str,
+        branch_id: str,
+        payload: BookRevisionActionCoordinatorStartRequest,
+    ) -> tuple[BookRevisionActionCoordinator, bool]:
+        """Create a durable coordinator bound to one authorization scope."""
+        self.get(novel_id, branch_id)
+        existing = self.storage.get_action_coordinator_by_key(
+            novel_id, branch_id, payload.idempotency_key
+        )
+        if existing is not None:
+            if (
+                existing.authorization_id != payload.authorization_id
+                or existing.authorization_revision != payload.authorization_revision
+                or existing.assessment_digest != payload.assessment_digest
+                or existing.plan_digest != payload.plan_digest
+                or existing.actions != list(payload.actions)
+                or existing.max_attempts_per_action != payload.max_attempts_per_action
+            ):
+                raise BookRevisionBranchConflictError(
+                    "Coordinator idempotency key already exists with different inputs."
+                )
+            return self._coordinator_with_authorization_status(existing), True
+        authorization = self.storage.get_action_authorization(
+            novel_id, branch_id, payload.authorization_id
+        )
+        if authorization.revision != payload.authorization_revision:
+            raise BookRevisionBranchConflictError(
+                "Book revision action authorization revision is stale."
+            )
+        if authorization.status != "active":
+            raise BookRevisionBranchConflictError(
+                f"Book revision action authorization is {authorization.status}."
+            )
+        if (
+            authorization.assessment_digest != payload.assessment_digest
+            or authorization.plan_digest != payload.plan_digest
+            or authorization.actions != list(payload.actions)
+        ):
+            raise BookRevisionBranchConflictError(
+                "Coordinator scope does not match the stored authorization."
+            )
+        assessment = self.post_acceptance_assessment(novel_id, branch_id)
+        if assessment.assessment_digest != payload.assessment_digest:
+            raise BookRevisionBranchConflictError(
+                "Post-acceptance assessment is stale; refresh it before starting a coordinator."
+            )
+        plan = self.assessment_action_plan(novel_id, branch_id)
+        if plan.plan_digest != payload.plan_digest or plan.status != "ready":
+            raise BookRevisionBranchConflictError(
+                "Post-acceptance action plan is stale or not ready for coordination."
+            )
+        self._validate_batch_scope(plan, list(payload.actions), require_ready=True)
+        now = datetime.now(timezone.utc).isoformat()
+        coordinator = BookRevisionActionCoordinator(
+            coordinator_id=f"book_revision_coordinator_{uuid.uuid4().hex}",
+            branch_id=branch_id,
+            novel_id=novel_id,
+            revision=1,
+            status="ready",
+            authorization_id=authorization.authorization_id,
+            authorization_revision=authorization.revision,
+            authorization_status="active",
+            assessment_digest=payload.assessment_digest,
+            latest_assessment_digest=payload.assessment_digest,
+            plan_digest=payload.plan_digest,
+            actions=list(payload.actions),
+            current_action_index=0,
+            current_action_attempt=0,
+            max_attempts_per_action=payload.max_attempts_per_action,
+            steps=[],
+            next_action=payload.actions[0] if payload.actions else None,
+            writes_performed=False,
+            candidate_only=True,
+            manuscript_acceptance_performed=False,
+            authorizes_manuscript_acceptance=False,
+            blockers=[],
+            idempotency_key=payload.idempotency_key,
+            created_at=now,
+            updated_at=now,
+        )
+        coordinator._source_digest = self._action_checkpoint_source_digest(assessment)
+        stored, deduplicated = self.storage.create_action_coordinator(coordinator)
+        return self._coordinator_with_authorization_status(stored), deduplicated
+
+    def get_action_coordinator(
+        self,
+        novel_id: str,
+        branch_id: str,
+        coordinator_id: str,
+    ) -> BookRevisionActionCoordinator:
+        self.get(novel_id, branch_id)
+        return self._coordinator_with_authorization_status(
+            self.storage.get_action_coordinator(novel_id, branch_id, coordinator_id)
+        )
+
+    def list_action_coordinators(
+        self,
+        novel_id: str,
+        branch_id: str,
+        *,
+        limit: int = 100,
+    ) -> list[BookRevisionActionCoordinator]:
+        self.get(novel_id, branch_id)
+        return [
+            self._coordinator_with_authorization_status(item)
+            for item in self.storage.list_action_coordinators(
+                novel_id, branch_id, limit=limit
+            )
+        ]
+
+    async def advance_action_coordinator(
+        self,
+        novel_id: str,
+        branch_id: str,
+        coordinator_id: str,
+        payload: BookRevisionActionCoordinatorAdvanceRequest,
+    ) -> BookRevisionActionCoordinator:
+        """Advance at most one authorized action and persist a recoverable tick."""
+        self.get(novel_id, branch_id)
+        current = self.storage.get_action_coordinator(
+            novel_id, branch_id, coordinator_id
+        )
+        if current._last_advance_idempotency_key == payload.idempotency_key:
+            return self._coordinator_with_authorization_status(
+                current.model_copy(update={"idempotent": True})
+            )
+        if current.status in {"completed", "failed", "cancelled"}:
+            raise BookRevisionBranchConflictError(
+                f"Book revision coordinator is terminal: {current.status}."
+            )
+
+        authorization = self.storage.get_action_authorization(
+            novel_id, branch_id, current.authorization_id
+        )
+        if (
+            authorization.status != "active"
+            or authorization.revision != current.authorization_revision
+            or authorization.assessment_digest != current.assessment_digest
+            or authorization.plan_digest != current.plan_digest
+            or authorization.actions != current.actions
+        ):
+            raise BookRevisionBranchConflictError(
+                "Book revision action authorization changed while the coordinator was paused."
+            )
+        assessment = self.post_acceptance_assessment(novel_id, branch_id)
+        source_digest = self._action_checkpoint_source_digest(assessment)
+        if source_digest != current._source_digest:
+            raise BookRevisionBranchConflictError(
+                "Accepted branch source changed while the coordinator was paused."
+            )
+        plan = self.assessment_action_plan(novel_id, branch_id)
+        if not current.steps and plan.plan_digest != current.plan_digest:
+            raise BookRevisionBranchConflictError(
+                "Post-acceptance action plan changed before the coordinator started."
+            )
+        coordinator_completed = {
+            item.action
+            for item in current.steps
+            if item.status in {"completed", "skipped"}
+        }
+        self._validate_batch_scope(
+            plan,
+            current.actions,
+            completed_actions=coordinator_completed,
+        )
+        if plan.status not in {"ready", "complete"}:
+            raise BookRevisionBranchConflictError(
+                "Post-acceptance action plan is no longer executable."
+            )
+
+        claimed, idempotent, did_claim = self.storage.claim_action_coordinator(
+            novel_id,
+            branch_id,
+            coordinator_id,
+            expected_revision=payload.expected_revision,
+            idempotency_key=payload.idempotency_key,
+            lease_seconds=self.assessment_action_lease_seconds,
+        )
+        if idempotent or not did_claim:
+            return self._coordinator_with_authorization_status(claimed)
+
+        lease_token = claimed._lease_token
+        if not lease_token:
+            raise BookRevisionBranchConflictError("Coordinator lease token is missing.")
+        working = claimed.model_copy(deep=True)
+        working._source_digest = claimed._source_digest
+        working._active_action_key = claimed._active_action_key
+
+        def finish() -> BookRevisionActionCoordinator:
+            if (
+                working.status in {"completed", "failed", "cancelled"}
+                and working.completed_at is None
+            ):
+                working.completed_at = datetime.now(timezone.utc).isoformat()
+            working.next_action = (
+                working.actions[working.current_action_index]
+                if working.current_action_index < len(working.actions)
+                else None
+            )
+            stored = self.storage.finish_action_coordinator_tick(
+                working,
+                expected_revision=claimed.revision,
+                lease_token=lease_token,
+            )
+            return self._coordinator_with_authorization_status(stored)
+
+        if working.current_action_index >= len(working.actions):
+            working.status = "completed"
+            working.completed_at = datetime.now(timezone.utc).isoformat()
+            working._active_action_key = None
+            return finish()
+
+        action_name = working.actions[working.current_action_index]
+        step = next((item for item in plan.steps if item.action == action_name), None)
+        if step is None:
+            working.status = "failed"
+            working.blockers = [
+                BookRevisionAssessmentBlocker(
+                    code="coordinator_action_removed",
+                    message=f"当前 action-plan 已移除动作：{action_name}。",
+                )
+            ]
+            return finish()
+        if step.status in {"completed", "not_required"}:
+            working.steps.append(
+                BookRevisionAssessmentBatchStep(
+                    sequence=step.sequence,
+                    action=action_name,
+                    status="skipped",
+                    action_id=step.latest_action_id,
+                    assessment_digest=assessment.assessment_digest,
+                )
+            )
+            working.current_action_index += 1
+            working.current_action_attempt = 0
+            working._active_action_key = None
+            working.status = "completed" if working.current_action_index >= len(working.actions) else "ready"
+            if working.status == "completed":
+                working.completed_at = datetime.now(timezone.utc).isoformat()
+            return finish()
+        if step.status == "blocked":
+            working.status = "failed"
+            working.blockers = list(step.blockers)
+            return finish()
+
+        nested = self.storage.get_latest_assessment_action(
+            novel_id, branch_id, action_name
+        )
+        nested_key = working._active_action_key
+        if step.status == "processing" and nested is not None:
+            if self._assessment_action_lease_active(nested):
+                working.steps.append(
+                    BookRevisionAssessmentBatchStep(
+                        sequence=step.sequence,
+                        action=action_name,
+                        status="processing",
+                        action_id=nested.action_id,
+                        assessment_digest=assessment.assessment_digest,
+                        result=nested.result,
+                        blockers=nested.blockers,
+                    )
+                )
+                working.status = "waiting"
+                working.latest_assessment_digest = assessment.assessment_digest
+                return finish()
+            # The nested lease expired. Start a new, auditable attempt.
+            working.current_action_attempt += 1
+            working._active_action_key = None
+            nested_key = None
+        if not nested_key:
+            nested_key = (
+                f"book-revision-coordinator-step:{coordinator_id}:"
+                f"{working.current_action_index}:attempt:{working.current_action_attempt}"
+            )
+            working._active_action_key = nested_key
+        heartbeat_stop = asyncio.Event()
+        heartbeat_errors: list[Exception] = []
+
+        async def heartbeat() -> None:
+            # Keep a long-running nested action owned by this request.  The
+            # durable row remains the source of truth, so a lost heartbeat
+            # causes the final compare-and-swap to fail closed.
+            interval = max(
+                min(self.assessment_action_lease_seconds / 3.0, 30.0),
+                0.1,
+            )
+            while True:
+                try:
+                    await asyncio.wait_for(heartbeat_stop.wait(), timeout=interval)
+                    return
+                except asyncio.TimeoutError:
+                    try:
+                        self.storage.refresh_action_coordinator_lease(
+                            novel_id,
+                            branch_id,
+                            coordinator_id,
+                            expected_revision=claimed.revision,
+                            lease_token=lease_token,
+                            lease_seconds=self.assessment_action_lease_seconds,
+                        )
+                    except Exception as exc:  # pragma: no cover - race dependent
+                        heartbeat_errors.append(exc)
+                        return
+
+        heartbeat_task = asyncio.create_task(
+            heartbeat(),
+            name=f"book-revision-coordinator-heartbeat:{coordinator_id}",
+        )
+        try:
+            nested_result = await self.execute_assessment_action(
+                novel_id,
+                branch_id,
+                BookRevisionAssessmentActionRequest(
+                    assessment_digest=assessment.assessment_digest,
+                    action=action_name,
+                    idempotency_key=nested_key,
+                ),
+            )
+        finally:
+            heartbeat_stop.set()
+            await heartbeat_task
+        if heartbeat_errors:
+            raise BookRevisionBranchConflictError(
+                "Book revision coordinator heartbeat lost its lease."
+            ) from heartbeat_errors[0]
+        working.latest_assessment_digest = nested_result.assessment_digest
+        working.writes_performed = working.writes_performed or nested_result.writes_performed
+        step_status = {
+            "completed": "completed",
+            "processing": "processing",
+            "failed": "failed",
+        }.get(nested_result.status, "failed")
+        working.steps.append(
+            BookRevisionAssessmentBatchStep(
+                sequence=step.sequence,
+                action=action_name,
+                status=step_status,
+                action_id=nested_result.action_id,
+                assessment_digest=nested_result.assessment_digest,
+                result=nested_result.result,
+                blockers=nested_result.blockers,
+            )
+        )
+        if nested_result.status == "completed":
+            working.current_action_index += 1
+            working.current_action_attempt = 0
+            working._active_action_key = None
+            working.status = "completed" if working.current_action_index >= len(working.actions) else "ready"
+            if working.status == "completed":
+                working.completed_at = datetime.now(timezone.utc).isoformat()
+        elif nested_result.status == "processing":
+            working.status = "waiting"
+        else:
+            if working.current_action_attempt >= working.max_attempts_per_action:
+                working.status = "failed"
+                working.blockers = list(nested_result.blockers)
+                working.completed_at = datetime.now(timezone.utc).isoformat()
+            else:
+                working.status = "ready"
+                working._active_action_key = None
+                working.blockers = list(nested_result.blockers)
+        return finish()
+
+    def _assert_action_authorization(
+        self,
+        novel_id: str,
+        branch_id: str,
+        payload: BookRevisionAuthorizedBatchRequest,
+    ) -> BookRevisionActionAuthorization:
+        authorization = self.storage.get_action_authorization(
+            novel_id, branch_id, payload.authorization_id
+        )
+        if authorization.revision != payload.authorization_revision:
+            raise BookRevisionBranchConflictError(
+                "Book revision action authorization revision is stale."
+            )
+        if authorization.status != "active":
+            raise BookRevisionBranchConflictError(
+                f"Book revision action authorization is {authorization.status}."
+            )
+        if (
+            authorization.assessment_digest != payload.assessment_digest
+            or authorization.plan_digest != payload.plan_digest
+            or authorization.actions != list(payload.actions)
+        ):
+            raise BookRevisionBranchConflictError(
+                "Authorized batch does not match the stored branch authorization scope."
+            )
+        return authorization
 
     @staticmethod
     def _action_checkpoint_source_digest(
@@ -1258,6 +1851,21 @@ class BookRevisionBranchService:
             actions=raw_actions,
             steps=parsed_steps,
             next_action=next_action,
+            execution_mode=(
+                "authorized"
+                if raw.get("execution_mode") == "authorized"
+                else "manual_confirmed"
+            ),
+            authorization_id=(
+                str(raw["authorization_id"])
+                if raw.get("authorization_id")
+                else None
+            ),
+            authorization_revision=(
+                int(raw["authorization_revision"])
+                if raw.get("authorization_revision") is not None
+                else None
+            ),
             candidate_only=True,
             manuscript_acceptance_performed=False,
             writes_performed=action.writes_performed,
@@ -1272,6 +1880,69 @@ class BookRevisionBranchService:
         novel_id: str,
         branch_id: str,
         payload: BookRevisionAssessmentBatchRequest,
+    ) -> BookRevisionAssessmentBatchResult:
+        return await self._execute_assessment_action_batch(
+            novel_id,
+            branch_id,
+            payload,
+            execution_mode="manual_confirmed",
+            authorization=None,
+        )
+
+    async def execute_authorized_assessment_action_batch(
+        self,
+        novel_id: str,
+        branch_id: str,
+        payload: BookRevisionAuthorizedBatchRequest,
+    ) -> BookRevisionAssessmentBatchResult:
+        """Execute only the exact branch/action-plan scope previously granted."""
+        self.get(novel_id, branch_id)
+        existing = self.storage.get_assessment_action_by_key(
+            novel_id, branch_id, payload.idempotency_key
+        )
+        if existing is not None:
+            if (
+                existing.action != "run_post_acceptance_batch"
+                or existing.assessment_digest != payload.assessment_digest
+                or existing.result.get("plan_digest") != payload.plan_digest
+                or existing.result.get("actions") != list(payload.actions)
+                or existing.result.get("execution_mode") != "authorized"
+                or existing.result.get("authorization_id")
+                != payload.authorization_id
+                or existing.result.get("authorization_revision")
+                != payload.authorization_revision
+            ):
+                raise BookRevisionBranchConflictError(
+                    "Authorized batch idempotency key already exists with different inputs."
+                )
+            return self._batch_result_from_action(existing, idempotent=True)
+
+        authorization = self._assert_action_authorization(
+            novel_id, branch_id, payload
+        )
+        manual_payload = BookRevisionAssessmentBatchRequest(
+            assessment_digest=payload.assessment_digest,
+            plan_digest=payload.plan_digest,
+            actions=payload.actions,
+            idempotency_key=payload.idempotency_key,
+            confirm_plan=True,
+        )
+        return await self._execute_assessment_action_batch(
+            novel_id,
+            branch_id,
+            manual_payload,
+            execution_mode="authorized",
+            authorization=authorization,
+        )
+
+    async def _execute_assessment_action_batch(
+        self,
+        novel_id: str,
+        branch_id: str,
+        payload: BookRevisionAssessmentBatchRequest,
+        *,
+        execution_mode: str,
+        authorization: BookRevisionActionAuthorization | None,
     ) -> BookRevisionAssessmentBatchResult:
         """Execute a bounded action allowlist with a plan/digest confirmation.
 
@@ -1291,6 +1962,21 @@ class BookRevisionBranchService:
                 or existing.assessment_digest != payload.assessment_digest
                 or existing.result.get("plan_digest") != payload.plan_digest
                 or existing.result.get("actions") != list(payload.actions)
+                or existing.result.get(
+                    "execution_mode", "manual_confirmed"
+                ) != execution_mode
+                or existing.result.get("authorization_id")
+                != (
+                    authorization.authorization_id
+                    if authorization is not None
+                    else None
+                )
+                or existing.result.get("authorization_revision")
+                != (
+                    authorization.revision
+                    if authorization is not None
+                    else None
+                )
             ):
                 raise BookRevisionBranchConflictError(
                     "Batch idempotency key already exists with different inputs."
@@ -1312,32 +1998,8 @@ class BookRevisionBranchService:
                 "Post-acceptance action plan is not executable in its current state."
             )
 
-        plan_steps = {item.action: item for item in plan.steps}
         selected = list(payload.actions)
-        positions: list[int] = []
-        for action_name in selected:
-            step = plan_steps.get(action_name)
-            if step is None:
-                raise BookRevisionBranchConflictError(
-                    f"Action is not present in the current plan: {action_name}."
-                )
-            positions.append(step.sequence)
-        if positions != sorted(positions):
-            raise BookRevisionBranchConflictError(
-                "Batch actions must follow the action-plan dependency order."
-            )
-        selected_set = set(selected)
-        for action_name in selected:
-            step = plan_steps[action_name]
-            for dependency in step.depends_on:
-                dependency_step = plan_steps.get(dependency)
-                if dependency not in selected_set and dependency_step is not None and dependency_step.status not in {
-                    "completed",
-                    "not_required",
-                }:
-                    raise BookRevisionBranchConflictError(
-                        f"Batch action {action_name} requires unfinished dependency {dependency}."
-                    )
+        self._validate_batch_scope(plan, selected)
 
         now = datetime.now(timezone.utc).isoformat()
         action_id = f"book_revision_batch_{uuid.uuid4().hex}"
@@ -1398,6 +2060,17 @@ class BookRevisionBranchService:
                 "steps": [],
                 "latest_assessment_digest": payload.assessment_digest,
                 "next_action": selected[0] if selected else None,
+                "execution_mode": execution_mode,
+                "authorization_id": (
+                    authorization.authorization_id
+                    if authorization is not None
+                    else None
+                ),
+                "authorization_revision": (
+                    authorization.revision
+                    if authorization is not None
+                    else None
+                ),
             },
             blockers=[],
             created_at=now,
@@ -1425,6 +2098,17 @@ class BookRevisionBranchService:
                 "steps": [item.model_dump(mode="json") for item in step_results],
                 "latest_assessment_digest": latest_assessment_digest,
                 "next_action": next_action,
+                "execution_mode": execution_mode,
+                "authorization_id": (
+                    authorization.authorization_id
+                    if authorization is not None
+                    else None
+                ),
+                "authorization_revision": (
+                    authorization.revision
+                    if authorization is not None
+                    else None
+                ),
             }
             checkpoint_action.writes_performed = writes
             checkpoint_action.blockers = blockers
@@ -1435,6 +2119,19 @@ class BookRevisionBranchService:
 
         try:
             for action_name in selected:
+                if authorization is not None:
+                    current_authorization = self.storage.get_action_authorization(
+                        novel_id,
+                        branch_id,
+                        authorization.authorization_id,
+                    )
+                    if (
+                        current_authorization.revision != authorization.revision
+                        or current_authorization.status != "active"
+                    ):
+                        raise BookRevisionBranchConflictError(
+                            "Book revision action authorization changed while the batch was executing."
+                        )
                 current_plan = self.assessment_action_plan(novel_id, branch_id)
                 latest_assessment_digest = current_plan.assessment_digest
                 current_step = next(

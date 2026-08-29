@@ -1016,6 +1016,131 @@ test("book revision assessment batch binds the plan digest and explicit confirma
   assert.equal(result.status, "completed");
 });
 
+test("book revision dedicated authorization routes preserve scope and lifecycle", async (context) => {
+  const originalFetch = globalThis.fetch;
+  context.after(() => (globalThis.fetch = originalFetch));
+  const calls = [];
+  globalThis.fetch = async (url, options) => {
+    calls.push({ url, method: options.method, body: options.body ? JSON.parse(options.body) : null });
+    return new Response(
+      JSON.stringify({
+        data: url.endsWith("authorized-execute")
+          ? { status: "completed", execution_mode: "authorized" }
+          : url.includes("authorizations?limit=")
+            ? [{ authorization_id: "authorization-1", status: "active" }]
+            : { authorization_id: "authorization-1", revision: 1, status: "active" },
+      }),
+      { status: url.endsWith("authorized-execute") ? 202 : 200 },
+    );
+  };
+  const createPayload = {
+    assessment_digest: "a".repeat(64),
+    plan_digest: "b".repeat(64),
+    actions: ["retry_fact_projection"],
+    expires_at: "2026-08-28T12:00:00Z",
+    idempotency_key: "authorization-create",
+  };
+  await api.createBookRevisionActionAuthorization("n1", "branch-1", createPayload);
+  await api.listBookRevisionActionAuthorizations("n1", "branch-1", 20);
+  await api.revokeBookRevisionActionAuthorization(
+    "n1",
+    "branch-1",
+    "authorization-1",
+    { expected_revision: 1, idempotency_key: "authorization-revoke", reason: "author_revoked" },
+  );
+  const execution = await api.executeAuthorizedBookRevisionAssessmentBatch(
+    "n1",
+    "branch-1",
+    {
+      authorization_id: "authorization-1",
+      authorization_revision: 1,
+      assessment_digest: "a".repeat(64),
+      plan_digest: "b".repeat(64),
+      actions: ["retry_fact_projection"],
+      idempotency_key: "authorization-execute",
+    },
+  );
+  assert.equal(execution.execution_mode, "authorized");
+  assert.deepEqual(calls, [
+    {
+      url: "/api/v1/novels/n1/book-review/revision-branches/branch-1/post-acceptance-assessment/action-plan/authorizations",
+      method: "POST",
+      body: createPayload,
+    },
+    {
+      url: "/api/v1/novels/n1/book-review/revision-branches/branch-1/post-acceptance-assessment/action-plan/authorizations?limit=20",
+      method: undefined,
+      body: null,
+    },
+    {
+      url: "/api/v1/novels/n1/book-review/revision-branches/branch-1/post-acceptance-assessment/action-plan/authorizations/authorization-1/revoke",
+      method: "POST",
+      body: { expected_revision: 1, idempotency_key: "authorization-revoke", reason: "author_revoked" },
+    },
+    {
+      url: "/api/v1/novels/n1/book-review/revision-branches/branch-1/post-acceptance-assessment/action-plan/authorized-execute",
+      method: "POST",
+      body: {
+        authorization_id: "authorization-1",
+        authorization_revision: 1,
+        assessment_digest: "a".repeat(64),
+        plan_digest: "b".repeat(64),
+        actions: ["retry_fact_projection"],
+        idempotency_key: "authorization-execute",
+      },
+    },
+  ]);
+});
+
+test("book revision coordinator routes preserve durable one-step scope", async (context) => {
+  const originalFetch = globalThis.fetch;
+  context.after(() => (globalThis.fetch = originalFetch));
+  const calls = [];
+  globalThis.fetch = async (url, options) => {
+    calls.push({ url, method: options.method, body: options.body ? JSON.parse(options.body) : null });
+    const isList = url.includes("coordinators?limit=");
+    return new Response(JSON.stringify({ data: isList ? [] : { coordinator_id: "coordinator-1", revision: 2, status: "ready" } }), { status: url.endsWith("coordinators") ? 201 : url.endsWith("advance") ? 202 : 200 });
+  };
+  const startPayload = {
+    authorization_id: "authorization-1",
+    authorization_revision: 1,
+    assessment_digest: "a".repeat(64),
+    plan_digest: "b".repeat(64),
+    actions: ["retry_fact_projection"],
+    max_attempts_per_action: 3,
+    idempotency_key: "coordinator-start",
+  };
+  await api.createBookRevisionActionCoordinator("n1", "branch-1", startPayload);
+  await api.listBookRevisionActionCoordinators("n1", "branch-1", 20);
+  await api.getBookRevisionActionCoordinator("n1", "branch-1", "coordinator-1");
+  await api.advanceBookRevisionActionCoordinator("n1", "branch-1", "coordinator-1", {
+    expected_revision: 1,
+    idempotency_key: "coordinator-advance-1",
+  });
+  assert.deepEqual(calls, [
+    {
+      url: "/api/v1/novels/n1/book-review/revision-branches/branch-1/post-acceptance-assessment/coordinators",
+      method: "POST",
+      body: startPayload,
+    },
+    {
+      url: "/api/v1/novels/n1/book-review/revision-branches/branch-1/post-acceptance-assessment/coordinators?limit=20",
+      method: undefined,
+      body: null,
+    },
+    {
+      url: "/api/v1/novels/n1/book-review/revision-branches/branch-1/post-acceptance-assessment/coordinators/coordinator-1",
+      method: undefined,
+      body: null,
+    },
+    {
+      url: "/api/v1/novels/n1/book-review/revision-branches/branch-1/post-acceptance-assessment/coordinators/coordinator-1/advance",
+      method: "POST",
+      body: { expected_revision: 1, idempotency_key: "coordinator-advance-1" },
+    },
+  ]);
+});
+
 test("book revision assessment action history uses the branch-scoped route", async (context) => {
   const originalFetch = globalThis.fetch;
   context.after(() => (globalThis.fetch = originalFetch));

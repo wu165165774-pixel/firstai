@@ -38,6 +38,9 @@ export const STATUS_LABELS = Object.freeze({
   resolved: "已解决（待复审）",
   wont_fix: "不修复（不绕过门禁）",
   planned: "已规划",
+  active: "有效",
+  revoked: "已撤销",
+  expired: "已过期",
 });
 
 export function statusLabel(value) {
@@ -55,6 +58,43 @@ export function formatDate(value) {
     minute: "2-digit",
     hour12: false,
   }).format(date);
+}
+
+export const BOOK_EDITION_COVER_MAX_BYTES = 5_000_000;
+
+export function bookEditionCoverPayload({
+  dataUrl,
+  mediaType,
+  byteLength,
+  altText = "",
+}) {
+  if (!new Set(["image/png", "image/jpeg"]).has(mediaType)) {
+    throw new Error("封面仅支持 PNG 或 JPEG 图片");
+  }
+  if (
+    !Number.isInteger(byteLength) ||
+    byteLength < 1 ||
+    byteLength > BOOK_EDITION_COVER_MAX_BYTES
+  ) {
+    throw new Error("封面文件必须大于 0 且不超过 5 MB");
+  }
+  const prefix = `data:${mediaType};base64,`;
+  if (typeof dataUrl !== "string" || !dataUrl.startsWith(prefix)) {
+    throw new Error("无法读取封面文件");
+  }
+  const dataBase64 = dataUrl.slice(prefix.length);
+  if (
+    !dataBase64 ||
+    dataBase64.length % 4 !== 0 ||
+    !/^[A-Za-z0-9+/]+={0,2}$/.test(dataBase64)
+  ) {
+    throw new Error("封面文件编码无效");
+  }
+  return {
+    media_type: mediaType,
+    data_base64: dataBase64,
+    alt_text: String(altText || "").trim(),
+  };
 }
 
 export function progressPercent(accepted, total) {
@@ -368,6 +408,116 @@ export function revisionAssessmentBatchIdempotencyKey(
     )
     .filter((value) => Number.isInteger(value) && value > 0);
   return `${base}:retry:${Math.max(0, ...retryNumbers) + 1}`;
+}
+
+export function revisionActionAuthorizationIdempotencyKey(
+  branchId,
+  planDigest,
+  actions = [],
+  authorizations = [],
+) {
+  const actionDigest = Array.from(actions || []).join(",");
+  const base = `book-revision-authorization:${branchId}:${planDigest}:${actionDigest}`;
+  const matching = (authorizations || [])
+    .filter(
+      (item) =>
+        item?.plan_digest === planDigest &&
+        Array.isArray(item?.actions) &&
+        item.actions.join(",") === actionDigest &&
+        typeof item?.idempotency_key === "string",
+    )
+    .sort((left, right) => {
+      const leftTime = Date.parse(left?.created_at || "") || 0;
+      const rightTime = Date.parse(right?.created_at || "") || 0;
+      return rightTime - leftTime;
+    });
+  const active = matching.find((item) => item.status === "active");
+  if (active) return active.idempotency_key;
+  const retryPrefix = `${base}:retry:`;
+  const retryNumbers = matching
+    .map((item) =>
+      item.idempotency_key.startsWith(retryPrefix)
+        ? Number(item.idempotency_key.slice(retryPrefix.length))
+        : 0,
+    )
+    .filter((value) => Number.isInteger(value) && value > 0);
+  return matching.length
+    ? `${base}:retry:${Math.max(0, ...retryNumbers) + 1}`
+    : base;
+}
+
+export function revisionAuthorizedBatchIdempotencyKey(
+  authorization,
+  history = [],
+) {
+  const authorizationId = authorization?.authorization_id || "missing";
+  const revision = Number(authorization?.revision || 0);
+  const base = `book-revision-authorized-batch:${authorizationId}:r${revision}`;
+  const matching = (history || [])
+    .filter(
+      (item) =>
+        item?.action === "run_post_acceptance_batch" &&
+        item?.result?.execution_mode === "authorized" &&
+        item?.result?.authorization_id === authorizationId &&
+        Number(item?.result?.authorization_revision) === revision,
+    )
+    .sort((left, right) => {
+      const leftTime = Date.parse(left?.created_at || "") || 0;
+      const rightTime = Date.parse(right?.created_at || "") || 0;
+      return rightTime - leftTime;
+    });
+  const completed = matching.find((item) => item.status === "completed");
+  if (completed) return completed.idempotency_key;
+  const retryPrefix = `${base}:retry:`;
+  const retryNumbers = matching
+    .map((item) =>
+      item.idempotency_key.startsWith(retryPrefix)
+        ? Number(item.idempotency_key.slice(retryPrefix.length))
+        : 0,
+    )
+    .filter((value) => Number.isInteger(value) && value > 0);
+  return matching.length
+    ? `${base}:retry:${Math.max(0, ...retryNumbers) + 1}`
+    : base;
+}
+
+export function revisionActionCoordinatorStartIdempotencyKey(
+  branchId,
+  authorization,
+  actions = [],
+) {
+  const authorizationId = authorization?.authorization_id || "missing";
+  const revision = Number(authorization?.revision || 0);
+  const actionDigest = Array.from(actions || []).join(",");
+  return `book-revision-coordinator:${branchId}:${authorizationId}:r${revision}:${actionDigest}`;
+}
+
+export function revisionActionCoordinatorAdvanceIdempotencyKey(
+  coordinator,
+) {
+  const coordinatorId = coordinator?.coordinator_id || "missing";
+  const revision = Number(coordinator?.revision || 0);
+  const index = Number(coordinator?.current_action_index || 0);
+  const attempt = Number(coordinator?.current_action_attempt || 0);
+  return `book-revision-coordinator-advance:${coordinatorId}:r${revision}:i${index}:a${attempt + 1}`;
+}
+
+export function revisionActionCoordinatorLabel(status) {
+  return {
+    ready: "待继续",
+    running: "运行中",
+    waiting: "等待动作完成",
+    completed: "已完成",
+    failed: "已停止",
+    cancelled: "已取消",
+  }[status] || statusLabel(status);
+}
+
+export function revisionActionCoordinatorTone(status) {
+  if (status === "completed") return "success";
+  if (status === "failed" || status === "cancelled") return "danger";
+  if (status === "running" || status === "waiting") return "active";
+  return "pending";
 }
 
 export function chapterTitle(chapter, chapterPlans) {

@@ -63,3 +63,28 @@ services:
     depends_on:
       - ollama
     restart: unless-stopped
+
+  book-revision-worker:
+    profiles:
+      - book-revision
+    build:
+      context: ./backend
+    container_name: novelforge-book-revision-worker
+    working_dir: /app
+    command:
+      - python
+      - -m
+      - app.workers.book_revision_worker
+    environment:
+      NOVELFORGE_BOOK_REVISION_COORDINATOR_ENABLED: "true"
+      NOVELFORGE_BOOK_REVISION_COORDINATOR_POLL_SECONDS: "5"
+      NOVELFORGE_BOOK_REVISION_COORDINATOR_BATCH_SIZE: "10"
+      NOVELFORGE_NOVEL_DB_PATH: /app/data/novels.db
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      - ./backend:/app
+      - ./data:/app/data
+      - ./plugins:/app/plugins:ro
+    depends_on:
+      - ollama
+    restart: unless-stopped

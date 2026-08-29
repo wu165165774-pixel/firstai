@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  BOOK_EDITION_COVER_MAX_BYTES,
+  bookEditionCoverPayload,
   canImportWorkflow,
   chapterTitle,
   latestApprovedRevision,
@@ -16,11 +18,60 @@ import {
   revisionAssessmentActionIdempotencyKey,
   revisionAssessmentActionSummary,
   revisionAssessmentBatchIdempotencyKey,
+  revisionActionAuthorizationIdempotencyKey,
+  revisionActionCoordinatorAdvanceIdempotencyKey,
+  revisionActionCoordinatorLabel,
+  revisionActionCoordinatorStartIdempotencyKey,
+  revisionActionCoordinatorTone,
+  revisionAuthorizedBatchIdempotencyKey,
   revisionAssessmentLabel,
   revisionAssessmentTone,
   revisionTaskStatus,
   statusLabel,
 } from "../src/lib/workspace.js";
+
+test("Book Edition cover payload validates bounded browser data URLs", () => {
+  assert.deepEqual(
+    bookEditionCoverPayload({
+      dataUrl: "data:image/png;base64,iVBORw0KGgo=",
+      mediaType: "image/png",
+      byteLength: 8,
+      altText: "  潮汐封面  ",
+    }),
+    {
+      media_type: "image/png",
+      data_base64: "iVBORw0KGgo=",
+      alt_text: "潮汐封面",
+    },
+  );
+  assert.throws(
+    () =>
+      bookEditionCoverPayload({
+        dataUrl: "data:image/gif;base64,R0lGODlh",
+        mediaType: "image/gif",
+        byteLength: 6,
+      }),
+    /PNG 或 JPEG/,
+  );
+  assert.throws(
+    () =>
+      bookEditionCoverPayload({
+        dataUrl: "data:image/jpeg;base64,/9j/",
+        mediaType: "image/jpeg",
+        byteLength: BOOK_EDITION_COVER_MAX_BYTES + 1,
+      }),
+    /不超过 5 MB/,
+  );
+  assert.throws(
+    () =>
+      bookEditionCoverPayload({
+        dataUrl: "data:image/jpeg;base64,not_base64",
+        mediaType: "image/jpeg",
+        byteLength: 4,
+      }),
+    /编码无效/,
+  );
+});
 
 test("pipeline stages expose stale and accepted state", () => {
   const stages = pipelineStages({
@@ -277,6 +328,89 @@ test("revision assessment batch keys stay idempotent and allocate retry attempts
     ]),
     `${base}:retry:1`,
   );
+});
+
+test("book revision authorization keys reuse active grants and preserve retries", () => {
+  const branchId = "branch-1";
+  const planDigest = "c".repeat(64);
+  const actions = ["retry_fact_projection", "refresh_book_review"];
+  const base = `book-revision-authorization:${branchId}:${planDigest}:${actions.join(",")}`;
+  assert.equal(
+    revisionActionAuthorizationIdempotencyKey(branchId, planDigest, actions, []),
+    base,
+  );
+  const active = {
+    authorization_id: "authorization-1",
+    revision: 1,
+    status: "active",
+    plan_digest: planDigest,
+    actions,
+    idempotency_key: base,
+    created_at: "2026-08-28T10:00:00Z",
+  };
+  assert.equal(
+    revisionActionAuthorizationIdempotencyKey(
+      branchId,
+      planDigest,
+      actions,
+      [active],
+    ),
+    base,
+  );
+  assert.equal(
+    revisionActionAuthorizationIdempotencyKey(
+      branchId,
+      planDigest,
+      actions,
+      [{ ...active, status: "revoked" }],
+    ),
+    `${base}:retry:1`,
+  );
+
+  const executionBase = "book-revision-authorized-batch:authorization-1:r1";
+  assert.equal(revisionAuthorizedBatchIdempotencyKey(active, []), executionBase);
+  assert.equal(
+    revisionAuthorizedBatchIdempotencyKey(active, [{
+      action: "run_post_acceptance_batch",
+      status: "failed",
+      result: {
+        execution_mode: "authorized",
+        authorization_id: "authorization-1",
+        authorization_revision: 1,
+      },
+      idempotency_key: executionBase,
+      created_at: "2026-08-28T10:01:00Z",
+    }]),
+    `${executionBase}:retry:1`,
+  );
+  assert.equal(
+    revisionAuthorizedBatchIdempotencyKey(active, [{
+      action: "run_post_acceptance_batch",
+      status: "completed",
+      result: {
+        execution_mode: "authorized",
+        authorization_id: "authorization-1",
+        authorization_revision: 1,
+      },
+      idempotency_key: `${executionBase}:retry:1`,
+      created_at: "2026-08-28T10:02:00Z",
+    }]),
+    `${executionBase}:retry:1`,
+  );
+});
+
+test("book revision coordinator keys and status presentation are deterministic", () => {
+  const authorization = { authorization_id: "authorization-1", revision: 2 };
+  assert.equal(
+    revisionActionCoordinatorStartIdempotencyKey("branch-1", authorization, ["retry_fact_projection"]),
+    "book-revision-coordinator:branch-1:authorization-1:r2:retry_fact_projection",
+  );
+  assert.equal(
+    revisionActionCoordinatorAdvanceIdempotencyKey({ coordinator_id: "c1", revision: 3, current_action_index: 1, current_action_attempt: 1 }),
+    "book-revision-coordinator-advance:c1:r3:i1:a2",
+  );
+  assert.equal(revisionActionCoordinatorLabel("waiting"), "等待动作完成");
+  assert.equal(revisionActionCoordinatorTone("failed"), "danger");
 });
 
 test("manuscript revision diff returns bounded first-change snippets", () => {

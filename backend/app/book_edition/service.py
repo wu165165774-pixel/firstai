@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
+
 from app.book_review.schemas import BookReview
 from app.book_review.service import BookReviewService
 from app.manuscripts.service import ManuscriptService
@@ -10,6 +14,8 @@ from app.novels.storage import NovelProjectNotFoundError
 from .schemas import (
     BookEdition,
     BookEditionChapter,
+    BookEditionCover,
+    BookEditionCoverInput,
     BookEditionCreateRequest,
     BookEditionPublicationMetadata,
 )
@@ -17,6 +23,7 @@ from .storage import (
     BookEditionConflictError,
     BookEditionNotFoundError,
     BookEditionStorage,
+    validate_book_edition_cover_data,
 )
 
 
@@ -108,6 +115,7 @@ class BookEditionService:
         project = self.novel_service.get_project(novel_id)
         title = (payload.title or project.title).strip() or project.title
         publication = payload.publication or BookEditionPublicationMetadata()
+        cover, cover_data = self._freeze_cover(payload.cover)
         return self.storage.create(
             novel_id=novel_id,
             title=title,
@@ -119,7 +127,36 @@ class BookEditionService:
             chapters=chapters,
             review=review.model_dump(mode="json"),
             publication=publication,
+            layout=payload.layout,
+            cover=cover,
+            cover_data=cover_data,
         )
+
+    @staticmethod
+    def _freeze_cover(
+        value: BookEditionCoverInput | None,
+    ) -> tuple[BookEditionCover | None, bytes | None]:
+        if value is None:
+            return None, None
+        try:
+            data = base64.b64decode(value.data_base64, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise BookEditionConflictError(
+                "Book Edition cover must contain valid base64 data."
+            ) from exc
+        extension = "png" if value.media_type == "image/png" else "jpg"
+        cover = BookEditionCover(
+            media_type=value.media_type,
+            file_extension=extension,
+            byte_length=len(data),
+            content_hash=hashlib.sha256(data).hexdigest(),
+            alt_text=value.alt_text,
+        )
+        try:
+            validate_book_edition_cover_data(cover, data)
+        except ValueError as exc:
+            raise BookEditionConflictError(str(exc)) from exc
+        return cover, data
 
     @staticmethod
     def _arc_revision(review: BookReview, arc_id: str) -> int:

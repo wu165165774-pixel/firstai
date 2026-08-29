@@ -23,6 +23,10 @@
 - 新冻结 Edition 会在既有 `review_json` 中保存隐藏全载荷 seal，无需新增表或 schema migration；ZIP、DOCX、EPUB 返回前统一校验 seal、正文 hash 和冻结 Book Review 章节坐标。旧 Edition 无 seal 时兼容回退，删除章节和损坏 JSON 均 fail closed，API 仅返回通用完整性错误。
 - 新增 24 章、约 70 万字符的大型冻结载荷回归，交叉核对 ZIP raw hash、DOCX XML、EPUB XHTML、三格式章节数和重复导出确定性。
 - 冻结副标题、作者、出版社、简介和版权声明现在生成确定性基础版式：阅读 Markdown 含标题/版权信息，DOCX 含标题页、版权页与分页，EPUB 含 title/copyright XHTML、目录项、manifest 和 spine 顺序；空元数据只保留标题页。
+- Edition 冻结请求现在支持可选版式配置：A4/A5/Letter 页面尺寸、字体、字号、边距、行距、首行缩进、对齐、章节换页和可选目录页。显式版式写入 `_edition_layout_v1` 并使用 v3 payload seal；DOCX、EPUB、Markdown 和 ZIP 元数据均从冻结版式生成，复杂模板、页眉页脚与高级分页控制仍待补。
+- Edition 冻结请求可选接收 PNG/JPEG 封面，严格 base64 解码后最大 5 MB；公开读模型只暴露 media type、extension、byte length、content hash 和 alt text，原始 bytes 只保存在冻结 payload，不进入 API。
+- Nginx `/api/` 显式设置 8 MB 请求体上限，覆盖 5 MB 封面的 base64 与 JSON 开销，同时保持后端 5 MB 解码后硬门。
+- 含封面的 Edition 使用 v2 全载荷 seal；加载和导出统一核验扩展名、媒体类型、文件边界、长度、hash、bytes 与 seal。ZIP 写入 `assets/cover.*` 并在阅读 Markdown 引用，DOCX 使用 DrawingML image relationship，EPUB 写入 cover-image manifest/property 与标题页；损坏 bytes 或缺失 seal 均 fail closed。
 - Book Review finding 现在具有绑定 `snapshot_token + code + path + evidence_digest` 的稳定 `finding_id`；人工处理状态独立记录为 `open` / `acknowledged` / `resolved` / `wont_fix`，每次变更使用 handling revision 乐观并发并追加事件审计。
 - Book Review 读取会叠加当前快照的人工处理状态，同时保留旧快照 finding 为 `stale`；处理状态不会修改机器 finding、不会降低 Book Review status，也不能绕过 Edition 冻结门禁。
 - 新增 finding 列表与 PATCH 处理 API，前端书级审核卡片可直接更新处理状态；快照变化后旧记录自动显示为 stale，必须重新生成审核确认。
@@ -42,24 +46,28 @@
 - 单动作逐章 checkpoint 与批量步骤 checkpoint 现在都会刷新隐藏租约心跳；租约检查优先使用最近心跳，旧 ledger 没有心跳时兼容回退到 `created_at`，内部字段不会暴露到 API `result`，且无需 schema migration。
 - 新增只读 `.../post-acceptance-assessment/action-plan`：按事实投影、Story State 投影、连续性复查、Story State 重放、刷新审核的依赖顺序展示章节范围、历史 attempt 和阻断状态；计划本身 candidate-only，不 enqueue、不投影、不重放、不接受。
 - 新增显式、有限范围的 `.../post-acceptance-assessment/action-plan/execute`：请求必须同时绑定当前 assessment digest、只读 plan digest、按计划排序的动作白名单和 `confirm_plan=true`。每一步都会重新读取计划并调用既有单动作 digest/来源/租约/checkpoint 门禁；失败或处理中立即停止，已完成步骤和嵌套 action ledger 均保留，绝不自动接受 Manuscript。该确认不是 Orchestrator 的生产授权替代品。
+- Schema v7 新增 `book_revision_action_authorizations` 专用授权 scope：授权绑定 novel/branch、当前 assessment digest、当前 plan digest、有序动作白名单、revision 与带时区 expiry（最长 24 小时），支持幂等创建、列表/详情、乐观撤销和授权批量执行。执行开始及每个步骤前复核授权，batch ledger 保存授权 ID/revision；过期、撤销、scope/revision 漂移均 fail closed，且授权固定不包含 Manuscript acceptance。前端保留手动确认，并新增一小时授权执行、授权历史与撤销入口。
+- Schema v8 新增 `book_revision_action_coordinators`：启动时冻结专用授权、assessment/plan digest、accepted-source 指纹、动作白名单和最大尝试次数；跨请求 `/coordinators` 与 `/advance` 状态持久化 revision、attempt、lease、逐步 checkpoint 和 blocker，每次最多推进一个动作。浏览器关闭/HTTP 中断后可从最新状态恢复；长耗时嵌套动作由有界异步心跳续租，心跳丢失会在最终 compare-and-swap 处 fail closed；授权撤销/过期、来源/范围漂移、并发 lease 和乐观 revision 冲突均 fail closed。新增 opt-in `book-revision-worker` Compose profile，按更新时间公平扫描已授权协调器，每轮每个协调器最多推进一步，活动 waiting/running lease 跳过、过期 lease 走现有恢复门禁，并在 novels schema 未 current 时不初始化 branch storage。协调器不 enqueue、import 或 accept Manuscript；前端工作台可启动协调器并显式“继续一步”。
+- 独立 Worker 仅在显式完成 Schema migration 后启用：`docker-compose --profile book-revision -f docker-compose.yml -f docker-compose.worker.yml up -d book-revision-worker`。默认 Compose 不启动该 profile，避免未迁移的实际 `data/novels.db` 被读取初始化。
 
 ## 验证
 
-- `test_book_review.py`: checkpoint/断点续跑、action plan 与显式批量执行用例通过，25/25
+- `test_book_review.py`: checkpoint/断点续跑、action plan、显式批量执行、专用授权生命周期、协调器重试与租约心跳用例通过，32/32
+- `test_book_revision_worker.py`: 独立 Worker 禁用边界、冲突隔离、租约跳过及活跃等待租约不挤占 ready 调度的压力回归通过，4/4
 - `test_schema_migrations.py`: 11/11
 - `test_release_engineering.py`: 15/15
-- `test_book_edition.py`: 12/12
-- Backend full regression: 762/762 (284.472s)
-- Frontend tests: 70/70
+- `test_book_edition.py`: 15/15
+- Backend full regression: 776/776 (312.517s)
+- Frontend tests: 76/76
 - `python -m compileall -q backend`: passed
 - `docker-compose config --quiet`: passed
 - `docker-compose -f docker-compose.yml -f docker-compose.worker.yml config --quiet`: passed
-- `npm run verify:bundle`: passed, 766997 bytes
+- `npm run verify:bundle`: passed, 810053 bytes
 - `git diff --check`: exit 0
 
 ## 未完成
 
-- 当前已提供 Edition-bound ZIP、DOCX、EPUB、Markdown、raw hash manifest、文本出版元数据、基础标题页/版权页、全载荷 seal、旧 Edition 兼容对账和大型/损坏载荷回归；封面二进制和可配置高级版式仍待补。
-- 封面二进制、可配置高级版式，以及 accepted 后受影响章节的自动复查、事实重投影和 Story State replay 编排仍待补；当前修订任务已能安全进入既有 Workflow，但仍必须显式 Manuscript import 和人工/授权 accept。
-- 多章动作已有跨请求逐章 checkpoint、显式 retry 断点续跑、checkpoint 租约续期和超时接管；自动编排、单个长耗时步骤的独立 worker 心跳和更大规模恢复压测仍待补。
-- 当前已提供显式计划确认的有限批量执行；现有 Orchestrator 授权只覆盖绑定章节 Workflow 的候选自动接受，不能直接授权书级投影/replay。后续需先定义绑定 branch、plan digest 和动作白名单的专用授权 scope，再接入自动编排，并补跨请求批量恢复和压力验证。
+- 当前已提供 Edition-bound ZIP、DOCX、EPUB、Markdown、raw hash manifest、文本出版元数据、基础标题页/版权页、冻结封面二进制、全载荷 seal、旧 Edition 兼容对账、大型/损坏载荷回归和基础可配置冻结版式；复杂模板、页眉页脚与高级分页控制仍待补。
+- accepted 后受影响章节的自动复查、事实重投影和 Story State replay 编排仍待补；当前修订任务已能安全进入既有 Workflow，但仍必须显式 Manuscript import 和人工/授权 accept。
+- 多章动作已有跨请求逐章 checkpoint、显式 retry 断点续跑、checkpoint 租约续期和超时接管；协调器单步长耗时动作已有请求内持久化 lease heartbeat，独立 worker 调度首个纵切已接入；更大规模恢复压测仍待补。
+- 当前已提供显式计划确认的有限批量执行、绑定 branch/assessment/plan/actions/expiry 的专用授权 scope，以及 schema v8 跨请求单步协调器；现有章节 Orchestrator 授权仍只覆盖绑定 Chapter Workflow 的候选自动接受，不能用于书级投影/replay。后续补批量恢复和更大规模压力验证。

@@ -5,8 +5,8 @@
 - 状态：已确认，当前产品与工程主路线
 - 日期：2026-08-21
 - 已发布基线：`v1.0.0`
-- 当前开发基线：`5c452db` 之后的本地未提交增强
-- 当前实施阶段：R7 Book Review / Book Edition / 书级修订分支 / Edition-bound ZIP-DOCX-EPUB 首个纵切（R1/R2 功能闭环已实现；R3/R4 accepted-only Story State、Director/Scene Engine 纵切已接入；R5 已完成专项委员会、局部复评保护、跨章节质量指标、确定性章节重要度路由和 Story State obligation Grounding；R6 已加入 Production Authorization、fail-closed 自动接受、撤销、授予、轮换、Arc Review、Orchestration Recovery Assessment、受控恢复动作和只读基准报告；R7 已完成 Book Review finding ledger 与书级修订分支影响分析首个纵切；真实模型人工校准、多题材稳定性、修订执行链和高级版式仍待补）
+- 当前开发基线：checkpoint `4f7647b` 之后的本地未提交增强
+- 当前实施阶段：R7 Book Review / Book Edition / 书级修订分支 / Edition-bound ZIP-DOCX-EPUB 首个纵切（R1/R2 功能闭环已实现；R3/R4 accepted-only Story State、Director/Scene Engine 纵切已接入；R5 已完成专项委员会、局部复评保护、跨章节质量指标、确定性章节重要度路由和 Story State obligation Grounding；R6 已加入 Production Authorization、fail-closed 自动接受、撤销、授予、轮换、Arc Review、Orchestration Recovery Assessment、受控恢复动作和只读基准报告；R7 已完成 Book Review finding ledger、书级修订分支影响分析和基础可配置冻结版式；真实模型人工校准、多题材稳定性、修订执行链、复杂出版模板和规模化恢复验证仍待补）
 - 北极星目标：作者只需提供故事设想和目标字数，审核一次完整大纲；授权后系统可恢复、可审计地自动完成全书，并只在无法安全解决的问题上暂停等待作者。
 - 2.1 修订：纳入 Director 分层、动态人物状态、Scene Engine、伏笔/问题栈、Narrative Rhythm、Critic Committee、Quality Judge 和 ChapterStateDelta。
 
@@ -207,8 +207,8 @@ quiet -> build -> tension -> revelation -> aftermath -> release
 | Narrative Rhythm | 未完成 | Arc/Chapter 已有目标、高潮、hook 等局部字段 | 缺少全书/Arc 级 quiet、build、tension、release、revelation、aftermath、climax 排程与漂移检查 |
 | 模型角色路由 | 部分完成 | Planner、Chapter、Review、Rewrite 已是不同逻辑 Agent，且可选择 Provider/Model | 单个 Workflow 仍主要共享一个 Provider/Model，缺少按 Planner/Writer/Critic/Judge、章节重要度和成本预算路由 |
 | 自动生产 | 部分完成 | Orchestrator、Worker、队列、重试、暂停、恢复、幂等；监督模式与显式 `authorized_auto` 授权策略；严格自动接受证据和审计事件；授权撤销、授予和递增 revision 轮换；Arc Review 只读报告 | 尚缺跨章自动推进的完整恢复协议和真实 Qwen 长篇验证 |
-| 书级编辑 | 部分完成 | Book Review finding ledger 与 candidate-only Book Revision Branch 已冻结问题快照和 accepted 来源、计算直接/下游影响；ready task 已接入既有异步 Workflow，UI 可追踪最新运行、展示 accepted 基线差异并显式导入 Manuscript candidate；接受后不会误推进不相关的全书任务 | 尚缺人工/授权 accept 的分支化操作，以及 accepted 后自动触发受影响范围复核、事实重投影与 Story State replay |
-| 成书导出 | 部分完成 | Edition-bound ZIP、DOCX、EPUB、accepted Markdown、逐章 Markdown、raw hash manifest、文本出版元数据、确定性标题页/版权页 | 缺少封面二进制和可配置高级版式输出 |
+| 书级编辑 | 部分完成 | Book Review finding ledger 与 candidate-only Book Revision Branch 已冻结问题快照和 accepted 来源、计算直接/下游影响；ready task 已接入既有异步 Workflow，UI 可追踪最新运行、展示 accepted 基线差异并显式导入 Manuscript candidate；接受后动作支持精确 branch/assessment/plan/actions/expiry 专用授权；schema v8 跨请求协调器已支持持久化 lease、单步推进、失败重试、请求内长动作 heartbeat、刷新恢复和 opt-in 独立 worker 调度，且不会误推进不相关的全书任务 | 尚缺人工/授权 accept 的完整分支化操作和更大规模恢复压力验证 |
+| 成书导出 | 基本完成 | Edition-bound ZIP、DOCX、EPUB、accepted Markdown、逐章 Markdown、raw hash manifest、文本出版元数据、确定性标题页/版权页、冻结 PNG/JPEG 封面二进制与三格式内嵌；支持 A4/A5/Letter、字体/字号、边距、行距、首行缩进、对齐、章节换页和可选目录页，并以 v3 seal 冻结 | 复杂模板、页眉页脚和高级分页控制 |
 | 工程与运维 | 基本完成 | 鉴权、备份、迁移、发布、插件、监控 | 当前发布后增强仍在脏工作区，尚未形成独立版本、验收记录和最新文档 |
 
 结论：现有系统不是推倒重做，而是已经完成约七成技术底座；真正缺少的是把已有领域能力编译成“一次审核、自动生产、书级验收”的产品闭环。
@@ -486,16 +486,17 @@ Author Intent
 
 - Book Review：检查结构比例、人物弧、线程回收、时间线、节奏、重复、术语和风格漂移。
 - 生成可定位到章节/段落的编辑问题，不让模型无差别重写整本书。
-- 支持创建 candidate-only 修订分支并计算下游影响；ready task 已能按需读取并复用既有异步 Workflow 入队，Grounding 与 Manuscript import 均执行来源/hash 门禁。新增只读 post-acceptance assessment，接受后可比较当前 accepted 来源、显示 projection/replay 状态并给出连续性复查和 Story State replay 范围；专用连续性报告已接入 `.../post-acceptance-assessment/continuity-recheck`，按分支受影响章节筛选 findings，生成稳定 `report_digest`，并在前端分支面板显示检查范围、问题数与重试入口。受控动作纵切已接入 `assessment_digest`、append-only action ledger、跨请求逐章 checkpoint 和 15 分钟 processing 租约；单动作及批量 checkpoint 会刷新隐藏租约心跳，旧 ledger 继续兼容 `created_at`。新增只读 action-plan 按依赖顺序展示章节范围与历史 attempt，前端可显式执行刷新审核、事实投影重试、Story State 投影重试、连续性复查与 Story State replay，失败/中断后以确定性 `retry:N` 新 attempt 只续跑未完成章节，并在刷新后展示最近动作及多章完成/失败摘要。新增有限批量执行接口，要求 plan digest、排序动作白名单和 `confirm_plan=true`，逐步刷新计划并在失败/处理中停止；该确认不替代 Orchestrator 生产授权。显式授权下的自动恢复编排、授权快照绑定、独立 worker 心跳和压力验证仍需后续增强。
+- 支持创建 candidate-only 修订分支并计算下游影响；ready task 已能按需读取并复用既有异步 Workflow 入队，Grounding 与 Manuscript import 均执行来源/hash 门禁。新增只读 post-acceptance assessment，接受后可比较当前 accepted 来源、显示 projection/replay 状态并给出连续性复查和 Story State replay 范围；专用连续性报告已接入 `.../post-acceptance-assessment/continuity-recheck`，按分支受影响章节筛选 findings，生成稳定 `report_digest`，并在前端分支面板显示检查范围、问题数与重试入口。受控动作纵切已接入 `assessment_digest`、append-only action ledger、跨请求逐章 checkpoint 和 15 分钟 processing 租约；单动作及批量 checkpoint 会刷新隐藏租约心跳，旧 ledger 继续兼容 `created_at`。新增只读 action-plan 按依赖顺序展示章节范围与历史 attempt，前端可显式执行刷新审核、事实投影重试、Story State 投影重试、连续性复查与 Story State replay，失败/中断后以确定性 `retry:N` 新 attempt 只续跑未完成章节，并在刷新后展示最近动作及多章完成/失败摘要。新增有限批量执行接口，要求 plan digest、排序动作白名单和 `confirm_plan=true`，逐步刷新计划并在失败/处理中停止。Schema v7 进一步加入书级修订专用授权 scope，精确绑定 branch、assessment digest、plan digest、有序动作白名单、revision 与最长 24 小时 expiry；Schema v8 在该 scope 上加入跨请求协调器，启动时冻结来源指纹和动作白名单，每次最多推进一个动作，持久化 lease、attempt、checkpoint 与 blocker，并支持刷新恢复；长耗时嵌套动作由请求内异步 heartbeat 续租，opt-in `book-revision-worker` 已按更新时间公平调度 ready/过期协调器，授权执行每步复核状态并固定不授权 Manuscript acceptance。后续仍需补压力验证。
 - 冻结 Book Edition：记录每章 accepted revision、规划 revisions、质量报告和生成来源；同一快照幂等，写入受 Project revision 二次校验保护。
 - 在现有可验证 ZIP/Markdown 基础上增加 Edition-bound DOCX、EPUB；当前三种格式均从冻结 Edition 读取，ZIP 另含单文件 Markdown、章节 Markdown 和 raw hash 对账文件。
-- 导出目录、书名、作者、简介、版权页、章节标题和基础排版元数据（当前已有 Edition-bound ZIP/DOCX/EPUB、Markdown、raw hash manifest、文本出版元数据，以及从冻结元数据生成的 Markdown/DOCX/EPUB 标题页与版权页；封面二进制和可配置高级版式仍待补）。
+- 导出目录、书名、作者、简介、封面、版权页、章节标题和基础排版元数据（当前已有 Edition-bound ZIP/DOCX/EPUB、Markdown、raw hash manifest、文本出版元数据、由冻结元数据生成的标题页/版权页，以及最大 5 MB 的 PNG/JPEG 冻结封面；封面 bytes 不进入 API，三格式交付前按描述符/hash/v2 seal 对账；版式支持 A4/A5/Letter、字体/字号、边距、行距、首行缩进、对齐、章节换页和可选目录页，并以 v3 seal 冻结；复杂模板、页眉页脚和高级分页控制仍待补）。
 
 完成定义：
 
 - Edition-bound 导出的内容只来自冻结 Edition，不混入候选或 superseded revision；每章同时提供阅读 Markdown 与可按 `content_sha256` 对账的原始正文文件；旧 `/export` 保持当前权威状态导出兼容。
 - 重复导出相同 Edition 内容确定性一致。
 - DOCX、EPUB 和 Markdown 的章节数、顺序、标题和正文 hash 与 Edition 一致；当前三种格式均已从冻结 Edition 生成并携带 manifest/raw 对账信息。新 Edition 保存不出现在 API 的全载荷 seal，旧 Edition 回退到冻结 Book Review 坐标对账；24 章约 70 万字符、大型正文、删除章节和损坏 JSON 的 ZIP/DOCX/EPUB 回归已覆盖，损坏载荷不会交付文件。
+- 可选封面只在冻结请求中接收 PNG/JPEG base64，解码后不得超过 5 MB；公开 Edition 只返回描述符。ZIP、DOCX、EPUB 分别交付原始资源、DrawingML 图片关系和 EPUB cover-image，任何 bytes/hash/media type/v2 seal 不一致都在返回文件前 fail closed。
 - 书级问题有明确处理状态，处理状态不会篡改机器证据；硬问题未解决时不能标记全书完成，必须重新生成 Book Review 后才能确认问题是否真正消失。
 
 ### R8 — 质量基准与正式发布
@@ -541,7 +542,7 @@ P2：R6 -> R7 -> R8
 - R4 依赖 R3 的 CharacterState、叙事线程、Snapshot 和 Delta 契约。
 - R5 依赖 R4 产出的 Director/Scene contract，才能判断正文是否真正完成计划。
 - R6 的自动接受必须依赖 R5 的严格 Quality Gate，不能先做“一键连续生成”。
-- R7 的书级修订必须建立在稳定的 accepted Manuscript、Delta 重放和投影回滚能力上；当前接受后多章动作已保留逐章成功/失败/阻断结果，支持跨请求 checkpoint、显式 retry 断点续跑、checkpoint 租约续期和只读依赖动作计划；后续继续补显式授权下的自动编排、单个长耗时步骤的独立 worker 心跳与大规模恢复验证。
+- R7 的书级修订必须建立在稳定的 accepted Manuscript、Delta 重放和投影回滚能力上；当前接受后多章动作已保留逐章成功/失败/阻断结果，支持跨请求 checkpoint、显式 retry 断点续跑、checkpoint 租约续期、只读依赖动作计划、精确专用授权和 schema v8 跨请求单步协调器；协调器单步已具备请求内长动作 heartbeat，opt-in 独立 worker 调度已接入，后续继续补大规模恢复验证和人工质量校准。
 - R8 只能以 R1-R7 的真实端到端数据作为发布证据。
 - 当前基准纵切只证明报告结构和质量闭环可重复，不构成真实 Qwen 质量 PASS；真实模型不可用、输出解析失败或人工评分缺失都必须在报告中保持原始状态。
 

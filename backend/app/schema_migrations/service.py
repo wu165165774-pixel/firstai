@@ -34,6 +34,8 @@ class SchemaMigrationService:
         4: "book_review_finding_ledger",
         5: "book_revision_branches",
         6: "book_revision_assessment_actions",
+        7: "book_revision_action_authorizations",
+        8: "book_revision_action_coordinators",
     }
 
     @classmethod
@@ -138,6 +140,10 @@ class SchemaMigrationService:
         version_five_indexes = {"idx_book_revision_branches_novel"}
         version_six_tables = {"book_revision_assessment_actions"}
         version_six_indexes = {"idx_book_revision_assessment_actions"}
+        version_seven_tables = {"book_revision_action_authorizations"}
+        version_seven_indexes = {"idx_book_revision_action_authorizations"}
+        version_eight_tables = {"book_revision_action_coordinators"}
+        version_eight_indexes = {"idx_book_revision_action_coordinators"}
         required_tables = authority.required_columns.items()
         if authority.key == "novels" and schema_version is not None and schema_version < 2:
             required_tables = (
@@ -169,6 +175,18 @@ class SchemaMigrationService:
                 for table, columns in required_tables
                 if table not in version_six_tables
             )
+        if authority.key == "novels" and schema_version is not None and schema_version < 7:
+            required_tables = (
+                (table, columns)
+                for table, columns in required_tables
+                if table not in version_seven_tables
+            )
+        if authority.key == "novels" and schema_version is not None and schema_version < 8:
+            required_tables = (
+                (table, columns)
+                for table, columns in required_tables
+                if table not in version_eight_tables
+            )
         for table, required_columns in required_tables:
             if table not in tables:
                 return f"missing_table:{table}"
@@ -199,6 +217,10 @@ class SchemaMigrationService:
             required_indexes = required_indexes - version_five_indexes
         if authority.key == "novels" and schema_version is not None and schema_version < 6:
             required_indexes = required_indexes - version_six_indexes
+        if authority.key == "novels" and schema_version is not None and schema_version < 7:
+            required_indexes = required_indexes - version_seven_indexes
+        if authority.key == "novels" and schema_version is not None and schema_version < 8:
+            required_indexes = required_indexes - version_eight_indexes
         missing_indexes = sorted(required_indexes - indexes)
         if missing_indexes:
             return f"missing_index:{missing_indexes[0]}"
@@ -583,6 +605,86 @@ class SchemaMigrationService:
             );
             CREATE INDEX IF NOT EXISTS idx_book_revision_assessment_actions
             ON book_revision_assessment_actions(novel_id, branch_id, created_at DESC);
+            """
+        )
+
+    def _apply_version_7(
+        self,
+        connection: sqlite3.Connection,
+        authority: SchemaAuthority,
+    ) -> None:
+        if authority.key != "novels":
+            return
+        connection.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS book_revision_action_authorizations (
+                authorization_id TEXT PRIMARY KEY,
+                novel_id TEXT NOT NULL,
+                branch_id TEXT NOT NULL,
+                revision INTEGER NOT NULL DEFAULT 1,
+                status TEXT NOT NULL DEFAULT 'active',
+                assessment_digest TEXT NOT NULL,
+                plan_digest TEXT NOT NULL,
+                actions_json TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                revoked_at TEXT,
+                revocation_reason TEXT NOT NULL DEFAULT '',
+                revocation_idempotency_key TEXT,
+                FOREIGN KEY(novel_id) REFERENCES novel_projects(novel_id) ON DELETE CASCADE,
+                FOREIGN KEY(branch_id) REFERENCES book_revision_branches(branch_id) ON DELETE CASCADE,
+                UNIQUE(branch_id, idempotency_key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_book_revision_action_authorizations
+            ON book_revision_action_authorizations(novel_id, branch_id, created_at DESC);
+            """
+        )
+
+    def _apply_version_8(
+        self,
+        connection: sqlite3.Connection,
+        authority: SchemaAuthority,
+    ) -> None:
+        if authority.key != "novels":
+            return
+        connection.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS book_revision_action_coordinators (
+                coordinator_id TEXT PRIMARY KEY,
+                novel_id TEXT NOT NULL,
+                branch_id TEXT NOT NULL,
+                revision INTEGER NOT NULL DEFAULT 1,
+                status TEXT NOT NULL DEFAULT 'ready',
+                authorization_id TEXT NOT NULL,
+                authorization_revision INTEGER NOT NULL,
+                assessment_digest TEXT NOT NULL,
+                latest_assessment_digest TEXT NOT NULL,
+                plan_digest TEXT NOT NULL,
+                actions_json TEXT NOT NULL,
+                current_action_index INTEGER NOT NULL DEFAULT 0,
+                current_action_attempt INTEGER NOT NULL DEFAULT 0,
+                max_attempts_per_action INTEGER NOT NULL DEFAULT 3,
+                steps_json TEXT NOT NULL DEFAULT '[]',
+                writes_performed INTEGER NOT NULL DEFAULT 0,
+                blockers_json TEXT NOT NULL DEFAULT '[]',
+                source_digest TEXT NOT NULL,
+                active_action_key TEXT,
+                lease_token TEXT,
+                lease_expires_at TEXT,
+                idempotency_key TEXT NOT NULL,
+                last_advance_idempotency_key TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                completed_at TEXT,
+                FOREIGN KEY(novel_id) REFERENCES novel_projects(novel_id) ON DELETE CASCADE,
+                FOREIGN KEY(branch_id) REFERENCES book_revision_branches(branch_id) ON DELETE CASCADE,
+                FOREIGN KEY(authorization_id) REFERENCES book_revision_action_authorizations(authorization_id),
+                UNIQUE(branch_id, idempotency_key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_book_revision_action_coordinators
+            ON book_revision_action_coordinators(novel_id, branch_id, created_at DESC);
             """
         )
 
