@@ -4,7 +4,7 @@
 
 ```text
 已发布版本：v1.0.0
-当前 HEAD：4f7647b（checkpoint commit，未打 tag）
+当前 HEAD：fa7e64a（checkpoint commit，未打 tag）
 当前阶段：R7 Book Review + Book Edition + 书级修订专用授权 scope + 跨请求协调器（发布后增强，尚未发布）
 当前 Roadmap：docs/AUTONOMOUS_NOVEL_ROADMAP.md
 当前 Sprint：docs/sprints/Sprint11H.md（R7 Book Edition 冻结、书级修订分支与协调器）
@@ -66,12 +66,14 @@ Roadmap 2.1 已由用户确认。实施顺序为 R0-R8，当前不得跳过 R0/R
 
 ## 4. 最近一次已验证结果
 
+本轮新增 Worker identity / 双节点 lease contention 回归；Worker 可通过 `NOVELFORGE_BOOK_REVISION_COORDINATOR_WORKER_ID` 标识节点，身份只进入内部幂等键、私有 lease token 和日志，SQLite compare-and-swap 仍负责跨节点互斥。
+
 ```text
-Backend focused tests: Book Review 32/32, Book Revision Worker 4/4, Schema Migration 11/11, Release Engineering 15/15
-Backend full regression: 776/776 passed in Docker (312.517s)
+Backend focused tests: Book Review 32/32, Book Revision Worker 10/10, Schema Migration 11/11, Release Engineering 15/15
+Backend full regression: 779/779 passed in Docker (304.046s)
 Book Edition focused tests: 15/15 passed
 Book Review focused tests: 32/32 passed in the current container run
-Book Revision Worker focused tests: 4/4 passed in the current container run
+Book Revision Worker focused tests: 10/10 passed in the current container run
 Schema migration focused tests: 11/11 passed
 Frontend tests: 76/76 passed
 Frontend bundle verification: passed (810053 bytes)
@@ -118,7 +120,7 @@ Roadmap R7 / Sprint 11H：
 - Book Review 已提供只读、revision-bound 的全书门禁；Book Edition 以 `snapshot_token` 冻结 accepted-only 内容和来源 revisions。
 - Edition-bound ZIP/DOCX/EPUB 已提供稳定导出、raw content hash 对账、隐藏全载荷 seal、旧 Edition Book Review 坐标兼容对账和 Edition identity headers；大型/损坏载荷回归与 PNG/JPEG 冻结封面三格式内嵌已覆盖，旧当前状态 `/export` 仍兼容保留。
 - 书级修订分支与下游影响范围已完成首个纵切：分支冻结 Book Review snapshot、Project/规划/accepted Manuscript 来源 revisions，确定性计算直接章节、下游章节、连续性与事实投影复查范围、Story State replay 起点、受影响 Arc 和 planning refresh；创建幂等、快照/Project revision 门禁、列表/详情读取和前端 finding 选择均已接入。新增只读 `/post-acceptance-assessment`，比较冻结来源与当前 accepted revision/hash，显示分支候选接受状态、外部改动、projection outbox、下游复查/replay 范围和 fail-closed 推荐动作；评估不自动 enqueue、accept 或投影。分支保持 candidate-only，不自动改写正文或权威状态。
-- schema v8 专用授权驱动的跨请求自动协调器已完成首个纵切：协调器绑定 branch、assessment/plan digest、accepted-source 指纹、动作白名单、revision、attempt 与 lease，`/advance` 每次只推进一个动作，浏览器刷新或请求中断可恢复；长耗时嵌套动作已有请求内异步 lease heartbeat 和短租约回归，opt-in `book-revision-worker` Compose profile 已按更新时间公平调度 ready/过期协调器，每轮每个协调器最多一步，且在 novels schema 未 current 时不初始化 branch storage；恢复压力验证仍待补。现有 Chapter Orchestrator 授权仍只覆盖其 Workflow 候选自动接受，不能挪用于书级投影/replay；协调器仍必须显式 import 和人工/Chapter 授权 accept Manuscript。
+- schema v8 专用授权驱动的跨请求自动协调器已完成首个纵切：协调器绑定 branch、assessment/plan digest、accepted-source 指纹、动作白名单、revision、attempt 与 lease，`/advance` 每次只推进一个动作，浏览器刷新或请求中断可恢复；长耗时嵌套动作已有请求内异步 lease heartbeat 和短租约回归，opt-in `book-revision-worker` Compose profile 已按更新时间公平调度 ready/过期协调器，每轮每个协调器最多一步，存储使用 `updated_at + coordinator_id` keyset cursor 分页，单轮最多扫描 5000 条，真实 SQLite 游标和 503 条 active waiting 跨页压力回归已通过，且在 novels schema 未 current 时不初始化 branch storage。现有 Chapter Orchestrator 授权仍只覆盖其 Workflow 候选自动接受，不能挪用于书级投影/replay；协调器仍必须显式 import 和人工/Chapter 授权 accept Manuscript。
 
 - Book Brief 与 Blueprint generation run/read model 已完成，来源 revisions 已冻结并实时判 stale。
 - coverage v2 已提供确定性意图/对象/极性 evidence、Book Brief 与候选 conflict、旧报告 revalidate；同义改写与模型语义判断仍只适合作为 advisory。

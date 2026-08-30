@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import uuid
 
@@ -36,6 +37,12 @@ class BookRevisionCoordinatorNotFoundError(LookupError):
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _lease_owner_token(value: str | None) -> str:
+    """Keep the private lease token useful for operations without arbitrary text."""
+    owner = re.sub(r"[^A-Za-z0-9_.-]+", "_", (value or "api").strip())
+    return owner[:64] or "api"
 
 
 def _json_dump(value: Any) -> str:
@@ -174,6 +181,8 @@ class BookRevisionBranchStorage:
                 );
                 CREATE INDEX IF NOT EXISTS idx_book_revision_action_coordinators
                 ON book_revision_action_coordinators(novel_id, branch_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_book_revision_action_coordinators_worker
+                ON book_revision_action_coordinators(updated_at ASC, coordinator_id ASC);
                 """
             )
             conn.commit()
@@ -839,30 +848,49 @@ class BookRevisionBranchStorage:
         *,
         limit: int = 100,
         now: datetime | None = None,
+        after_updated_at: str | None = None,
+        after_coordinator_id: str | None = None,
     ) -> list[BookRevisionActionCoordinator]:
         """List coordinator ticks that may be picked up by a scheduler.
 
         Waiting rows are returned for the service-level nested-action lease
         check. Running rows are returned only when their durable coordinator
         lease has an explicit expiry in the past; malformed timestamps are
-        intentionally excluded and therefore remain fail-closed.
+        intentionally excluded and therefore remain fail-closed.  The
+        optional keyset cursor lets a bounded worker scan past a full storage
+        page without relying on OFFSET while rows update their timestamps.
         """
         current = now or datetime.now(timezone.utc)
         now_iso = current.isoformat()
+        page_limit = min(max(int(limit), 1), 500)
         with self._connect() as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM book_revision_action_coordinators
-                WHERE status IN ('ready', 'waiting')
-                   OR (
-                        status = 'running'
-                        AND lease_expires_at IS NOT NULL
-                        AND lease_expires_at <= ?
+                WHERE (
+                        status IN ('ready', 'waiting')
+                        OR (
+                            status = 'running'
+                            AND lease_expires_at IS NOT NULL
+                            AND lease_expires_at <= ?
+                        )
                    )
-                ORDER BY updated_at ASC, rowid ASC
+                   AND (
+                        ? IS NULL
+                        OR updated_at > ?
+                        OR (updated_at = ? AND coordinator_id > ?)
+                   )
+                ORDER BY updated_at ASC, coordinator_id ASC
                 LIMIT ?
                 """,
-                (now_iso, min(max(int(limit), 1), 500)),
+                (
+                    now_iso,
+                    after_updated_at,
+                    after_updated_at,
+                    after_updated_at,
+                    after_coordinator_id or "",
+                    page_limit,
+                ),
             ).fetchall()
         return [self._coordinator_from_row(row) for row in rows]
 
@@ -887,6 +915,7 @@ class BookRevisionBranchStorage:
         expected_revision: int,
         idempotency_key: str,
         lease_seconds: int,
+        lease_owner: str | None = None,
     ) -> tuple[BookRevisionActionCoordinator, bool, bool]:
         """Claim one coordinator tick.
 
@@ -945,7 +974,10 @@ class BookRevisionBranchStorage:
                     f"book-revision-coordinator-step:{coordinator_id}:"
                     f"{current.current_action_index}:attempt:{attempt}"
                 )
-            lease_token = f"book_revision_coordinator_lease_{uuid.uuid4().hex}"
+            lease_token = (
+                "book_revision_coordinator_lease_"
+                f"{_lease_owner_token(lease_owner)}_{uuid.uuid4().hex}"
+            )
             conn.execute(
                 """
                 UPDATE book_revision_action_coordinators

@@ -5,7 +5,7 @@
 - 状态：已确认，当前产品与工程主路线
 - 日期：2026-08-21
 - 已发布基线：`v1.0.0`
-- 当前开发基线：checkpoint `4f7647b` 之后的本地未提交增强
+- 当前开发基线：checkpoint `fa7e64a` 之后的本地未提交增强
 - 当前实施阶段：R7 Book Review / Book Edition / 书级修订分支 / Edition-bound ZIP-DOCX-EPUB 首个纵切（R1/R2 功能闭环已实现；R3/R4 accepted-only Story State、Director/Scene Engine 纵切已接入；R5 已完成专项委员会、局部复评保护、跨章节质量指标、确定性章节重要度路由和 Story State obligation Grounding；R6 已加入 Production Authorization、fail-closed 自动接受、撤销、授予、轮换、Arc Review、Orchestration Recovery Assessment、受控恢复动作和只读基准报告；R7 已完成 Book Review finding ledger、书级修订分支影响分析和基础可配置冻结版式；真实模型人工校准、多题材稳定性、修订执行链、复杂出版模板和规模化恢复验证仍待补）
 - 北极星目标：作者只需提供故事设想和目标字数，审核一次完整大纲；授权后系统可恢复、可审计地自动完成全书，并只在无法安全解决的问题上暂停等待作者。
 - 2.1 修订：纳入 Director 分层、动态人物状态、Scene Engine、伏笔/问题栈、Narrative Rhythm、Critic Committee、Quality Judge 和 ChapterStateDelta。
@@ -486,7 +486,7 @@ Author Intent
 
 - Book Review：检查结构比例、人物弧、线程回收、时间线、节奏、重复、术语和风格漂移。
 - 生成可定位到章节/段落的编辑问题，不让模型无差别重写整本书。
-- 支持创建 candidate-only 修订分支并计算下游影响；ready task 已能按需读取并复用既有异步 Workflow 入队，Grounding 与 Manuscript import 均执行来源/hash 门禁。新增只读 post-acceptance assessment，接受后可比较当前 accepted 来源、显示 projection/replay 状态并给出连续性复查和 Story State replay 范围；专用连续性报告已接入 `.../post-acceptance-assessment/continuity-recheck`，按分支受影响章节筛选 findings，生成稳定 `report_digest`，并在前端分支面板显示检查范围、问题数与重试入口。受控动作纵切已接入 `assessment_digest`、append-only action ledger、跨请求逐章 checkpoint 和 15 分钟 processing 租约；单动作及批量 checkpoint 会刷新隐藏租约心跳，旧 ledger 继续兼容 `created_at`。新增只读 action-plan 按依赖顺序展示章节范围与历史 attempt，前端可显式执行刷新审核、事实投影重试、Story State 投影重试、连续性复查与 Story State replay，失败/中断后以确定性 `retry:N` 新 attempt 只续跑未完成章节，并在刷新后展示最近动作及多章完成/失败摘要。新增有限批量执行接口，要求 plan digest、排序动作白名单和 `confirm_plan=true`，逐步刷新计划并在失败/处理中停止。Schema v7 进一步加入书级修订专用授权 scope，精确绑定 branch、assessment digest、plan digest、有序动作白名单、revision 与最长 24 小时 expiry；Schema v8 在该 scope 上加入跨请求协调器，启动时冻结来源指纹和动作白名单，每次最多推进一个动作，持久化 lease、attempt、checkpoint 与 blocker，并支持刷新恢复；长耗时嵌套动作由请求内异步 heartbeat 续租，opt-in `book-revision-worker` 已按更新时间公平调度 ready/过期协调器，授权执行每步复核状态并固定不授权 Manuscript acceptance。后续仍需补压力验证。
+- 支持创建 candidate-only 修订分支并计算下游影响；ready task 已能按需读取并复用既有异步 Workflow 入队，Grounding 与 Manuscript import 均执行来源/hash 门禁。新增只读 post-acceptance assessment，接受后可比较当前 accepted 来源、显示 projection/replay 状态并给出连续性复查和 Story State replay 范围；专用连续性报告已接入 `.../post-acceptance-assessment/continuity-recheck`，按分支受影响章节筛选 findings，生成稳定 `report_digest`，并在前端分支面板显示检查范围、问题数与重试入口。受控动作纵切已接入 `assessment_digest`、append-only action ledger、跨请求逐章 checkpoint 和 15 分钟 processing 租约；单动作及批量 checkpoint 会刷新隐藏租约心跳，旧 ledger 继续兼容 `created_at`。新增只读 action-plan 按依赖顺序展示章节范围与历史 attempt，前端可显式执行刷新审核、事实投影重试、Story State 投影重试、连续性复查与 Story State replay，失败/中断后以确定性 `retry:N` 新 attempt 只续跑未完成章节，并在刷新后展示最近动作及多章完成/失败摘要。新增有限批量执行接口，要求 plan digest、排序动作白名单和 `confirm_plan=true`，逐步刷新计划并在失败/处理中停止。Schema v7 进一步加入书级修订专用授权 scope，精确绑定 branch、assessment digest、plan digest、有序动作白名单、revision 与最长 24 小时 expiry；Schema v8 在该 scope 上加入跨请求协调器，启动时冻结来源指纹和动作白名单，每次最多推进一个动作，持久化 lease、attempt、checkpoint 与 blocker，并支持刷新恢复；长耗时嵌套动作由请求内异步 heartbeat 续租，opt-in `book-revision-worker` 已按 `updated_at + coordinator_id` keyset cursor 公平分页调度 ready/过期协调器，单轮最多扫描 5000 条，真实 SQLite cursor 与 503 条 active waiting 跨页压力已验证，授权执行每步复核状态并固定不授权 Manuscript acceptance。跨节点协调和更大 backlog 压力仍待补。
 - 冻结 Book Edition：记录每章 accepted revision、规划 revisions、质量报告和生成来源；同一快照幂等，写入受 Project revision 二次校验保护。
 - 在现有可验证 ZIP/Markdown 基础上增加 Edition-bound DOCX、EPUB；当前三种格式均从冻结 Edition 读取，ZIP 另含单文件 Markdown、章节 Markdown 和 raw hash 对账文件。
 - 导出目录、书名、作者、简介、封面、版权页、章节标题和基础排版元数据（当前已有 Edition-bound ZIP/DOCX/EPUB、Markdown、raw hash manifest、文本出版元数据、由冻结元数据生成的标题页/版权页，以及最大 5 MB 的 PNG/JPEG 冻结封面；封面 bytes 不进入 API，三格式交付前按描述符/hash/v2 seal 对账；版式支持 A4/A5/Letter、字体/字号、边距、行距、首行缩进、对齐、章节换页和可选目录页，并以 v3 seal 冻结；复杂模板、页眉页脚和高级分页控制仍待补）。
@@ -521,6 +521,8 @@ Author Intent
 - 发布证据区分“流程完成”“自动评分通过”和“人工质量接受”。
 
 ---
+
+当前补充：书级修订 Worker 已支持可配置节点身份，并以 SQLite compare-and-swap lease 完成双节点抢占回归；真实多进程/多容器恢复压测和更大 backlog 压力仍待补。
 
 ## 8. 优先级与依赖
 

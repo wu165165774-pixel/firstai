@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
+import socket
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -32,6 +34,7 @@ class BookRevisionCoordinatorWorkerResult:
     failed: int = 0
     skipped: int = 0
     conflicts: int = 0
+    worker_id: str = ""
     errors: list[str] = field(default_factory=list)
 
 
@@ -45,11 +48,12 @@ class BookRevisionCoordinatorWorker:
     authorization, optimistic revision, and durable lease gates.
     """
 
-    # The storage query caps worker candidates at 500.  Scan the complete
-    # bounded page, then stop advancing once this worker's configured action
-    # budget is exhausted; otherwise active waiting leases could starve later
-    # ready coordinators in the same page.
-    _MAX_SCAN = 500
+    # Storage caps one page at 500 rows.  The worker can walk a bounded set of
+    # keyset pages so active waiting leases cannot hide ready work just beyond
+    # the first page, while a pathological backlog still cannot consume an
+    # unbounded amount of one poll.
+    _PAGE_SIZE = 500
+    _MAX_SCAN = 5000
 
     def __init__(
         self,
@@ -59,7 +63,12 @@ class BookRevisionCoordinatorWorker:
         batch_size: int | None = None,
         poll_interval: float | None = None,
         enabled: bool | None = None,
+        worker_id: str | None = None,
     ) -> None:
+        configured_worker_id = worker_id or os.getenv(
+            "NOVELFORGE_BOOK_REVISION_COORDINATOR_WORKER_ID", ""
+        )
+        self.worker_id = self._resolve_worker_id(configured_worker_id)
         self._branch_service = branch_service
         self._storage = storage or (
             branch_service.storage if branch_service is not None else None
@@ -101,6 +110,22 @@ class BookRevisionCoordinatorWorker:
     def _env_bool(value: str) -> bool:
         return value.strip().lower() in {"1", "true", "yes", "on"}
 
+    @staticmethod
+    def _resolve_worker_id(value: str) -> str:
+        if value.strip():
+            resolved = value.strip()
+        else:
+            # Hostname is stable across process restarts; PID distinguishes
+            # concurrent processes on one node without requiring persistence.
+            resolved = (
+                f"book-revision-worker:{socket.gethostname()[:32]}:{os.getpid()}"
+            )
+        if len(resolved) > 64:
+            raise ValueError(
+                "NOVELFORGE_BOOK_REVISION_COORDINATOR_WORKER_ID must be at most 64 characters."
+            )
+        return resolved
+
     def _ensure_dependencies(self) -> tuple[
         BookRevisionBranchService, BookRevisionBranchStorage
     ]:
@@ -110,19 +135,27 @@ class BookRevisionCoordinatorWorker:
             self._storage = self._branch_service.storage
         return self._branch_service, self._storage
 
-    @staticmethod
     def _worker_idempotency_key(
+        self,
         coordinator: BookRevisionActionCoordinator,
     ) -> str:
         # Include the persisted revision so a recovered lease always creates
         # a distinct auditable transition while a repeated poll remains
         # idempotent for the same row state.
-        return (
+        readable = (
             "book-revision-coordinator-worker:"
+            f"w{self.worker_id}:"
             f"{coordinator.coordinator_id}:r{coordinator.revision}:"
             f"i{coordinator.current_action_index}:"
             f"a{coordinator.current_action_attempt + 1}"
         )
+        if len(readable) <= 256:
+            return readable
+        # The request contract caps idempotency keys at 256 characters while
+        # coordinator IDs are author-controlled. Preserve deterministic
+        # idempotency for pathological IDs with a fixed-size digest fallback.
+        digest = hashlib.sha256(readable.encode("utf-8")).hexdigest()
+        return f"book-revision-coordinator-worker:digest:{digest}"
 
     @staticmethod
     def _nested_action_active(
@@ -158,65 +191,85 @@ class BookRevisionCoordinatorWorker:
 
     async def run_once(self) -> BookRevisionCoordinatorWorkerResult:
         """Process at most one transition per due coordinator."""
-        result = BookRevisionCoordinatorWorkerResult()
+        result = BookRevisionCoordinatorWorkerResult(worker_id=self.worker_id)
         if not self.enabled:
             return result
         service, storage = self._ensure_dependencies()
-        coordinators = storage.list_action_coordinators_for_worker(
-            limit=self._MAX_SCAN
-        )
-        result.scanned = len(coordinators)
-        for coordinator in coordinators:
-            if result.attempted >= self.batch_size:
-                break
-            if not self._eligible(service, storage, coordinator):
-                result.skipped += 1
-                continue
-            result.attempted += 1
-            payload = BookRevisionActionCoordinatorAdvanceRequest(
-                expected_revision=coordinator.revision,
-                idempotency_key=self._worker_idempotency_key(coordinator),
+        cursor_updated_at: str | None = None
+        cursor_coordinator_id: str | None = None
+        seen: set[str] = set()
+        while result.attempted < self.batch_size and result.scanned < self._MAX_SCAN:
+            page_limit = min(self._PAGE_SIZE, self._MAX_SCAN - result.scanned)
+            coordinators = storage.list_action_coordinators_for_worker(
+                limit=page_limit,
+                after_updated_at=cursor_updated_at,
+                after_coordinator_id=cursor_coordinator_id,
             )
-            try:
-                advanced = await service.advance_action_coordinator(
-                    coordinator.novel_id,
-                    coordinator.branch_id,
-                    coordinator.coordinator_id,
-                    payload,
+            if not coordinators:
+                break
+            page_scanned = 0
+            for coordinator in coordinators:
+                page_scanned += 1
+                result.scanned += 1
+                cursor_updated_at = coordinator.updated_at
+                cursor_coordinator_id = coordinator.coordinator_id
+                if coordinator.coordinator_id in seen:
+                    continue
+                seen.add(coordinator.coordinator_id)
+                if result.attempted >= self.batch_size:
+                    break
+                if not self._eligible(service, storage, coordinator):
+                    result.skipped += 1
+                    continue
+                result.attempted += 1
+                payload = BookRevisionActionCoordinatorAdvanceRequest(
+                    expected_revision=coordinator.revision,
+                    idempotency_key=self._worker_idempotency_key(coordinator),
                 )
-            except BookRevisionBranchConflictError as exc:
-                # Conflicts are expected when an HTTP request wins the lease
-                # or a user revokes scope.  Leave the durable state untouched.
-                result.conflicts += 1
-                result.errors.append(
-                    f"{coordinator.coordinator_id}: {str(exc)[:500]}"
-                )
-                continue
-            except (LookupError, ValueError) as exc:
-                result.skipped += 1
-                result.errors.append(
-                    f"{coordinator.coordinator_id}: {str(exc)[:500]}"
-                )
-                continue
-            except Exception as exc:  # pragma: no cover - provider/runtime dependent
-                result.failed += 1
-                result.errors.append(
-                    f"{coordinator.coordinator_id}: {str(exc)[:500]}"
-                )
-                logger.exception(
-                    "Book revision coordinator worker tick failed: coordinator_id={}",
-                    coordinator.coordinator_id,
-                )
-                continue
+                try:
+                    advanced = await service.advance_action_coordinator(
+                        coordinator.novel_id,
+                        coordinator.branch_id,
+                        coordinator.coordinator_id,
+                        payload,
+                        lease_owner=self.worker_id,
+                    )
+                except BookRevisionBranchConflictError as exc:
+                    # Conflicts are expected when an HTTP request wins the lease
+                    # or a user revokes scope.  Leave the durable state untouched.
+                    result.conflicts += 1
+                    result.errors.append(
+                        f"{self.worker_id}/{coordinator.coordinator_id}: {str(exc)[:500]}"
+                    )
+                    continue
+                except (LookupError, ValueError) as exc:
+                    result.skipped += 1
+                    result.errors.append(
+                        f"{self.worker_id}/{coordinator.coordinator_id}: {str(exc)[:500]}"
+                    )
+                    continue
+                except Exception as exc:  # pragma: no cover - provider/runtime dependent
+                    result.failed += 1
+                    result.errors.append(
+                        f"{self.worker_id}/{coordinator.coordinator_id}: {str(exc)[:500]}"
+                    )
+                    logger.exception(
+                        "Book revision coordinator worker tick failed: worker_id={}, coordinator_id={}",
+                        self.worker_id,
+                        coordinator.coordinator_id,
+                    )
+                    continue
 
-            if advanced.status == "completed":
-                result.completed += 1
-            elif advanced.status in {"waiting", "running"}:
-                result.waiting += 1
-            elif advanced.status == "ready":
-                result.ready += 1
-            elif advanced.status == "failed":
-                result.failed += 1
+                if advanced.status == "completed":
+                    result.completed += 1
+                elif advanced.status in {"waiting", "running"}:
+                    result.waiting += 1
+                elif advanced.status == "ready":
+                    result.ready += 1
+                elif advanced.status == "failed":
+                    result.failed += 1
+            if page_scanned < page_limit:
+                break
         return result
 
     async def run_forever(self, stop_event: asyncio.Event | None = None) -> None:
@@ -231,9 +284,10 @@ class BookRevisionCoordinatorWorker:
                 result = await self.run_once()
                 if result.scanned:
                     logger.info(
-                        "Book revision coordinator worker poll: scanned={}, "
+                        "Book revision coordinator worker poll: worker_id={}, scanned={}, "
                         "attempted={}, completed={}, ready={}, waiting={}, "
                         "failed={}, conflicts={}, skipped={}",
+                        self.worker_id,
                         result.scanned,
                         result.attempted,
                         result.completed,

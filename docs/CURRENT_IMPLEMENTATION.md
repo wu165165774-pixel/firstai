@@ -3,9 +3,9 @@
 ## 1. 快照信息
 
 - 项目：NovelForge
-- 快照日期：2026-08-29
+- 快照日期：2026-08-30
 - 已发布版本：`v1.0.0`
-- 当前 HEAD：`4f7647b`（checkpoint commit，未打 tag）
+- 当前 HEAD：`fa7e64a`（checkpoint commit，未打 tag）
 - Schema 版本：8
 - 当前阶段：Roadmap 2.1 R7 — Book Review、Book Edition 冻结、书级修订分支、专用授权和跨请求协调器首个纵切（尚未发布）
 - 当前主路线：[自动优质成书 Roadmap 2.1](AUTONOMOUS_NOVEL_ROADMAP.md)
@@ -260,9 +260,9 @@ R0 文档收口时的旧计数保留在历史记录中；当前会话再次确�
 本次 R7 书级修订专用授权纵切后的最终复核：
 
 ```text
-Backend full regression: 776/776 passed in Docker (312.517s)
+Backend full regression: 779/779 passed in Docker (304.046s)
 Book Review focused: 32/32 passed
-Book Revision Worker focused: 4/4 passed
+Book Revision Worker focused: 10/10 passed
 Book Edition focused: 15/15 passed
 Schema migration focused: 11/11 passed
 Release engineering focused: 15/15 passed
@@ -275,6 +275,8 @@ git diff --check: exit 0
 ```
 
 ## 6. 当前未完成的目标能力
+
+Worker identity note: `NOVELFORGE_BOOK_REVISION_COORDINATOR_WORKER_ID` can assign a unique node/process identity. It is carried only in internal idempotency keys, private lease tokens, and worker logs; SQLite compare-and-swap remains the cross-node ownership gate.
 
 按 Roadmap 2.1，以下仍未完成：
 

@@ -47,27 +47,29 @@
 - 新增只读 `.../post-acceptance-assessment/action-plan`：按事实投影、Story State 投影、连续性复查、Story State 重放、刷新审核的依赖顺序展示章节范围、历史 attempt 和阻断状态；计划本身 candidate-only，不 enqueue、不投影、不重放、不接受。
 - 新增显式、有限范围的 `.../post-acceptance-assessment/action-plan/execute`：请求必须同时绑定当前 assessment digest、只读 plan digest、按计划排序的动作白名单和 `confirm_plan=true`。每一步都会重新读取计划并调用既有单动作 digest/来源/租约/checkpoint 门禁；失败或处理中立即停止，已完成步骤和嵌套 action ledger 均保留，绝不自动接受 Manuscript。该确认不是 Orchestrator 的生产授权替代品。
 - Schema v7 新增 `book_revision_action_authorizations` 专用授权 scope：授权绑定 novel/branch、当前 assessment digest、当前 plan digest、有序动作白名单、revision 与带时区 expiry（最长 24 小时），支持幂等创建、列表/详情、乐观撤销和授权批量执行。执行开始及每个步骤前复核授权，batch ledger 保存授权 ID/revision；过期、撤销、scope/revision 漂移均 fail closed，且授权固定不包含 Manuscript acceptance。前端保留手动确认，并新增一小时授权执行、授权历史与撤销入口。
-- Schema v8 新增 `book_revision_action_coordinators`：启动时冻结专用授权、assessment/plan digest、accepted-source 指纹、动作白名单和最大尝试次数；跨请求 `/coordinators` 与 `/advance` 状态持久化 revision、attempt、lease、逐步 checkpoint 和 blocker，每次最多推进一个动作。浏览器关闭/HTTP 中断后可从最新状态恢复；长耗时嵌套动作由有界异步心跳续租，心跳丢失会在最终 compare-and-swap 处 fail closed；授权撤销/过期、来源/范围漂移、并发 lease 和乐观 revision 冲突均 fail closed。新增 opt-in `book-revision-worker` Compose profile，按更新时间公平扫描已授权协调器，每轮每个协调器最多推进一步，活动 waiting/running lease 跳过、过期 lease 走现有恢复门禁，并在 novels schema 未 current 时不初始化 branch storage。协调器不 enqueue、import 或 accept Manuscript；前端工作台可启动协调器并显式“继续一步”。
-- 独立 Worker 仅在显式完成 Schema migration 后启用：`docker-compose --profile book-revision -f docker-compose.yml -f docker-compose.worker.yml up -d book-revision-worker`。默认 Compose 不启动该 profile，避免未迁移的实际 `data/novels.db` 被读取初始化。
+- Schema v8 新增 `book_revision_action_coordinators`：启动时冻结专用授权、assessment/plan digest、accepted-source 指纹、动作白名单和最大尝试次数；跨请求 `/coordinators` 与 `/advance` 状态持久化 revision、attempt、lease、逐步 checkpoint 和 blocker，每次最多推进一个动作。浏览器关闭/HTTP 中断后可从最新状态恢复；长耗时嵌套动作由有界异步心跳续租，心跳丢失会在最终 compare-and-swap 处 fail closed；授权撤销/过期、来源/范围漂移、并发 lease 和乐观 revision 冲突均 fail closed。新增 opt-in `book-revision-worker` Compose profile，按 `updated_at + coordinator_id` keyset cursor 公平分页扫描已授权协调器，单轮最多扫描 5000 条，每轮每个协调器最多推进一步，活动 waiting/running lease 跳过、过期 lease 走现有恢复门禁，并在 novels schema 未 current 时不初始化 branch storage。协调器不 enqueue、import 或 accept Manuscript；前端工作台可启动协调器并显式“继续一步”。
+- 独立 Worker 仅在显式完成 Schema migration 后启用：`docker-compose --profile book-revision -f docker-compose.yml -f docker-compose.worker.yml up -d book-revision-worker`。默认 Compose 不启动该 profile，避免未迁移的实际 `data/novels.db` 被读取初始化。多节点部署可为每个 Worker 设置唯一 `NOVELFORGE_BOOK_REVISION_COORDINATOR_WORKER_ID`（例如 `region-a/revision-01`）；该身份只用于内部可观测性和幂等键/lease token，SQLite compare-and-swap 仍是唯一抢占门。
 
 ## 验证
 
 - `test_book_review.py`: checkpoint/断点续跑、action plan、显式批量执行、专用授权生命周期、协调器重试与租约心跳用例通过，32/32
-- `test_book_revision_worker.py`: 独立 Worker 禁用边界、冲突隔离、租约跳过及活跃等待租约不挤占 ready 调度的压力回归通过，4/4
+- `test_book_revision_worker.py`: 独立 Worker 禁用边界、冲突隔离、租约跳过、真实 SQLite keyset cursor、503 条 active waiting 跨页不挤占 ready 调度、超过 5000 条 backlog 时的单轮扫描上限、Worker identity 和双节点抢占回归通过，10/10
 - `test_schema_migrations.py`: 11/11
 - `test_release_engineering.py`: 15/15
 - `test_book_edition.py`: 15/15
-- Backend full regression: 776/776 (312.517s)
+- Backend full regression: 779/779 (304.046s)
 - Frontend tests: 76/76
 - `python -m compileall -q backend`: passed
 - `docker-compose config --quiet`: passed
 - `docker-compose -f docker-compose.yml -f docker-compose.worker.yml config --quiet`: passed
 - `npm run verify:bundle`: passed, 810053 bytes
 - `git diff --check`: exit 0
+- Worker identity / two-node lease contention regression: passed
 
 ## 未完成
 
 - 当前已提供 Edition-bound ZIP、DOCX、EPUB、Markdown、raw hash manifest、文本出版元数据、基础标题页/版权页、冻结封面二进制、全载荷 seal、旧 Edition 兼容对账、大型/损坏载荷回归和基础可配置冻结版式；复杂模板、页眉页脚与高级分页控制仍待补。
 - accepted 后受影响章节的自动复查、事实重投影和 Story State replay 编排仍待补；当前修订任务已能安全进入既有 Workflow，但仍必须显式 Manuscript import 和人工/授权 accept。
-- 多章动作已有跨请求逐章 checkpoint、显式 retry 断点续跑、checkpoint 租约续期和超时接管；协调器单步长耗时动作已有请求内持久化 lease heartbeat，独立 worker 调度首个纵切已接入；更大规模恢复压测仍待补。
-- 当前已提供显式计划确认的有限批量执行、绑定 branch/assessment/plan/actions/expiry 的专用授权 scope，以及 schema v8 跨请求单步协调器；现有章节 Orchestrator 授权仍只覆盖绑定 Chapter Workflow 的候选自动接受，不能用于书级投影/replay。后续补批量恢复和更大规模压力验证。
+- 多章动作已有跨请求逐章 checkpoint、显式 retry 断点续跑、checkpoint 租约续期和超时接管；协调器单步长耗时动作已有请求内持久化 lease heartbeat，独立 worker 已使用 `updated_at + coordinator_id` keyset cursor 跨页调度，单轮 5000 条上限和 503 条 active waiting 压力已验证；跨节点协调和更大 backlog 恢复压测仍待补。
+- 当前已提供显式计划确认的有限批量执行、绑定 branch/assessment/plan/actions/expiry 的专用授权 scope，以及 schema v8 跨请求单步协调器；现有章节 Orchestrator 授权仍只覆盖绑定 Chapter Workflow 的候选自动接受，不能用于书级投影/replay。后续补跨节点批量恢复和更大规模压力验证。
+- Worker 已具备节点身份和双节点抢占可观测性；仍需在真实多进程/多容器共享数据库环境完成更大 backlog、重启接管和跨节点恢复压测。

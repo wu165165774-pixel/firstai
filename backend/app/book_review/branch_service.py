@@ -433,6 +433,8 @@ class BookRevisionBranchService:
         branch_id: str,
         coordinator_id: str,
         payload: BookRevisionActionCoordinatorAdvanceRequest,
+        *,
+        lease_owner: str | None = None,
     ) -> BookRevisionActionCoordinator:
         """Advance at most one authorized action and persist a recoverable tick."""
         self.get(novel_id, branch_id)
@@ -494,6 +496,7 @@ class BookRevisionBranchService:
             expected_revision=payload.expected_revision,
             idempotency_key=payload.idempotency_key,
             lease_seconds=self.assessment_action_lease_seconds,
+            lease_owner=lease_owner,
         )
         if idempotent or not did_claim:
             return self._coordinator_with_authorization_status(claimed)
