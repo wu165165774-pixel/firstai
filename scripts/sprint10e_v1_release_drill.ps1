@@ -27,7 +27,7 @@ $canonicalCharacterName = (
 )
 $chapterTargetMinimum = 3300
 $chapterTargetMaximum = 4500
-$chapterTargetAim = 4200
+$chapterTargetAim = 3600
 $chapterHardMaximum = 8000
 $chapterTerminalSentence = "${canonicalCharacterName}在11月8日右侧写下11月10日。"
 $chapterBoundaryContract = @{
@@ -1204,7 +1204,7 @@ try {
     }
 
     $chapterPlanInstruction = @(
-        "Create chapter 1 with target_word_count exactly $chapterTargetAim non-whitespace characters, within the required $chapterTargetMinimum-$chapterTargetMaximum range.",
+        "Create chapter 1 with target_word_count exactly $chapterTargetAim non-whitespace characters, within the required $chapterTargetMinimum-$chapterTargetMaximum range. Prefer a compact, complete chapter over adding extra descriptive material.",
         "Return exactly eleven scene_beats in the numbered order below, with one distinct beat for each item. Do not combine items, omit an item, or split an item into repeated checks.",
         "Every beat must have a distinct non-empty purpose, a concrete physical action, and an observable result or consequence. The purposes must causally advance the chapter.",
         "1. Enter the canonical TIDE-17 location and establish the fog-bound physical conditions and immediate safety state.",
@@ -1282,7 +1282,7 @@ try {
     Write-Output "CHAPTER_PLAN_SCENE_BEATS=$(@($chapterPlan.scene_beats).Count)"
     $workflowWritingAim = [Math]::Min(
         $chapterTargetMaximum,
-        $targetChapterCharacters + 1200
+        $targetChapterCharacters + 300
     )
     $chapterBoundaryContract.writing_aim_non_whitespace_characters = $workflowWritingAim
 
@@ -1298,7 +1298,7 @@ try {
         "Send exactly one clearly worded radio inquiry at T0. The existing relative elapsed-duration counter on TIDE-17's radio status line starts at T0 and shows T0+4 minutes when the verbatim echo arrives. Describe the link status in Chinese as changing from 待回 to 已回 at that same event. Do not add a wall clock, absolute time, or separate timing device, and do not issue another inquiry.",
         "The measured echo proves the four-minute delay only and does not independently confirm beacon status. State this conclusion once. The inquiry is spoken once and echoed verbatim once. Do not replay, re-read, or compare the returned message word by word, and do not repeat this conclusion in later beats. Use the Chinese link labels 待回 and 已回 in prose, never the English words pending or received.",
         "During the one continuous wait, complete one specific safety action with a concrete physical consequence, then do not repeat or recheck it. Mention the duration counter only at T0 and once at T0+4, and do not restate pending status during the intervening safety action. Inspect the maintenance record and intact seal once, then open it. Read the record date once and compare it with the existing notebook entry once, without rereading the warning or rechecking either source. In the final beat write only 11月10日 to the right of the already written 11月8日.",
-        "Cover all eleven accepted scene beats in order. Develop each through its own concrete action, dialogue where useful, physical reaction, and observable consequence. Aim for about 400 non-whitespace characters per beat where supported by its planned action. Reach a total near $workflowWritingAim characters through distinct consequential prose, with a hard minimum of $chapterTargetMinimum, a preferred ceiling of $chapterTargetMaximum, and an absolute maximum of $chapterHardMaximum. Do not pad or repeat.",
+        "Cover all eleven accepted scene beats in order. Develop each through its own concrete action, dialogue where useful, physical reaction, and observable consequence. Keep each beat concise and move directly to the next causal action. Reach a total near $workflowWritingAim characters through distinct consequential prose, with a hard minimum of $chapterTargetMinimum, a preferred ceiling of $chapterTargetMaximum, and an absolute maximum of $chapterHardMaximum. Do not pad or repeat.",
         "If a review correction removes material, replace it with new, grounded detail before the final action and retain at least $chapterTargetMinimum non-whitespace characters. Never satisfy the length target with a summary, repeated evidence check, duplicated explanation, or any event after the planned closing action.",
         "Use only T0 and T0+4 minutes as time references. The duration indicator is an established part of the existing radio status line, not another device or confirmation source. Do not compare clocks or add absolute readings. Do not invent a warning, transmission, location, technology, or cause for the discrepancy.",
         "The final planned beat writes only 11月10日 to the right of the 11月8日 entry already recorded in beat 2, then ends with this exact final sentence: '$chapterTerminalSentence'. This is the final action and final prose. Do not copy 11月8日 again, close or move the notebook, inspect its heading, confirm handwriting, recheck either date, or write anything after that sentence. Do not include scene labels, plan text, word counts, or editing instructions in the prose."
