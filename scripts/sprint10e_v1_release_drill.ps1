@@ -16,11 +16,23 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $repoRoot
 
 $runStamp = Get-Date -Format "yyyyMMddTHHmmss"
+
+function Get-Sha256Hex {
+    param([byte[]]$Bytes)
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $digest = $sha256.ComputeHash($Bytes)
+    }
+    finally {
+        $sha256.Dispose()
+    }
+    return [System.BitConverter]::ToString($digest).Replace("-", "").ToLowerInvariant()
+}
+
 $runScriptText = [System.IO.File]::ReadAllText($PSCommandPath)
 $runScriptText = $runScriptText.Replace("`r`n", "`n").Replace("`r", "`n")
 $runScriptBytes = [System.Text.UTF8Encoding]::new($false).GetBytes($runScriptText)
-$runScriptHashBytes = [System.Security.Cryptography.SHA256]::Create().ComputeHash($runScriptBytes)
-$runScriptSha256 = [System.BitConverter]::ToString($runScriptHashBytes).Replace("-", "").ToLowerInvariant()
+$runScriptSha256 = Get-Sha256Hex -Bytes $runScriptBytes
 $userId = "v1-release-journey-$runStamp"
 $canonicalCharacterName = (
     [string][char]0x6797 + [string][char]0x821F
@@ -487,9 +499,7 @@ function Invoke-PlannerCandidate {
             $candidateJson = $candidateResponse.data.candidate |
                 ConvertTo-Json -Depth 100 -Compress
             $candidateBytes = [System.Text.UTF8Encoding]::new($false).GetBytes($candidateJson)
-            $candidateHash = [Convert]::ToHexString(
-                [System.Security.Cryptography.SHA256]::HashData($candidateBytes)
-            ).ToLowerInvariant()
+            $candidateHash = Get-Sha256Hex -Bytes $candidateBytes
             $candidateEvidence = [ordered]@{
                 format = "novelforge-isolated-planner-candidate"
                 format_version = 1
