@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import copy
 import json
+import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -80,3 +82,63 @@ class RevisedEditionTests(unittest.TestCase):
                       (review, {**review, "provider": "other"})):
             with self.subTest(steps=steps), self.assertRaises(RuntimeError):
                 check(*steps)
+
+    def test_providerless_cross_chapter_cleanup_is_replayed_and_strictly_bound(self):
+        from app.chapter_length import character_count
+
+        prefix = "本章开头。\n\n"
+        repeated = "甲" * 50
+        source = prefix + repeated + "\n\n本章结尾。"
+        normalized = re.sub(r"\s+", "", source)
+        start = len(re.sub(r"\s+", "", prefix))
+        positions = [index for index, char in enumerate(source) if not char.isspace()]
+        raw_start = positions[start]
+        raw_end = positions[start + len(repeated) - 1] + 1
+        before = source[:raw_start].rstrip()
+        after = source[raw_end:].lstrip()
+        cleaned = before + "\n\n" + after
+        cleanup = dict(
+            stage="rewrite", agent="deterministic_cross_chapter_cleanup", round_index=2,
+            attempt_index=1, provider="", model="", success=True, finish_reason=None,
+            content=cleaned,
+            metadata=dict(
+                rewrite_mode="deterministic_cross_chapter_cleanup", source_rewrite_mode="full_revision",
+                removed_cross_chapter_occurrences=1,
+                removed_cross_chapter_non_whitespace_characters=character_count(source) - character_count(cleaned),
+                cross_chapter_repetition=dict(
+                    chapter_number=17, character_count=50, content_start=start, excerpt=repeated,
+                ),
+            ),
+        )
+        draft = dict(stage="draft", agent="chapter", provider="deepseek", model="deepseek-flash",
+                     success=True, content="初稿")
+        rewrite = dict(stage="rewrite", agent="rewrite", round_index=2, attempt_index=1,
+                       provider="deepseek", model="deepseek-flash", success=True,
+                       finish_reason="stop", content=source,
+                       metadata=dict(llm_called=True, rewrite_mode="full_revision"))
+        review = dict(stage="review", agent="review", provider="deepseek", model="deepseek-flash",
+                      success=True, content="审核")
+        baseline = dict(result=dict(metadata=dict(chapter_number=18), workflow_steps=[draft, rewrite, cleanup, review]))
+
+        frozen_chapters = {17: "第十七章。" + repeated}
+        check = lambda run: verify_steps(run, "deepseek-flash", frozen_chapters=frozen_chapters)
+        self.assertEqual(check(baseline), "draft")
+        mutations = (
+            lambda run: run["result"]["workflow_steps"][2].update(agent="rewrite"),
+            lambda run: run["result"]["workflow_steps"][2].update(provider="other"),
+            lambda run: run["result"]["workflow_steps"][2]["metadata"].update(removed_cross_chapter_occurrences=2),
+            lambda run: run["result"]["workflow_steps"][2]["metadata"].update(
+                removed_cross_chapter_non_whitespace_characters=49),
+            lambda run: run["result"]["workflow_steps"][2]["metadata"]["cross_chapter_repetition"].update(
+                excerpt="changed"),
+            lambda run: run["result"]["workflow_steps"][2].update(content="unreplayed text"),
+            lambda run: run["result"]["workflow_steps"][1].update(content="different rewrite"),
+        )
+        for index, mutate in enumerate(mutations):
+            changed = copy.deepcopy(baseline)
+            mutate(changed)
+            with self.subTest(index=index), self.assertRaises(RuntimeError):
+                check(changed)
+        frozen_chapters[17] = "unrelated frozen prose"
+        with self.assertRaisesRegex(RuntimeError, "frozen prior chapter"):
+            check(baseline)

@@ -1,5 +1,14 @@
 # NovelForge Codex Handoff — Roadmap 2.1
 
+## 2026-12-21 17:52 UTC：第18章确定性清理证据修复与R21重验
+
+- `roadmap-check-book` 此前只在第18章拒绝成书记录。只读核对表明，拒绝项是一次空 provider/model 的 `deterministic_cross_chapter_cleanup`，不是文本模型步骤。正文记录、相邻章节、接受版本和 DeepSeek 审读均一致。
+- 书级校验现在只允许带精确阶段标记的确定性跨章清理，要求它紧跟成功的 DeepSeek 全文修订，回放删除区间和字符数，并验证被删全文确实出现在同一冻结 Edition 的前章正文中。provider、模型、元数据、章节坐标、删除量或来源任一不符仍会拒绝。
+- 回归结果：Roadmap、Edition、Workflow passage 和隔离修订相关测试 `119 passed, 193 subtests passed`；后端全量 `1,979 passed, 6 skipped, 122 warnings, 1,646 subtests passed`。`git diff --check`、Python语法编译、基础 Compose 与 Worker Compose 配置检查均通过。
+- 只读重验《欠款之后》R21 通过，检查输入为 `data/r8_roadmap21_auto_realism_r21_20261221/r8_book/edition.json`，文件 SHA-256=`a6a73d86e1ce1d4d45e92c6252d469e6f1eac4353757490e9c8456c378e46ddc`。结果 `ok` / `book_only`，Edition `edition_21707b94029c48bbbcc5649ac06dd792`，20章、83,061字，整书机器均分83.75，最低章分80，20章自动接受均核验通过，190组章节比较无重复，线程5/5、伏笔18/18、问题1/1均闭合，故事状态20/20。`automation.verified=true`，无技术恢复记录。真人盲读继续按负责人决定豁免。
+- 该检查通过后仍未完成 Roadmap 发布验收。`roadmap-go-no-go` 因正式清单尚不存在而拒绝。`rehearsal_20261221a` 的迁移、回滚、恢复记录仍为 `rehearsal_only=true` 且 `source_commit=null`，不可登记为正式证据。Hosted CI、Hosted Release 与最终清单仍待完成。
+- 当前仅有本地验证器、回归测试和本交接记录改动，未提交、推送、打 tag 或发布；生产数据库和小说正文未修改。正式证据须继续遵循干净来源提交绑定流程，外部发布仍需项目负责人授权。
+
 ## 1. 当前基线
 
 ```text

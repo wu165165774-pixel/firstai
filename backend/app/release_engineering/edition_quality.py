@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 from contextlib import closing
 from datetime import datetime
@@ -90,15 +91,100 @@ def _replay_book_edit(conn, run, model, unique_keys):
     BookPassages.bind(request, original, meta["target_word_count"], prior, get_run=retained).replay(run)
 
 
-def verify_steps(run: dict, model: str, *, conn=None, unique_keys=None) -> str:
+def _verify_deterministic_cross_chapter_cleanup(
+    step: dict, previous: dict, chapter_number: int, frozen_chapters: dict[int, str],
+) -> None:
+    """Replay the one providerless rewrite step emitted by the workflow."""
+    from app.workflows.chapter_workflow import ChapterWorkflow
+
+    metadata = step.get("metadata")
+    repetition = metadata.get("cross_chapter_repetition") if isinstance(metadata, dict) else None
+    if (step.get("stage") != "rewrite" or step.get("agent") != "deterministic_cross_chapter_cleanup"
+            or step.get("provider") != "" or step.get("model") != "" or step.get("success") is not True
+            or step.get("finish_reason") is not None
+            or not isinstance(metadata, dict)
+            or set(metadata) != {
+                "rewrite_mode", "source_rewrite_mode", "removed_cross_chapter_occurrences",
+                "removed_cross_chapter_non_whitespace_characters", "cross_chapter_repetition",
+            }
+            or metadata.get("rewrite_mode") != "deterministic_cross_chapter_cleanup"
+            or metadata.get("source_rewrite_mode") != "full_revision"
+            or type(metadata.get("removed_cross_chapter_occurrences")) is not int
+            or metadata["removed_cross_chapter_occurrences"] != 1
+            or type(metadata.get("removed_cross_chapter_non_whitespace_characters")) is not int
+            or not isinstance(repetition, dict)
+            or set(repetition) != {"chapter_number", "character_count", "content_start", "excerpt"}
+            or type(repetition.get("chapter_number")) is not int
+            or not 1 <= repetition["chapter_number"] < chapter_number
+            or type(repetition.get("character_count")) is not int
+            or repetition["character_count"] < ChapterWorkflow._cross_chapter_repeat_min_chars
+            or type(repetition.get("content_start")) is not int or repetition["content_start"] < 0
+            or not isinstance(repetition.get("excerpt"), str)):
+        raise RuntimeError("Unexpected deterministic cross-chapter cleanup evidence.")
+
+    if (previous.get("stage") != "rewrite" or previous.get("agent") != "rewrite"
+            or previous.get("provider") == "" or previous.get("model") == ""
+            or previous.get("success") is not True or previous.get("finish_reason") != "stop"
+            or previous.get("metadata", {}).get("llm_called") is not True
+            or previous.get("metadata", {}).get("rewrite_mode") != "full_revision"
+            or type(step.get("round_index")) is not int
+            or step["round_index"] != previous.get("round_index")
+            or type(step.get("attempt_index")) is not int
+            or step["attempt_index"] != previous.get("attempt_index")
+            or not isinstance(previous.get("content"), str)
+            or not isinstance(step.get("content"), str)):
+        raise RuntimeError("Deterministic cleanup is not bound to a completed model rewrite.")
+
+    source = ChapterWorkflow._strip_leading_meta_output(previous["content"])
+    normalized = re.sub(r"\s+", "", source)
+    start = repetition["content_start"]
+    size = repetition["character_count"]
+    raw_positions = [index for index, character in enumerate(source) if not character.isspace()]
+    if start + size > len(normalized) or start + size > len(raw_positions):
+        raise RuntimeError("Deterministic cleanup range is outside the rewritten text.")
+    repeated_text = normalized[start:start + size]
+    excerpt = repeated_text[:160]
+    if repetition["excerpt"] != excerpt:
+        raise RuntimeError("Deterministic cleanup excerpt differs from the rewritten text.")
+    source_content = frozen_chapters.get(repetition["chapter_number"])
+    if (not isinstance(source_content, str)
+            or repeated_text not in re.sub(r"\s+", "", source_content)):
+        raise RuntimeError("Deterministic cleanup excerpt is absent from the frozen prior chapter.")
+
+    raw_start = raw_positions[start]
+    raw_end = raw_positions[start + size - 1] + 1
+    before = source[:raw_start].rstrip()
+    after = source[raw_end:].lstrip()
+    separator = "\n\n" if before and after else ""
+    cleaned = before + separator + after
+    removed = max(0, character_count(source) - character_count(cleaned))
+    if (not removed or step["content"] != cleaned
+            or metadata["removed_cross_chapter_non_whitespace_characters"] != removed):
+        raise RuntimeError("Deterministic cleanup does not replay against the rewritten text.")
+
+
+def verify_steps(
+    run: dict, model: str, *, conn=None, frozen_chapters: dict[int, str] | None = None, unique_keys=None,
+) -> str:
     result = run["result"]
     steps = result["workflow_steps"]
     if not steps or not any(s["stage"] == "review" and s["success"] is True for s in steps):
         raise RuntimeError("Missing final review evidence.")
-    for step in steps:
+    for index, step in enumerate(steps):
         if (step["provider"], step["model"]) == ("deepseek", model):
             continue
         if (step["stage"], step["provider"], step["model"]) != ("draft", "workflow_checkpoint", "stored-content"):
+            if (step.get("stage") == "rewrite"
+                    and step.get("agent") == "deterministic_cross_chapter_cleanup"
+                    and step.get("provider") == "" and step.get("model") == ""):
+                chapter_number = result.get("metadata", {}).get("chapter_number")
+                if (type(chapter_number) is not int or chapter_number < 1 or index == 0
+                        or not isinstance(frozen_chapters, dict)):
+                    raise RuntimeError("Missing chapter binding for deterministic cleanup.")
+                _verify_deterministic_cross_chapter_cleanup(
+                    step, steps[index - 1], chapter_number, frozen_chapters,
+                )
+                continue
             raise RuntimeError("Unexpected text generation or review provider.")
     if PASSAGES in result.get("metadata", {}) or any(
             s.get("metadata", {}).get("rewrite_mode") == PASSAGES for s in steps):
@@ -260,7 +346,7 @@ def _only_filtered_unsupported_evidence_conflicts(result, chapter) -> bool:
     return True
 
 
-def _chapter_scores(conn, novel_conn, chapter, item, run, unique_keys, target):
+def _chapter_scores(conn, novel_conn, chapter, item, run, unique_keys, target, frozen_chapters):
     # A revision may replace any original workflow. Resolve both identifiers
     # from the verified Edition, never from the initial production attempts.
     row = conn.execute(
@@ -293,7 +379,10 @@ def _chapter_scores(conn, novel_conn, chapter, item, run, unique_keys, target):
                 or meta["book_revision_task_id"] != item["revision_task_id"]
                 or meta["book_revision_branch_id"] != item["revision_branch_id"]):
             raise ValueError("Book edit differs from its accepted chapter.")
-    source_stage = verify_steps(workflow, run["workflow"]["effective_model"], conn=conn, unique_keys=unique_keys)
+    source_stage = verify_steps(
+        workflow, run["workflow"]["effective_model"], conn=conn, frozen_chapters=frozen_chapters,
+        unique_keys=unique_keys,
+    )
     if source["workflow_type"] == "chapter_production" and (
             result.metadata.get("resumed_from_run_id")
             or any(step.provider == "workflow_checkpoint" for step in result.workflow_steps)):
@@ -545,10 +634,13 @@ def verify_machine_review(path: Path, book: BookEdition, run: dict, unique_keys,
             novel_conn.row_factory = sqlite3.Row
             novel_conn.execute("PRAGMA query_only=ON")
             novel_conn.execute("BEGIN")
+            frozen_chapters = {item.chapter_number: item.content for item in book.chapters}
             for chapter, item in zip(book.chapters, run["accepted_chapters"], strict=True):
                 number = chapter.chapter_number
                 target = book.review["chapters"][number-1]["target_word_count"]
-                vectors.append(_chapter_scores(conn, novel_conn, chapter, item, run, unique_keys, target))
+                vectors.append(_chapter_scores(
+                    conn, novel_conn, chapter, item, run, unique_keys, target, frozen_chapters,
+                ))
             # A revised book has separate replacement workflows. The original
             # orchestration cannot attest to those later acceptance decisions.
             if ("revision_origin" not in run and "book_revision" not in run and (
