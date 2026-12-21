@@ -839,8 +839,8 @@ try {
     }
     $env:NOVELFORGE_BACKEND_BASE_IMAGE = $backendImageName
     $env:NOVELFORGE_BACKEND_TEST_IMAGE = $regressionImageName
-    if ($WorkflowAttempts -lt 1 -or $WorkflowAttempts -gt 4) {
-        throw "WorkflowAttempts must be between 1 and 4"
+if ($WorkflowAttempts -lt 1 -or $WorkflowAttempts -gt 8) {
+    throw "WorkflowAttempts must be between 1 and 8"
     }
     if ($PlannerAttempts -lt 1 -or $PlannerAttempts -gt 4) {
         throw "PlannerAttempts must be between 1 and 4"
@@ -1216,7 +1216,7 @@ try {
         "7. Recognize once that the measured four-minute delay is the only fact proved by the echo; it does not independently confirm the warning. Do not replay, re-read, or compare the returned message again.",
         "8. Inspect the mentor's physical maintenance record and intact seal once, then open it. Do not inspect or test the seal a second time.",
         "9. Read the 11月10日 date once and compare it with the already recorded 11月8日 notebook entry once, without speculation, reopening the notebook, or rereading the warning.",
-        "10. Choose not to issue another inquiry and leave the warning-record discrepancy unresolved.",
+        "10. Without issuing another inquiry, return the radio selector to its marked standby position and set the opened maintenance record beneath the dry edge of the tool case. Show the selector settling and the record staying flat, then leave the warning-record discrepancy unresolved.",
         "11. The notebook already contains 11月8日 from beat 2. Write only 11月10日 immediately to its right as the final action and final prose. Do not write 11月8日 again.",
         "Do not invent another warning, transmission, confirmation source, location, or unsupported clock reading. Do not compare clocks or introduce absolute clock readings. Use only T0 and T0+4 minutes as event markers.",
         "Never describe the link as dropped before the echo arrives. Preserve the canonical character name $canonicalCharacterName exactly, use third-person limited, and use canonical location_id $locationEntityId for every scene at the beacon.",
@@ -1297,7 +1297,7 @@ try {
         "In beat 2, record the warning date 11月8日 and the fixed marker direction once in the pocket notebook, and leave that page open. Perform the readiness inspection once, show its direct result, and do not copy the inspection result into the notebook.",
         "Send exactly one clearly worded radio inquiry at T0. The existing relative elapsed-duration counter on TIDE-17's radio status line starts at T0 and shows T0+4 minutes when the verbatim echo arrives. Describe the link status in Chinese as changing from 待回 to 已回 at that same event. Do not add a wall clock, absolute time, or separate timing device, and do not issue another inquiry.",
         "The measured echo proves the four-minute delay only and does not independently confirm beacon status. State this conclusion once. The inquiry is spoken once and echoed verbatim once. Do not replay, re-read, or compare the returned message word by word, and do not repeat this conclusion in later beats. Use the Chinese link labels 待回 and 已回 in prose, never the English words pending or received.",
-        "During the one continuous wait, complete one specific safety action with a concrete physical consequence, then do not repeat or recheck it. Mention the duration counter only at T0 and once at T0+4, and do not restate pending status during the intervening safety action. Inspect the maintenance record and intact seal once, then open it. Read the record date once and compare it with the existing notebook entry once, without rereading the warning or rechecking either source. In the final beat write only 11月10日 to the right of the already written 11月8日.",
+        "During the one continuous wait, complete one specific safety action with a concrete physical consequence, then do not repeat or recheck it. Mention the duration counter only at T0 and once at T0+4, and do not restate pending status during the intervening safety action. Inspect the maintenance record and intact seal once, then open it. Read the record date once and compare it with the existing notebook entry once, without rereading the warning or rechecking either source. In beat 10, return the radio selector to its marked standby position and set the opened record beneath the dry edge of the tool case without issuing another inquiry, showing both physical results before leaving the discrepancy unresolved. In the final beat write only 11月10日 to the right of the already written 11月8日.",
         "Cover all eleven accepted scene beats in order. Develop each through its own concrete action, dialogue where useful, physical reaction, and observable consequence. Keep each beat concise and move directly to the next causal action. Reach a total near $workflowWritingAim characters through distinct consequential prose, with a hard minimum of $chapterTargetMinimum, a preferred ceiling of $chapterTargetMaximum, and an absolute maximum of $chapterHardMaximum. Do not pad or repeat.",
         "If a review correction removes material, replace it with new, grounded detail before the final action and retain at least $chapterTargetMinimum non-whitespace characters. Never satisfy the length target with a summary, repeated evidence check, duplicated explanation, or any event after the planned closing action.",
         "Use only T0 and T0+4 minutes as time references. The duration indicator is an established part of the existing radio status line, not another device or confirmation source. Do not compare clocks or add absolute readings. Do not invent a warning, transmission, location, technology, or cause for the discrepancy.",
