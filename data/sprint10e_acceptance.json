@@ -1,184 +1,123 @@
 {
   "sprint": "10E",
-  "version": "1.0.0",
-  "recorded_at": "2026-08-17T17:50:23+08:00",
-  "tests": {
-    "release_engineering": {
-      "ran": 15,
-      "passed": 15
-    },
-    "dependency_runtime_lock": {
-      "ran": 3,
-      "passed": 3
-    },
-    "schema_migrations": {
-      "ran": 10,
-      "passed": 10
-    },
-    "plugin_catalog": {
-      "ran": 9,
-      "passed": 9
-    },
-    "plugin_runtime": {
-      "ran": 12,
-      "passed": 12
-    },
-    "backend_full": {
-      "ran": 535,
-      "passed": 535,
-      "duration_seconds": 130.724
-    },
-    "frontend": {
-      "ran": 21,
-      "passed": 21
-    },
-    "powershell_drill_syntax": true,
-    "compose_base_config": true,
-    "compose_worker_overlay_config": true,
-    "git_diff_check": true,
-    "production_images_built": true,
-    "backend_runtime_matches_lock": true,
-    "worker_runtime_matches_lock": true
-  },
-  "dependency_contract": {
-    "backend_locked_packages": 34,
-    "backend_direct_packages": 11,
-    "backend_lock_sha256": "63e31675b37e1ab82accadb7a1a5ebfdc7b4cacfc33719c59be09a68ac02caae",
-    "frontend_locked_packages": 80,
-    "frontend_lock_sha256": "96624af243461505de65145f1009d63fb8bf5e80a2818d7b0fa4329b56288e82",
-    "digest_pinned_images": 4,
-    "commit_pinned_github_actions": 9
-  },
-  "compatibility": {
-    "schema_version": 1,
-    "upgrade_rc2_to_v1": "direct",
-    "rollback_v1_to_rc2": "direct",
-    "newer_schema_rollback": "restore_backup",
-    "unknown_path": "blocked"
-  },
-  "production_images": {
-    "backend": {
-      "built": true,
-      "image_sha256": "fcd06025639d2619266e96b331c61985ffe53940a2f6b58a74f6d664a74aeecc"
-    },
-    "frontend": {
-      "built": true,
-      "image_sha256": "0b62f0ccd32be029ee473a54653fce402891d8b3642189cb0b7e91ff84f462bc"
-    },
-    "worker": {
-      "built": true,
-      "image_sha256": "5348bf1f56f05a3ba33304b29e947e0596cdbd922d707aff03714c350bd1179b"
-    }
-  },
+  "version": "1.1.0",
+  "recorded_at": "2026-12-21T18:44:17.0946360Z",
+  "rehearsal_only": false,
+  "source_commit": "3c2e2f5eb183e2b8aeb94e15dd8557a7bce28b7f",
+  "source_worktree_clean": true,
+  "drill_script_sha256": "b433035ccb0083567ee0192905d9bcfd0df14e05fe3e6720614c0f7b3c260cd4",
   "product_journey": {
+    "export": {
+      "deterministic": true,
+      "files": "10",
+      "accepted_chapters": "1",
+      "manifest_sha256": "3b4ceea7fb2cc241cf723dbb0cc4ff3d52b9ae939272ec121a6ed5d3c950d20a"
+    },
+    "novel_id": "3d3ef883-becd-4491-8ceb-7abbe0c8a485",
+    "schema_migration": {
+      "result": "verified",
+      "backup_id": "10e-20261222t023526",
+      "target_version": 9
+    },
     "result": "OK",
-    "user_id": "v1-release-journey-20260817T174054",
-    "novel_id": "3ae59779-ef4e-47d5-ad9a-3232bd98acbf",
-    "canonical_entity_id": "char_ed13361c5bf547c38fce3f33a0a6f75a",
-    "canonical_location_id": "loc_001",
     "planning": {
-      "targets": 3,
-      "generations": 3,
-      "total_tokens": 9168,
-      "candidate_only": true,
-      "explicitly_accepted": true,
       "novel_plan_revision": 2,
-      "story_arc_id": "2867040f-4887-4891-b95a-aef6c6029bd5",
+      "explicitly_accepted": true,
+      "story_arc_id": "ecd69c58-d930-4594-894a-ce97a309de1b",
+      "candidate_only": true,
+      "chapter_plan_id": "bb61aae8-80a3-4bb5-80a0-f4446ca47cde",
+      "chapter_length_policy": {
+        "preferred_maximum_non_whitespace_characters": 4500,
+        "target_aim_non_whitespace_characters": 3600,
+        "drafting_aim_non_whitespace_characters": 3900,
+        "absolute_maximum_non_whitespace_characters": 8000,
+        "minimum_non_whitespace_characters": 3300
+      },
       "story_arc_revision": 1,
-      "chapter_plan_id": "d549e90c-fc22-4f88-8214-278d935f5cba",
+      "targets": 3,
+      "generations": 4,
+      "chapter_plan_target_word_count": 3600,
       "chapter_plan_revision": 1
     },
-    "workflow": {
-      "run_id": "0868a351-ea78-4092-a008-1f2aa2044e1e",
-      "attempts": 2,
-      "successful_attempt": 2,
-      "idempotent": true,
-      "execution_status": "succeeded",
-      "workflow_status": "completed",
-      "quality_gate_passed": true
+    "user_id": "v1-release-journey-20261222T023526",
+    "runtime": {
+      "worker_text_model": "deepseek-flash",
+      "text_provider": "deepseek",
+      "ollama_status": 200,
+      "retrieval_embedding_volume_reused": true,
+      "restart_durable": true,
+      "text_model": "deepseek-flash",
+      "backend_status": 200,
+      "retrieval_embedding_model": "qwen3-embedding:0.6b",
+      "retrieval_embedding_manifest_sha256": "ac6da0dfba84a81fdbfbaf330198c33cd77c4cdfc53e8bc50eb581914a15621d",
+      "worker_running": true,
+      "user_scope_isolated": true,
+      "frontend_status": 200
     },
     "manuscript": {
-      "chapter_id": "cd179d75-595c-4563-aa92-c85e1dd68c0a",
-      "revision": 1,
-      "explicitly_accepted": true
+      "chapter_id": "49a5dd12-2715-41d2-a932-625315b73e70",
+      "explicitly_accepted": true,
+      "revision": 12
+    },
+    "workflow": {
+      "unresolved_issue_ids": [],
+      "attempts": 1,
+      "workflow_status": "completed",
+      "terminal_action_verified": true,
+      "execution_status": "succeeded",
+      "run_id": "14a3327a-e17e-4693-8a85-6456e3fd2cd6",
+      "quality_gate_passed": true,
+      "minimum_overall_score": 80,
+      "review_approved": true,
+      "minimum_dimension_score": 70,
+      "idempotent": true,
+      "successful_attempt": 1,
+      "quality_scores": {
+        "continuity": 92.0,
+        "character_consistency": 90.0,
+        "world_consistency": 94.0,
+        "plot_logic": 90.0,
+        "prose_quality": 84.0,
+        "pacing": 86.0,
+        "overall": 88.0
+      },
+      "final_non_whitespace_characters": 3594
     },
     "fact_projection": {
+      "failed": 0,
       "status": "completed",
-      "total": 2,
-      "completed": 2,
-      "failed": 0
-    },
-    "export": {
-      "files": 10,
-      "accepted_chapters": 1,
-      "manifest_sha256": "f98d40b92f7b98868f3fa905543ba83ee92e83490042ac8544eae423c72f3e19",
-      "deterministic": true
-    },
-    "runtime": {
-      "backend_status": 200,
-      "frontend_status": 200,
-      "ollama_status": 200,
-      "worker_running": true,
-      "restart_durable": true,
-      "user_scope_isolated": true
+      "total": 1,
+      "completed": 1
     },
     "checks": {
-      "project_created": true,
-      "story_bible_aligned": true,
-      "planner_candidate_only": true,
-      "planning_explicitly_accepted": true,
+      "export_deterministic": true,
+      "user_scope_isolated": true,
+      "chapter_terminal_action_verified": true,
       "workflow_idempotent": true,
+      "planning_explicitly_accepted": true,
+      "restart_durable": true,
       "workflow_quality_gate_passed": true,
       "manuscript_explicitly_accepted": true,
       "fact_projection_completed": true,
-      "export_deterministic": true,
-      "restart_durable": true,
-      "user_scope_isolated": true
+      "story_bible_aligned": true,
+      "planner_candidate_only": true,
+      "project_created": true,
+      "worker_deepseek_configured": true
     }
   },
   "automation": {
-    "hosted_ci_executed": true,
-    "hosted_release_executed": true,
-    "local_equivalent_gates_passed": true,
-    "hosted_ci_run_id": 32040818117,
-    "hosted_ci_commit": "f8e49e483d8015d8296dc9358c43ee4588da2516",
-    "hosted_release_run_id": 32043329937,
-    "hosted_release_workflow_commit": "37c5d913794481a69bff1d421bf24c842a881ebe",
-    "hosted_release_tag_commit": "f8e49e483d8015d8296dc9358c43ee4588da2516",
-    "hosted_release_published_at": "2026-08-17T15:48:32Z",
-    "hosted_release_url": "https://github.com/wu165165774-pixel/firstai/releases/tag/v1.0.0",
-    "hosted_source_sha256": "3ba9f05504e4f4ef0939d3bcf64634a9e2050d949647674a6a7b62e1ac2dc575",
-    "hosted_assets": [
-      {
-        "name": "novelforge-v1.0.0-images.tar.gz",
-        "bytes": 120356349
-      },
-      {
-        "name": "novelforge-v1.0.0-source.zip",
-        "bytes": 539815
-      },
-      {
-        "name": "SHA256SUMS",
-        "bytes": 193
-      }
-    ]
+    "hosted_release_executed": false,
+    "hosted_ci_executed": false,
+    "local_equivalent_gates_passed": true
   },
-  "release_decision": {
-    "local": "go",
-    "distribution": "go"
-  },
-  "release_artifact": {
-    "local_drill_passed": true,
-    "file_count": 266,
-    "sha256": "bab6f6278927c0fdddc9f587956c12d1dd2d46f304902d1b7e432315eeedd562",
-    "independent_verify_passed": true,
-    "repeat_archive_bytes_identical": true,
-    "raw_acceptance_included": false,
-    "readiness_summary_included": true
+  "production_data": {
+    "novels_db_sha256_after": "d3f126ae44e9c0015d3d15625b8455e2effeb67460841bbb3adb3bcc7effa148",
+    "novels_db_sha256_before": "d3f126ae44e9c0015d3d15625b8455e2effeb67460841bbb3adb3bcc7effa148",
+    "modified": false
   },
   "secrets_recorded": false,
   "provider_endpoints_recorded": false,
   "business_content_recorded": false,
-  "production_data_modified": true,
+  "production_data_modified": false,
   "result": "PASS"
 }
