@@ -349,7 +349,7 @@ class ChapterWorkflowRequest(BaseModel):
         ge=1,
     )
 
-    provider: str = "qwen_local"
+    provider: str = "deepseek"
 
     model: str | None = None
 
@@ -465,7 +465,7 @@ class ChapterWorkflowRequest(BaseModel):
     )
 
     review_max_tokens: int = Field(
-        default=1200,
+        default=3600,
         gt=0,
     )
 

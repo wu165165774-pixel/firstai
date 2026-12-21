@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-
+from collections.abc import Iterable
+from datetime import datetime
 from typing import Any
 
 from app.consistency.schemas import ConsistencyFactCandidate
 from app.manuscripts.storage import ManuscriptStorage
+from app.novels.schemas import ChapterPlan, EntityResolveRequest
 from app.novels.service import NovelProjectService
 from app.novels.storage import (
     NovelProjectNotFoundError,
@@ -21,6 +23,7 @@ from .schemas import (
     KnowledgeStateDelta,
     NarrativeQuestionStateDelta,
     NarrativeThreadStateDelta,
+    NovelStateSnapshot,
     ProposedStateEvidence,
     RelationshipMetricChange,
     RelationshipStateDelta,
@@ -30,8 +33,12 @@ from .schemas import (
     PlannedNarrativeThread,
     StoryStateObligationIssue,
     StoryStateObligationReport,
+    StoryStateContinuationRequest,
     StoryStatePlan,
     StoryStatePlanRecord,
+    StoryStateScheduleRepairPreviewRequest,
+    StoryStateScheduleRepairPreviewResult,
+    StoryStateScheduleRepairRequest,
     StoryStateProjectionResult,
     StoryStateProjectionJob,
     StoryStateSource,
@@ -62,6 +69,34 @@ def _stable_id(prefix: str, value: object) -> str:
 
 class StoryStateNoChangeError(StoryStateConflictError):
     pass
+
+
+def late_book_foreshadow_policy(
+    *,
+    chapter_number: int,
+    total_chapters: int | None,
+) -> dict[str, int | bool | None]:
+    """Return the deterministic no-new-foreshadowing book phase."""
+
+    if not total_chapters or total_chapters < 1:
+        return {
+            "enabled": False,
+            "total_chapters": total_chapters,
+            "cutoff_chapter": None,
+            "current_chapter": chapter_number,
+            "is_late_book": False,
+            "new_foreshadow_allowed": True,
+        }
+    cutoff = (total_chapters * 9 + 9) // 10
+    is_late_book = chapter_number > cutoff
+    return {
+        "enabled": True,
+        "total_chapters": total_chapters,
+        "cutoff_chapter": cutoff,
+        "current_chapter": chapter_number,
+        "is_late_book": is_late_book,
+        "new_foreshadow_allowed": not is_late_book,
+    }
 
 
 class StoryStateService:
@@ -125,6 +160,26 @@ class StoryStateService:
             raise StoryStateConflictError(
                 f"Story State {role} entity is unresolved: {entity_id}"
             ) from exc
+
+    def _assert_entity_type(
+        self,
+        novel_id: str,
+        entity_id: str,
+        *,
+        expected_type: str,
+        role: str,
+    ) -> None:
+        try:
+            entity = self.novel_service.get_entity(novel_id, entity_id)
+        except NovelProjectNotFoundError as exc:
+            raise StoryStateConflictError(
+                f"Story State {role} entity is unresolved: {entity_id}"
+            ) from exc
+        if entity.entity_type != expected_type:
+            raise StoryStateConflictError(
+                f"Story State {role} must resolve to a {expected_type} entity: "
+                f"{entity_id}"
+            )
 
     @staticmethod
     def _object_value(fact: ConsistencyFactCandidate) -> str:
@@ -266,6 +321,42 @@ class StoryStateService:
                 f"allowed={start}-{end}, after={after}."
             )
 
+    def _planned_total_chapters(self, novel_id: str) -> int | None:
+        """Resolve the agreed book length, never the accepted count."""
+        return self.novel_service.planned_chapter_count(novel_id)
+
+    def _assert_late_book_foreshadow_policy(
+        self,
+        novel_id: str,
+        *,
+        chapter_number: int,
+        foreshadow_id: str,
+        before: str,
+        after: str,
+    ) -> None:
+        policy = late_book_foreshadow_policy(
+            chapter_number=chapter_number,
+            total_chapters=self._planned_total_chapters(novel_id),
+        )
+        if not policy["is_late_book"] or before != "planned":
+            return
+        # A direct seed and the validator's implicit seed are equivalent:
+        # both introduce a previously unseeded promise in the closed phase.
+        if after in {
+            "seeded",
+            "reinforced",
+            "misdirected",
+            "partially_revealed",
+        }:
+            raise StoryStateConflictError(
+                "late_book_new_foreshadow_forbidden: "
+                f"chapter={chapter_number}, "
+                f"total_chapters={policy['total_chapters']}, "
+                f"cutoff_chapter={policy['cutoff_chapter']}, "
+                f"foreshadow_id={foreshadow_id}, "
+                f"transition={before}->{after}"
+            )
+
     def _proposal_changes(
         self,
         novel_id: str,
@@ -274,12 +365,60 @@ class StoryStateService:
         chapter_number: int,
         snapshot: Any,
         proposal: Any,
+        candidate_facts: list[ConsistencyFactCandidate] | None = None,
     ) -> dict[str, list[Any]]:
         character_changes: list[CharacterStateDelta] = []
         relationship_changes: list[RelationshipStateDelta] = []
+        world_changes: list[WorldStateDelta] = []
         foreshadow_changes: list[ForeshadowStateDelta] = []
         question_changes: list[NarrativeQuestionStateDelta] = []
         thread_changes: list[NarrativeThreadStateDelta] = []
+
+        candidate_fact_coordinates: set[str] = set()
+        for fact in candidate_facts or []:
+            if fact.knowledge_scope != "WORLD_TRUTH" or not fact.subject_entity_id:
+                continue
+            state_type, key, _ = self._world_coordinate(fact)
+            candidate_fact_coordinates.add(
+                f"{state_type}:{fact.subject_entity_id}:{key}"
+            )
+
+        for item in proposal.world_changes:
+            self._assert_entity(
+                novel_id,
+                item.subject_entity_id,
+                role="world state subject",
+            )
+            if item.state_type == "location":
+                self._assert_entity_type(
+                    novel_id,
+                    item.after,
+                    expected_type="location",
+                    role="world state location",
+                )
+            coordinate = (
+                f"{item.state_type}:{item.subject_entity_id}:{item.key}"
+            )
+            if coordinate in candidate_fact_coordinates:
+                raise StoryStateConflictError(
+                    "World State proposal conflicts with a candidate fact "
+                    f"coordinate: {coordinate}"
+                )
+            current = snapshot.world_states.get(coordinate)
+            before = str(current.get("value", "")) if current else ""
+            if before == item.after:
+                continue
+            world_changes.append(
+                WorldStateDelta(
+                    state_type=item.state_type,
+                    subject_entity_id=item.subject_entity_id,
+                    key=item.key,
+                    before=before,
+                    after=item.after,
+                    perspective="WORLD_TRUTH",
+                    evidence=self._proposal_evidence(content, item.evidence),
+                )
+            )
 
         for group in proposal.character_changes:
             self._assert_entity(
@@ -445,6 +584,17 @@ class StoryStateService:
                     "Foreshadow transition is not authorized by the current "
                     f"Story State plan: {item.foreshadow_id}"
                 )
+            before = snapshot.foreshadow_states.get(
+                item.foreshadow_id,
+                "planned",
+            )
+            self._assert_late_book_foreshadow_policy(
+                novel_id,
+                chapter_number=chapter_number,
+                foreshadow_id=item.foreshadow_id,
+                before=before,
+                after=item.after,
+            )
             self._assert_registry_window(
                 registry_type="foreshadow",
                 registry_id=item.foreshadow_id,
@@ -452,15 +602,31 @@ class StoryStateService:
                 chapter_number=chapter_number,
                 planned=planned,
             )
+            evidence = self._proposal_evidence(content, item.evidence)
+            # Review models occasionally collapse the setup and first
+            # reinforcement into one proposal. Preserve the strict state
+            # machine by materializing the missing planned -> seeded step;
+            # both transitions use the same exact accepted-prose evidence.
+            if before == "planned" and item.after in {
+                "reinforced",
+                "misdirected",
+                "partially_revealed",
+            }:
+                foreshadow_changes.append(
+                    ForeshadowStateDelta(
+                        foreshadow_id=item.foreshadow_id,
+                        before="planned",
+                        after="seeded",
+                        evidence=evidence,
+                    )
+                )
+                before = "seeded"
             foreshadow_changes.append(
                 ForeshadowStateDelta(
                     foreshadow_id=item.foreshadow_id,
-                    before=snapshot.foreshadow_states.get(
-                        item.foreshadow_id,
-                        "planned",
-                    ),
+                    before=before,
                     after=item.after,
-                    evidence=self._proposal_evidence(content, item.evidence),
+                    evidence=evidence,
                 )
             )
 
@@ -478,16 +644,33 @@ class StoryStateService:
                 chapter_number=chapter_number,
                 planned=planned,
             )
+            before = snapshot.question_states.get(
+                item.question_id,
+                "planned",
+            )
+            evidence = self._proposal_evidence(content, item.evidence)
+            if before == "planned" and item.after in {
+                "progressed",
+                "partially_answered",
+                "resolved",
+            }:
+                question_changes.append(
+                    NarrativeQuestionStateDelta(
+                        question_id=item.question_id,
+                        before="planned",
+                        after="open",
+                        partial_answer="",
+                        evidence=evidence,
+                    )
+                )
+                before = "open"
             question_changes.append(
                 NarrativeQuestionStateDelta(
                     question_id=item.question_id,
-                    before=snapshot.question_states.get(
-                        item.question_id,
-                        "planned",
-                    ),
+                    before=before,
                     after=item.after,
                     partial_answer=item.partial_answer,
-                    evidence=self._proposal_evidence(content, item.evidence),
+                    evidence=evidence,
                 )
             )
 
@@ -505,26 +688,96 @@ class StoryStateService:
                 chapter_number=chapter_number,
                 planned=planned,
             )
+            before = snapshot.thread_states.get(
+                item.thread_id,
+                "planned",
+            )
+            evidence = self._proposal_evidence(content, item.evidence)
+            if before == "planned" and item.after in {
+                "advanced",
+                "resolved",
+            }:
+                thread_changes.append(
+                    NarrativeThreadStateDelta(
+                        thread_id=item.thread_id,
+                        before="planned",
+                        after="introduced",
+                        progress_summary=item.progress_summary,
+                        evidence=evidence,
+                    )
+                )
+                before = "introduced"
             thread_changes.append(
                 NarrativeThreadStateDelta(
                     thread_id=item.thread_id,
-                    before=snapshot.thread_states.get(
-                        item.thread_id,
-                        "planned",
-                    ),
+                    before=before,
                     after=item.after,
                     progress_summary=item.progress_summary,
-                    evidence=self._proposal_evidence(content, item.evidence),
+                    evidence=evidence,
                 )
             )
 
         return {
             "character_changes": character_changes,
             "relationship_changes": relationship_changes,
+            "world_changes": world_changes,
             "foreshadow_changes": foreshadow_changes,
             "question_changes": question_changes,
             "thread_changes": thread_changes,
         }
+
+    def validate_proposal(
+        self,
+        novel_id: str,
+        *,
+        content: str,
+        chapter_number: int,
+        proposal: Any,
+        candidate_facts: list[ConsistencyFactCandidate] | None = None,
+    ) -> None:
+        """Validate an optional proposal without writing Story State.
+
+        Manuscript acceptance and isolated evidence runners need the same
+        fail-closed checks as projection. Keeping this read-only entry point
+        avoids accepting a candidate whose registry transition can only fail
+        after the accepted revision has already been recorded.
+        """
+
+        if proposal is None:
+            return
+        snapshot = self.storage.build_snapshot_before(
+            novel_id,
+            chapter_number,
+        )
+        self._proposal_changes(
+            novel_id,
+            content=content,
+            chapter_number=chapter_number,
+            snapshot=snapshot,
+            proposal=proposal,
+            candidate_facts=candidate_facts,
+        )
+
+    def _bind_accepted_relationship(
+        self, novel_id: str, fact: ConsistencyFactCandidate, created_at: str,
+    ) -> ConsistencyFactCandidate:
+        """Recover a missing ID only from an unchanged, pre-existing canonical character."""
+        if fact.fact_type != "relationship" or fact.object_entity_id or not fact.object_name:
+            return fact
+        resolution = self.novel_service.resolve_entity(novel_id, EntityResolveRequest(name=fact.object_name))
+        entity = resolution.entity
+        if (resolution.status != "resolved" or resolution.match_strategy != "exact_canonical"
+                or not entity or entity.entity_type != "character" or entity.novel_id != novel_id
+                or entity.canonical_name != fact.object_name):
+            return fact
+        try:
+            created, updated, recorded = (datetime.fromisoformat(ts)
+                                          for ts in (entity.created_at, entity.updated_at, created_at))
+            if not all(ts.tzinfo for ts in (created, updated, recorded)) or not created <= updated <= recorded:
+                return fact
+        except (TypeError, ValueError):
+            return fact
+        return fact.model_copy(update={"object_entity_id": entity.entity_id})
 
     def project_accepted_facts(
         self,
@@ -546,7 +799,10 @@ class StoryStateService:
             novel_id,
             manuscript_chapter_id,
         ).chapter
-        facts = revision.candidate_facts
+        # Leave the immutable accepted revision intact. Use the same resolved
+        # coordinates for changes, proposal collisions and the deterministic ID.
+        facts = [self._bind_accepted_relationship(novel_id, fact, revision.created_at)
+                 for fact in revision.candidate_facts]
         proposal = revision.story_state_proposal
         if not facts and proposal is None:
             raise StoryStateConflictError(
@@ -591,11 +847,19 @@ class StoryStateService:
                         "resolved object_entity_id: "
                         f"{fact.fact_id or fact.fact_type}"
                     )
-                self._assert_entity(
-                    novel_id,
-                    fact.object_entity_id,
-                    role="object",
-                )
+                if fact.fact_type == "location":
+                    self._assert_entity_type(
+                        novel_id,
+                        fact.object_entity_id,
+                        expected_type="location",
+                        role="fact location",
+                    )
+                else:
+                    self._assert_entity(
+                        novel_id,
+                        fact.object_entity_id,
+                        role="object",
+                    )
             elif fact.object_entity_id:
                 self._assert_entity(
                     novel_id,
@@ -681,6 +945,7 @@ class StoryStateService:
                     chapter_number=chapter.chapter_number,
                     snapshot=snapshot,
                     proposal=proposal,
+                    candidate_facts=facts,
                 )
             except ValueError as exc:
                 raise StoryStateConflictError(
@@ -705,6 +970,7 @@ class StoryStateService:
         proposal_payload = (
             proposal.model_dump(mode="json") if proposal is not None else None
         )
+        world_changes.extend(proposal_changes.pop("world_changes", []))
         delta = ChapterStateDelta(
             delta_id=_stable_id(
                 "state_delta",
@@ -855,7 +1121,50 @@ class StoryStateService:
         if existing is not None:
             return existing
 
+        def planned_chapters():
+            offset = 0
+            while True:
+                chapters = self.novel_service.list_chapter_plans(
+                    novel_id, limit=500, offset=offset,
+                )
+                yield from chapters
+                if len(chapters) < 500:
+                    break
+                offset += len(chapters)
+
+        plan = self.derive_blueprint_plan(
+            novel_id, run_id=run_id, compilation_revision=compilation_revision,
+            plan_revision=self.storage.next_plan_revision(novel_id),
+            director=director, chapters=planned_chapters(),
+        )
+        return self.storage.save_plan(plan)
+
+    @staticmethod
+    def derive_blueprint_plan(
+        novel_id: str, *, run_id: str, compilation_revision: int, plan_revision: int,
+        director: Any, chapters: Iterable[ChapterPlan],
+    ) -> StoryStatePlan:
+        """Derive identical promises from live plans and frozen review inputs."""
         book_end = int(director.climax_chapter_end)
+        # Only structured POV and scene coordinates establish first appearances.
+        character_open_chapters: dict[str, int] = {}
+        if director.character_arc_milestones:
+            for chapter in chapters:
+                if chapter.chapter_number > book_end:
+                    continue
+                if chapter.is_stale:
+                    raise StoryStateConflictError(
+                        "Character scheduling requires fresh Chapter Plans."
+                    )
+                participants = [chapter.pov_character_id]
+                for beat in chapter.scene_beats:
+                    participants.extend(beat.character_ids)
+                for identifier in participants:
+                    if identifier:
+                        character_open_chapters[identifier] = min(
+                            chapter.chapter_number,
+                            character_open_chapters.get(identifier, chapter.chapter_number),
+                        )
         threads = [
             PlannedNarrativeThread(
                 thread_id="THREAD-MAINLINE",
@@ -870,6 +1179,7 @@ class StoryStateService:
                 importance=1.0,
             )
         ]
+        character_threads: dict[str, PlannedNarrativeThread] = {}
         for milestone in director.character_arc_milestones:
             objective = "；".join(
                 value
@@ -880,16 +1190,25 @@ class StoryStateService:
                 )
                 if value
             ) or f"完成人物 {milestone.character_name or milestone.character_id} 的弧光"
-            threads.append(
-                PlannedNarrativeThread(
-                    thread_id=f"THREAD-CHAR-{milestone.character_id}",
+            character_id = str(milestone.character_id)
+            thread_id = f"THREAD-CHAR-{character_id}"
+            existing = character_threads.get(character_id)
+            if existing is None:
+                open_chapter = character_open_chapters.get(character_id)
+                if open_chapter is None:
+                    raise StoryStateConflictError(
+                        "Character has no structured appearance in accepted "
+                        f"Chapter Plans: {character_id}"
+                    )
+                character_threads[character_id] = PlannedNarrativeThread(
+                    thread_id=thread_id,
                     thread_type="character_goal",
                     title=(
                         f"人物弧："
-                        f"{milestone.character_name or milestone.character_id}"
+                        f"{milestone.character_name or character_id}"
                     ),
                     objective=objective,
-                    open_chapter=1,
+                    open_chapter=open_chapter,
                     resolution_chapter_start=int(
                         milestone.resolution_chapter_start
                     ),
@@ -897,9 +1216,33 @@ class StoryStateService:
                         milestone.resolution_chapter_end
                     ),
                     importance=0.9,
-                    entity_ids=[milestone.character_id],
+                    entity_ids=[character_id],
                 )
+                continue
+
+            objectives = [
+                item
+                for item in existing.objective.split("；")
+                if item
+            ]
+            for item in objective.split("；"):
+                if item and item not in objectives:
+                    objectives.append(item)
+            character_threads[character_id] = existing.model_copy(
+                update={
+                    "objective": "；".join(objectives),
+                    "resolution_chapter_start": min(
+                        existing.resolution_chapter_start,
+                        int(milestone.resolution_chapter_start),
+                    ),
+                    "resolution_chapter_end": max(
+                        existing.resolution_chapter_end,
+                        int(milestone.resolution_chapter_end),
+                    ),
+                    "importance": max(existing.importance, 0.9),
+                }
             )
+        threads.extend(character_threads.values())
         questions = [
             PlannedNarrativeQuestion(
                 question_id=item.question_id,
@@ -933,9 +1276,9 @@ class StoryStateService:
             )
             for item in director.foreshadow_windows
         ]
-        plan = StoryStatePlan(
+        return StoryStatePlan(
             novel_id=novel_id,
-            plan_revision=self.storage.next_plan_revision(novel_id),
+            plan_revision=plan_revision,
             source=StoryStateSource(
                 source_type="full_book_blueprint",
                 source_id=run_id,
@@ -945,6 +1288,130 @@ class StoryStateService:
             foreshadows=foreshadows,
             questions=questions,
         )
+
+    def preview_character_schedule_repair(
+        self, novel_id: str, request: StoryStateScheduleRepairPreviewRequest,
+    ) -> StoryStateScheduleRepairPreviewResult:
+        candidate = self.storage.preview_character_schedule_repair(novel_id, request)
+        return StoryStateScheduleRepairPreviewResult(
+            candidate=candidate, source_digest=candidate.source.chapter_source_digest,
+        )
+
+    def repair_character_schedule(
+        self, novel_id: str, request: StoryStateScheduleRepairRequest,
+    ) -> StoryStatePlanRecord:
+        if request.confirm is not True:
+            raise StoryStateConflictError("Schedule repair requires explicit confirmation.")
+        candidate = self.storage.preview_character_schedule_repair(novel_id, request, allow_replay=True)
+        if candidate.source.chapter_source_digest != request.expected_source_digest:
+            raise StoryStateConflictError("Schedule repair Chapter Plan source digest mismatch.")
+        return self.storage.save_plan(candidate)
+
+    def persist_continuation_plan(
+        self,
+        novel_id: str,
+        request: StoryStateContinuationRequest,
+    ) -> StoryStatePlanRecord:
+        """Version the open obligations against a fresh accepted Story Arc.
+
+        This changes planned windows only. It never changes occurred status or
+        treats the planned payoff as evidence that the story has resolved it.
+        """
+        current = self.storage.get_current_plan(novel_id)
+        if current.plan.plan_revision != request.expected_plan_revision:
+            raise StoryStateConflictError(
+                "StoryStatePlan revision conflict: "
+                f"expected={request.expected_plan_revision}, "
+                f"actual={current.plan.plan_revision}."
+            )
+        arc = self.novel_service.get_story_arc(novel_id, request.arc_id)
+        if arc.is_stale:
+            raise StoryStateConflictError(
+                "Continuation planning requires a fresh Story Arc."
+            )
+        if arc.target_chapter_start is None or arc.target_chapter_end is None:
+            raise StoryStateConflictError(
+                "Continuation Story Arc must declare chapter coordinates."
+            )
+        if (
+            request.payoff_chapter_start < arc.target_chapter_start
+            or request.payoff_chapter_end > arc.target_chapter_end
+        ):
+            raise StoryStateConflictError(
+                "Continuation payoff window must fit within its Story Arc."
+            )
+
+        try:
+            snapshot = self.storage.get_current_snapshot(novel_id)
+        except StoryStateNotFoundError:
+            snapshot = None
+        if snapshot and request.payoff_chapter_start <= snapshot.through_chapter:
+            raise StoryStateConflictError(
+                "Continuation payoff window must follow accepted occurred chapters."
+            )
+        foreshadow_states = snapshot.foreshadow_states if snapshot else {}
+        question_states = snapshot.question_states if snapshot else {}
+        thread_states = snapshot.thread_states if snapshot else {}
+
+        foreshadows = []
+        for item in current.plan.foreshadows:
+            state = foreshadow_states.get(item.foreshadow_id, "planned")
+            if (
+                state not in {"paid_off", "abandoned"}
+                and item.latest_payoff_chapter < request.payoff_chapter_end
+                and item.setup_chapter_end < request.payoff_chapter_start
+            ):
+                item = item.model_copy(update={
+                    "earliest_payoff_chapter": max(
+                        item.earliest_payoff_chapter, request.payoff_chapter_start,
+                    ),
+                    "latest_payoff_chapter": request.payoff_chapter_end,
+                })
+            foreshadows.append(item)
+
+        questions = []
+        for item in current.plan.questions:
+            state = question_states.get(item.question_id, "planned")
+            if (
+                state not in {"resolved", "abandoned"}
+                and item.resolution_chapter_end < request.payoff_chapter_end
+            ):
+                item = item.model_copy(update={
+                    "resolution_chapter_start": max(
+                        item.resolution_chapter_start,
+                        request.payoff_chapter_start,
+                    ),
+                    "resolution_chapter_end": request.payoff_chapter_end,
+                })
+            questions.append(item)
+
+        threads = []
+        for item in current.plan.threads:
+            state = thread_states.get(item.thread_id, "planned")
+            if (
+                state not in {"resolved", "abandoned"}
+                and item.resolution_chapter_end < request.payoff_chapter_end
+            ):
+                item = item.model_copy(update={
+                    "resolution_chapter_start": max(
+                        item.resolution_chapter_start,
+                        request.payoff_chapter_start,
+                    ),
+                    "resolution_chapter_end": request.payoff_chapter_end,
+                })
+            threads.append(item)
+
+        plan = current.plan.model_copy(update={
+            "plan_revision": current.plan.plan_revision + 1,
+            "source": StoryStateSource(
+                source_type="story_arc",
+                source_id=arc.arc_id,
+                source_revision=arc.revision,
+            ),
+            "threads": threads,
+            "foreshadows": foreshadows,
+            "questions": questions,
+        })
         return self.storage.save_plan(plan)
 
     def get_current_plan(self, novel_id: str) -> StoryStatePlanRecord:
@@ -955,18 +1422,49 @@ class StoryStateService:
         novel_id: str,
         *,
         as_of_chapter: int,
+        prior_snapshot: NovelStateSnapshot | None = None,
     ) -> StoryStateObligationReport:
         record = self.storage.get_current_plan(novel_id)
-        try:
-            snapshot = self.storage.get_current_snapshot(novel_id)
-        except StoryStateNotFoundError:
-            snapshot = None
+        persisted_snapshot_revision = None
+        if prior_snapshot is not None:
+            # During generation the current chapter must earn its transitions
+            # again, even when an older version has already been accepted.
+            if prior_snapshot.novel_id != novel_id or prior_snapshot.through_chapter >= as_of_chapter:
+                raise StoryStateConflictError("Obligations require a snapshot before this chapter.")
+            snapshot = prior_snapshot
+        else:
+            try:
+                snapshot = self.storage.get_current_snapshot(novel_id)
+            except StoryStateNotFoundError:
+                snapshot = None
+            if snapshot and snapshot.through_chapter > as_of_chapter:
+                snapshot = self.storage.build_snapshot_before(novel_id, as_of_chapter + 1)
+            elif snapshot is not None:
+                persisted_snapshot_revision = snapshot.snapshot_revision
+        return self.evaluate_obligations(
+            record.plan, snapshot, as_of_chapter=as_of_chapter,
+            persisted_snapshot_revision=persisted_snapshot_revision,
+        )
+
+    @staticmethod
+    def evaluate_obligations(
+        plan: StoryStatePlan,
+        snapshot: NovelStateSnapshot | None,
+        *,
+        as_of_chapter: int,
+        persisted_snapshot_revision: int | None,
+    ) -> StoryStateObligationReport:
+        """Use the same deadline rules for live chapters and frozen historical Editions."""
+        if snapshot is not None and (
+            snapshot.novel_id != plan.novel_id or snapshot.through_chapter > as_of_chapter
+        ):
+            raise StoryStateConflictError("Story State snapshot is outside the requested book or horizon.")
         thread_states = snapshot.thread_states if snapshot else {}
         foreshadow_states = snapshot.foreshadow_states if snapshot else {}
         question_states = snapshot.question_states if snapshot else {}
         issues: list[StoryStateObligationIssue] = []
 
-        for item in record.plan.threads:
+        for item in plan.threads:
             state = thread_states.get(item.thread_id, "planned")
             if state in {"resolved", "abandoned"}:
                 continue
@@ -994,8 +1492,35 @@ class StoryStateService:
                         detail="叙事线程尚未按计划引入。",
                     )
                 )
+            # A thread may open on its final legal chapter. In that case
+            # the stronger resolution deadline must not be masked by entry.
+            elif (as_of_chapter == item.open_chapter and state == "planned"
+                  and as_of_chapter < item.resolution_chapter_end):
+                issues.append(
+                    StoryStateObligationIssue(
+                        issue_type="thread_introduction_due",
+                        registry_id=item.thread_id,
+                        status=state,
+                        due_chapter_start=item.open_chapter,
+                        due_chapter_end=item.open_chapter,
+                        importance=item.importance,
+                        detail="叙事线程进入计划引入章节，需从本章正文提取引入证据。",
+                    )
+                )
+            elif as_of_chapter >= item.resolution_chapter_start:
+                issues.append(
+                    StoryStateObligationIssue(
+                        issue_type="thread_resolution_due",
+                        registry_id=item.thread_id,
+                        status=state,
+                        due_chapter_start=item.resolution_chapter_start,
+                        due_chapter_end=item.resolution_chapter_end,
+                        importance=item.importance,
+                        detail="叙事线程进入计划收束窗口。",
+                    )
+                )
 
-        for item in record.plan.foreshadows:
+        for item in plan.foreshadows:
             state = foreshadow_states.get(item.foreshadow_id, "planned")
             if state in {"paid_off", "abandoned"}:
                 continue
@@ -1017,6 +1542,11 @@ class StoryStateService:
                 start = item.setup_chapter_start
                 end = item.setup_chapter_end
                 detail = "伏笔尚未在计划铺设窗口内落地。"
+            elif as_of_chapter >= item.setup_chapter_start and state == "planned":
+                issue_type = "foreshadow_setup_due"
+                start = item.setup_chapter_start
+                end = item.setup_chapter_end
+                detail = "伏笔进入计划铺设窗口，需从本章正文提取铺设证据。"
             else:
                 continue
             issues.append(
@@ -1031,7 +1561,7 @@ class StoryStateService:
                 )
             )
 
-        for item in record.plan.questions:
+        for item in plan.questions:
             state = question_states.get(item.question_id, "planned")
             if state in {"resolved", "abandoned"}:
                 continue
@@ -1050,6 +1580,11 @@ class StoryStateService:
                 start = item.open_chapter
                 end = item.open_chapter
                 detail = "叙事问题尚未按计划向读者打开。"
+            elif as_of_chapter == item.open_chapter and state == "planned":
+                issue_type = "question_open_due"
+                start = item.open_chapter
+                end = item.open_chapter
+                detail = "叙事问题进入计划打开章节，需从本章正文提取问题证据。"
             else:
                 continue
             issues.append(
@@ -1072,12 +1607,10 @@ class StoryStateService:
             )
         )
         return StoryStateObligationReport(
-            novel_id=novel_id,
-            plan_revision=record.plan.plan_revision,
+            novel_id=plan.novel_id,
+            plan_revision=plan.plan_revision,
             as_of_chapter=as_of_chapter,
-            snapshot_revision=(
-                snapshot.snapshot_revision if snapshot else None
-            ),
+            snapshot_revision=persisted_snapshot_revision,
             through_chapter=snapshot.through_chapter if snapshot else 0,
             overdue_count=sum(
                 "overdue" in issue.issue_type for issue in issues

@@ -1,0 +1,39 @@
+services:
+  book-revision-drill:
+    profiles:
+      - book-revision-drill
+    build:
+      context: ./backend
+    image: novelforge-book-revision-drill:local
+    working_dir: /app
+    network_mode: none
+    read_only: true
+    entrypoint:
+      - python
+      - -m
+      - tests.book_revision_multi_container_probe
+    environment:
+      NOVELFORGE_BOOK_REVISION_DRILL: "true"
+      NOVELFORGE_BOOK_REVISION_DRILL_ROOT: /app/drill-data
+      NOVELFORGE_NOVEL_DB_PATH: /app/drill-data/novels.db
+      NOVELFORGE_WORKFLOW_DB_PATH: /app/drill-data/workflow_runs.db
+      MEMORY_DB_PATH: /app/drill-data/memory.db
+      EXTERNAL_KNOWLEDGE_DB_PATH: /app/drill-data/external_knowledge.db
+      NOVELFORGE_TEMPORAL_GRAPH_DB_PATH: /app/drill-data/temporal_graph.db
+      NOVELFORGE_BLUEPRINT_DB_PATH: /app/drill-data/blueprint_runs.db
+      FAISS_INDEX_DIR: /app/drill-data/vector_db
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      - ./backend/tests/__init__.py:/app/tests/__init__.py:ro
+      - ./backend/tests/book_revision_multi_container_probe.py:/app/tests/book_revision_multi_container_probe.py:ro
+      - book_revision_drill_data:/app/drill-data
+    tmpfs:
+      - /tmp
+      - /app/logs
+      - /app/data
+    restart: "no"
+
+volumes:
+  book_revision_drill_data:
+    name: "${NOVELFORGE_BOOK_REVISION_DRILL_VOLUME:?set a unique drill volume}"

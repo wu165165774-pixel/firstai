@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+from sqlite_test_utils import sqlite_connection
 import tempfile
 import unittest
 
@@ -135,7 +136,7 @@ class StoryArcStorageTests(unittest.TestCase):
         )
 
     def test_schema_contains_story_arc_tables(self) -> None:
-        with sqlite3.connect(
+        with sqlite_connection(
             self.db_path
         ) as conn:
             tables = {

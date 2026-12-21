@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from typing import Any
 
@@ -73,9 +74,9 @@ class MemoryIndexConsistencyService:
         self,
     ) -> list[tuple[str, str]]:
 
-        with sqlite3.connect(
+        with closing(sqlite3.connect(
             self.db_path
-        ) as conn:
+        )) as conn:
 
             columns = {
                 row[1]

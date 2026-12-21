@@ -14,6 +14,16 @@ KnowledgePerspective = Literal[
     "HYPOTHESIS",
     "LIE",
 ]
+WorldStateType = Literal[
+    "world",
+    "inventory",
+    "location",
+    "injury",
+    "life_state",
+    "resource",
+    "timeline_event",
+    "arc_progress",
+]
 ChapterStateDeltaStatus = Literal[
     "validated",
     "needs_revalidation",
@@ -83,6 +93,37 @@ class StoryStateSource(BaseModel):
                 "planned Story State sources must not claim an occurred chapter"
             )
         return self
+
+
+class StoryStateScheduleChapterSource(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    chapter_plan_id: str = Field(min_length=1, max_length=128)
+    chapter_number: int = Field(ge=1)
+    revision: int = Field(ge=1)
+    content_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class StoryStateScheduleRepairSource(StoryStateSource):
+    # A separate union member preserves the exact serialization of old sources.
+    source_type: Literal["story_state_plan"] = "story_state_plan"
+    base_plan_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    algorithm: Literal["accepted_chapter_participants_v1"] = "accepted_chapter_participants_v1"
+    chapter_source_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    chapter_sources: list[StoryStateScheduleChapterSource] = Field(min_length=1)
+
+
+class StoryStateScheduleRepairPreviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_plan_id: str = Field(min_length=1, max_length=128)
+    expected_plan_revision: int = Field(ge=1)
+    expected_plan_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class StoryStateScheduleRepairRequest(StoryStateScheduleRepairPreviewRequest):
+    expected_source_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    confirm: Literal[True]
 
 
 class StateEvidence(BaseModel):
@@ -195,7 +236,7 @@ class StoryStatePlan(BaseModel):
 
     novel_id: str = Field(min_length=1, max_length=128)
     plan_revision: int = Field(ge=1)
-    source: StoryStateSource
+    source: StoryStateScheduleRepairSource | StoryStateSource
     threads: list[PlannedNarrativeThread] = Field(
         default_factory=list,
         max_length=500,
@@ -223,6 +264,37 @@ class StoryStatePlan(BaseModel):
         return self
 
 
+class StoryStateScheduleRepairPreviewResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    candidate: StoryStatePlan
+    source_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    persisted: Literal[False] = False
+
+
+class StoryStateScheduleRepairPreviewResponse(BaseModel):
+    code: int = 0
+    message: str = "success"
+    data: StoryStateScheduleRepairPreviewResult
+
+
+class StoryStateContinuationRequest(BaseModel):
+    """Move still-open planning obligations into an accepted continuation arc."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    arc_id: str = Field(min_length=1, max_length=128)
+    expected_plan_revision: int = Field(ge=1)
+    payoff_chapter_start: int = Field(ge=1, le=1_000_000)
+    payoff_chapter_end: int = Field(ge=1, le=1_000_000)
+
+    @model_validator(mode="after")
+    def validate_window(self) -> "StoryStateContinuationRequest":
+        if self.payoff_chapter_start > self.payoff_chapter_end:
+            raise ValueError("continuation payoff window is reversed")
+        return self
+
+
 class ProposedStateEvidence(BaseModel):
     """Candidate evidence; offsets are resolved against accepted prose later."""
 
@@ -231,6 +303,30 @@ class ProposedStateEvidence(BaseModel):
     excerpt: str = Field(min_length=1, max_length=120)
     reason: str = Field(min_length=1, max_length=2000)
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+
+
+class ProposedWorldStateDelta(BaseModel):
+    """Optional, non-authoritative world-state change from Review."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    state_type: WorldStateType
+    subject_entity_id: str = Field(min_length=1, max_length=128)
+    key: str = Field(min_length=1, max_length=128)
+    after: str = Field(min_length=1, max_length=4000)
+    perspective: Literal["WORLD_TRUTH"] = "WORLD_TRUTH"
+    evidence: ProposedStateEvidence
+
+    @model_validator(mode="after")
+    def validate_world_change(self) -> "ProposedWorldStateDelta":
+        if self.state_type == "location" and self.key != "current_location":
+            raise ValueError("location proposals must use current_location")
+        if self.state_type == "life_state":
+            if self.key != "life_state":
+                raise ValueError("life_state proposals must use life_state key")
+            if self.after.casefold() not in {"alive", "dead", "存活", "死亡"}:
+                raise ValueError("life_state proposal must be alive or dead")
+        return self
 
 
 class ProposedCharacterFieldChange(BaseModel):
@@ -385,6 +481,10 @@ class ChapterStateDeltaProposal(BaseModel):
         default_factory=list,
         max_length=100,
     )
+    world_changes: list[ProposedWorldStateDelta] = Field(
+        default_factory=list,
+        max_length=200,
+    )
     foreshadow_changes: list[ProposedForeshadowStateDelta] = Field(
         default_factory=list,
         max_length=100,
@@ -406,6 +506,7 @@ class ChapterStateDeltaProposal(BaseModel):
             (
                 self.character_changes,
                 self.relationship_changes,
+                self.world_changes,
                 self.foreshadow_changes,
                 self.question_changes,
                 self.thread_changes,
@@ -418,6 +519,10 @@ class ChapterStateDeltaProposal(BaseModel):
                 "relationship:"
                 f"{item.from_character_entity_id}->{item.to_character_entity_id}"
                 for item in self.relationship_changes
+            ),
+            *(
+                f"world:{item.state_type}:{item.subject_entity_id}:{item.key}"
+                for item in self.world_changes
             ),
             *(f"foreshadow:{item.foreshadow_id}" for item in self.foreshadow_changes),
             *(f"question:{item.question_id}" for item in self.question_changes),
@@ -677,16 +782,7 @@ class NarrativeThreadStateDelta(BaseModel):
 class WorldStateDelta(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    state_type: Literal[
-        "world",
-        "inventory",
-        "location",
-        "injury",
-        "life_state",
-        "resource",
-        "timeline_event",
-        "arc_progress",
-    ]
+    state_type: WorldStateType
     subject_entity_id: str = Field(min_length=1, max_length=128)
     key: str = Field(min_length=1, max_length=128)
     before: str = Field(default="", max_length=4000)
@@ -849,11 +945,15 @@ class StoryStateObligationIssue(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     issue_type: Literal[
+        "thread_introduction_due",
         "thread_introduction_overdue",
+        "thread_resolution_due",
         "thread_resolution_overdue",
+        "foreshadow_setup_due",
         "foreshadow_setup_overdue",
         "foreshadow_payoff_due",
         "foreshadow_payoff_overdue",
+        "question_open_due",
         "question_open_overdue",
         "question_resolution_due",
         "question_resolution_overdue",

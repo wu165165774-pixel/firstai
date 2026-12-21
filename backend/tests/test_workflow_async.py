@@ -16,6 +16,7 @@ from app.workflows.async_queue import (
 )
 from app.workflows.schemas import (
     ChapterWorkflowRequest,
+    ChapterWorkflowResult,
 )
 
 
@@ -65,6 +66,9 @@ def approved_review() -> str:
 
 class ApprovedManager:
 
+    def __init__(self) -> None:
+        self.chapter_calls = 0
+
     async def execute(
         self,
         *,
@@ -75,6 +79,8 @@ class ApprovedManager:
         _ = context
 
         if agent_name == "chapter":
+
+            self.chapter_calls += 1
 
             return make_result(
                 agent="chapter",
@@ -142,6 +148,18 @@ class BlockingManager:
         raise AssertionError(
             agent_name
         )
+
+
+class InsufficientBalanceManager:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def execute(self, *, agent_name, context):
+        _ = agent_name, context
+        self.calls += 1
+        error = RuntimeError("Error code: 402 - Insufficient Balance")
+        error.status_code = 402
+        raise error
 
 
 class AsyncWorkflowTests(
@@ -235,6 +253,90 @@ class AsyncWorkflowTests(
 
         await executor.shutdown()
 
+    async def test_resumed_job_uses_parent_chapter_checkpoint(self) -> None:
+        queue = WorkflowAsyncQueue(self.db_path)
+        parent_id, _ = queue.enqueue(
+            self.request(),
+            idempotency_key="resume-parent",
+        )
+        queue.run_storage.finalize_run(
+            parent_id,
+            ChapterWorkflowResult(
+                status="review_failed",
+                draft="Persisted checkpoint.",
+                final_content="Persisted checkpoint.",
+                quality_gate_passed=False,
+                metadata={
+                    "failed_stage": "review",
+                    "termination_reason": "review_provider_error",
+                },
+            ),
+        )
+        queue.mark_terminal(parent_id)
+        child_id, _ = queue.enqueue(
+            self.request(),
+            resume_from_run_id=parent_id,
+            idempotency_key="resume-child",
+        )
+
+        manager = ApprovedManager()
+        executor = AsyncWorkflowExecutor(
+            manager,
+            execution_mode="embedded",
+            db_path=self.db_path,
+            poll_interval=0.01,
+            lease_seconds=1.0,
+            heartbeat_seconds=0.05,
+        )
+        executor.ensure_started(force=True)
+        completed = await executor.wait_for_terminal(child_id, timeout=2.0)
+
+        self.assertEqual(completed.job.queue_status, "completed")
+        self.assertEqual(completed.run.parent_run_id, parent_id)
+        self.assertEqual(completed.run.root_run_id, parent_id)
+        self.assertEqual(
+            completed.run.result.final_content,
+            "Persisted checkpoint.",
+        )
+        self.assertEqual(manager.chapter_calls, 0)
+        await executor.shutdown()
+
+    async def test_queued_automatic_checkpoint_cannot_pass_by_rerolling_review(self):
+        from app.workflows.run_service import WorkflowRunService
+
+        class FirstAttempt(ApprovedManager):
+            async def execute(self, *, agent_name, context):
+                reply = await super().execute(agent_name=agent_name, context=context)
+                reply.provider = "deepseek"
+                if agent_name == "review":
+                    report = json.loads(reply.content)
+                    report.update(approved=False, issues=[dict(
+                        severity="moderate", category="pacing", issue="A repeated beat.",
+                        evidence="Draft.", impact="Stalls.", recommendation="Move forward.",
+                    )])
+                    reply.content = json.dumps(report)
+                return reply
+
+        queue = WorkflowAsyncQueue(self.db_path)
+        req = self.request().model_copy(update={"metadata": {
+            "production_authorization": {"production_mode": "authorized_auto"},
+        }})
+        parent = await WorkflowRunService(FirstAttempt(), queue.run_storage).start(req)
+        child_id, _ = queue.enqueue(req, resume_from_run_id=parent.run_id, idempotency_key="reject-child")
+        executor = AsyncWorkflowExecutor(
+            ApprovedManager(), execution_mode="embedded", db_path=self.db_path,
+            poll_interval=0.01, lease_seconds=1.0, heartbeat_seconds=0.05,
+        )
+        executor.ensure_started(force=True)
+        try:
+            child = await executor.wait_for_terminal(child_id, timeout=3.0)
+            self.assertFalse(child.run.result.quality_gate_passed)
+            self.assertIn("unchanged_rejected_checkpoint", child.run.result.quality_gate_reasons)
+            self.assertTrue(child.run.result.review_report.approved)
+            self.assertEqual(child.run.result.final_content, "Draft.")
+        finally:
+            await executor.shutdown()
+
     async def test_worker_executes_and_persists(
         self,
     ) -> None:
@@ -289,6 +391,94 @@ class AsyncWorkflowTests(
         self.assertIn(
             "run_completed",
             event_types,
+        )
+
+        await executor.shutdown()
+
+    async def test_insufficient_balance_does_not_consume_automatic_retries(self) -> None:
+        manager = InsufficientBalanceManager()
+        executor = AsyncWorkflowExecutor(
+            manager,
+            execution_mode="embedded",
+            db_path=self.db_path,
+            poll_interval=0.01,
+            lease_seconds=1.0,
+            heartbeat_seconds=0.05,
+        )
+        submitted = await executor.submit(
+            self.request(),
+            max_attempts=4,
+            retry_base_seconds=0.01,
+        )
+
+        finished = await executor.wait_for_terminal(
+            submitted.run.run_id,
+            timeout=2.0,
+        )
+
+        self.assertEqual(finished.job.queue_status, "dead_letter")
+        self.assertEqual(finished.job.attempt_count, 1)
+        self.assertEqual(manager.calls, 1)
+        terminal_event = next(
+            event for event in finished.run.events
+            if event.event_type == "run_dead_lettered"
+        )
+        self.assertTrue(terminal_event.payload["automatic_retry_suppressed"])
+
+        await executor.shutdown()
+
+    async def test_worker_recovers_after_poll_failure(
+        self,
+    ) -> None:
+
+        executor = AsyncWorkflowExecutor(
+            ApprovedManager(),
+            execution_mode="embedded",
+            db_path=self.db_path,
+            poll_interval=0.01,
+            lease_seconds=1.0,
+            heartbeat_seconds=0.05,
+        )
+
+        original_heartbeat = (
+            executor.queue.heartbeat_worker
+        )
+        heartbeat_calls = 0
+
+        def fail_first_heartbeat(
+            *args,
+            **kwargs,
+        ):
+            nonlocal heartbeat_calls
+            heartbeat_calls += 1
+            if heartbeat_calls == 1:
+                raise RuntimeError(
+                    "Transient worker heartbeat failure."
+                )
+            return original_heartbeat(
+                *args,
+                **kwargs,
+            )
+
+        executor.queue.heartbeat_worker = (
+            fail_first_heartbeat
+        )
+
+        submitted = await executor.submit(
+            self.request()
+        )
+        finished = await executor.wait_for_terminal(
+            submitted.run.run_id,
+            timeout=2.0,
+        )
+
+        self.assertEqual(
+            finished.job.queue_status,
+            "completed",
+        )
+        self.assertGreaterEqual(
+            heartbeat_calls,
+            2,
         )
 
         await executor.shutdown()

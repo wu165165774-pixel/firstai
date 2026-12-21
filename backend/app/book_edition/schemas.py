@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 
 class BookEditionChapter(BaseModel):
@@ -70,6 +70,49 @@ class BookEditionLayout(BaseModel):
     text_align: Literal["left", "justify"] = "left"
     chapter_page_break: bool = False
     include_toc: bool = False
+    running_header: Literal["none", "book_title"] = "none"
+    running_footer: Literal["none", "book_title"] = "none"
+    page_numbers: bool = False
+    suppress_first_page_running_matter: bool = False
+    page_number_start: int = Field(default=1, ge=1, le=9999)
+    widow_orphan_control: bool = False
+    chapter_start_on_right_page: bool = False
+    mirrored_running_headers: bool = False
+    binding_gutter_mm: int = Field(default=0, ge=0, le=20)
+    outside_page_numbers: bool = False
+    suppress_chapter_opening_headers: bool = False
+
+    @model_validator(mode="after")
+    def validate_mirrored_running_headers(self) -> "BookEditionLayout":
+        if (
+            self.mirrored_running_headers
+            and not self.chapter_start_on_right_page
+        ):
+            raise ValueError(
+                "mirrored_running_headers requires "
+                "chapter_start_on_right_page."
+            )
+        if self.outside_page_numbers and not self.page_numbers:
+            raise ValueError(
+                "outside_page_numbers requires page_numbers."
+            )
+        if (
+            self.suppress_chapter_opening_headers
+            and not self.chapter_start_on_right_page
+        ):
+            raise ValueError(
+                "suppress_chapter_opening_headers requires "
+                "chapter_start_on_right_page."
+            )
+        if (
+            self.suppress_chapter_opening_headers
+            and self.running_header == "none"
+            and not self.mirrored_running_headers
+        ):
+            raise ValueError(
+                "suppress_chapter_opening_headers requires a running header."
+            )
+        return self
 
 
 class BookEditionCreateRequest(BaseModel):

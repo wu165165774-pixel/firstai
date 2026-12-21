@@ -104,6 +104,7 @@ provider_registry.register(
             dict.fromkeys(
                 [
                     settings.openai_model,
+                    "deepseek-v4.1-flash",
                     "gpt-5.6-luna",
                     "gpt-5.6-terra",
                     "gpt-5.6-sol",
@@ -130,13 +131,21 @@ provider_registry.register(
         name="qwen_local",
         kind="local",
         default_model=settings.qwen_model,
-        supported_models=[settings.qwen_model],
+        supported_models=list(
+            dict.fromkeys(
+                [
+                    settings.qwen_model,
+                    settings.qwen_strategic_model,
+                ]
+            )
+        ),
         streaming=True,
         reasoning_efforts=["none", "low", "medium", "high"],
         requires_api_key=False,
     ),
     configuration_check=lambda: bool(
-        settings.qwen_base_url.strip()
+        settings.qwen_chat_enabled
+        and settings.qwen_base_url.strip()
         and settings.qwen_model.strip()
     ),
 )

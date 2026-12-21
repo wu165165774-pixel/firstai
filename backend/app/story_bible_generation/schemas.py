@@ -94,6 +94,18 @@ class StoryBibleTimelineEventCandidate(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+class StoryBibleOptionalProposal(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    proposal_id: str = Field(min_length=1, max_length=128)
+    title: str = Field(min_length=1, max_length=256)
+    proposal: str = Field(min_length=1, max_length=4000)
+    affected_fields: list[str] = Field(min_length=1, max_length=12)
+    rationale: str = Field(default="", max_length=2000)
+    risks: str = Field(default="", max_length=2000)
+    requires_author_approval: Literal[True]
+
+
 class StoryBibleCandidate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -109,6 +121,9 @@ class StoryBibleCandidate(BaseModel):
     themes: list[str] = Field(default_factory=list)
     timeline: list[StoryBibleTimelineEventCandidate] = Field(
         default_factory=list
+    )
+    optional_proposals: list[StoryBibleOptionalProposal] = Field(
+        default_factory=list, max_length=32
     )
     metadata: dict[str, Any] = Field(default_factory=dict)
 
@@ -149,6 +164,33 @@ class StoryBibleCandidate(BaseModel):
             )
         return self
 
+    @model_validator(mode="after")
+    def keep_optional_proposals_at_candidate_root(self) -> "StoryBibleCandidate":
+        def contains_proposal_key(value: Any) -> bool:
+            if isinstance(value, dict):
+                return "optional_proposals" in value or any(
+                    contains_proposal_key(item) for item in value.values()
+                )
+            if isinstance(value, list):
+                return any(contains_proposal_key(item) for item in value)
+            return False
+
+        nested_metadata = {
+            "world": self.world.metadata,
+            "characters": [item.metadata for item in self.characters],
+            "factions": [item.metadata for item in self.factions],
+            "locations": [item.metadata for item in self.locations],
+            "rules": [item.metadata for item in self.rules],
+            "timeline": [item.metadata for item in self.timeline],
+            "metadata": self.metadata,
+        }
+        if contains_proposal_key(nested_metadata):
+            raise ValueError(
+                "optional_proposals must appear only in the dedicated "
+                "candidate-level field"
+            )
+        return self
+
 
 class StoryBibleSourceRevisions(BaseModel):
     project_revision: int = Field(ge=1)
@@ -159,8 +201,8 @@ class StoryBibleGenerateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     instruction: str = Field(min_length=1, max_length=16000)
-    provider: str = Field(default="qwen_local", min_length=1, max_length=128)
-    model: str | None = Field(default="qwen3:8b", max_length=256)
+    provider: str = Field(default="deepseek", min_length=1, max_length=128)
+    model: str | None = Field(default=None, max_length=256)
     use_memory: bool = False
     reasoning_effort: PlannerReasoningEffort = "medium"
     temperature: float | None = Field(default=0.25, ge=0.0, le=2.0)

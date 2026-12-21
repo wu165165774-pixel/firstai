@@ -16,8 +16,8 @@ const props = defineProps({
   open: { type: Boolean, default: false },
   novelId: { type: String, required: true },
   workspace: { type: Object, required: true },
-  provider: { type: String, default: "qwen_local" },
-  model: { type: String, default: "qwen3:8b" },
+  provider: { type: String, default: "deepseek" },
+  model: { type: String, default: "" },
 });
 const emit = defineEmits(["close", "notice", "refresh", "complete"]);
 
@@ -112,7 +112,7 @@ function cancelGeneration() {
 function generationError(caught) {
   if (caught?.name === "AbortError") {
     return timedOut
-      ? "生成超过 180 秒，已自动取消。请检查 Ollama 后重试。"
+      ? "生成超过 180 秒，已自动取消。请检查 DeepSeek 配置与服务后重试。"
       : "已取消本次生成，可以重新尝试。";
   }
   return caught instanceof ApiError
@@ -167,7 +167,7 @@ async function generateArcCandidate() {
   busy.value = "generate-arc";
   try {
     const resolvedRange = validateSetup();
-    const signal = beginGeneration("Qwen 正在准备 Story Arc 候选");
+    const signal = beginGeneration("AI 正在准备 Story Arc 候选");
     const result = await api.generatePlanCandidate(
       props.novelId,
       {
@@ -179,7 +179,7 @@ async function generateArcCandidate() {
           endChapter: resolvedRange.end,
         }),
         provider: props.provider,
-        model: props.model,
+        ...(props.model ? { model: props.model } : {}),
         use_memory: false,
         reasoning_effort: "medium",
         temperature: 0.2,
@@ -247,7 +247,7 @@ async function generateChapterCandidate() {
   busy.value = "generate-chapter";
   try {
     const signal = beginGeneration(
-      `Qwen 正在准备第 ${currentChapterNumber.value} 章规划`,
+      `AI 正在准备第 ${currentChapterNumber.value} 章规划`,
     );
     const result = await api.generatePlanCandidate(
       props.novelId,
@@ -260,7 +260,7 @@ async function generateChapterCandidate() {
           targetWordCount: Number(form.targetWordCount),
         }),
         provider: props.provider,
-        model: props.model,
+        ...(props.model ? { model: props.model } : {}),
         use_memory: false,
         reasoning_effort: "medium",
         temperature: 0.2,

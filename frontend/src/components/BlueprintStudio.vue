@@ -7,12 +7,14 @@ import {
   blueprintArcBatchPayload,
   blueprintCandidateRestorePayload,
   blueprintCandidateUpdatePayload,
+  blueprintCriticAdvisoryPayload,
   blueprintChapterBatchPayload,
   blueprintControlPayload,
   blueprintCreatePayload,
   blueprintFullBookAcceptPayload,
   blueprintFullBookCompilationPayload,
   blueprintPlanningCandidateUpdatePayload,
+  blueprintOptionalProposals,
   blueprintStages,
   blueprintStatusLabel,
   blueprintStatusTone,
@@ -38,8 +40,8 @@ import {
 const props = defineProps({
   novelId: { type: String, required: true },
   userId: { type: String, required: true },
-  provider: { type: String, default: "qwen_local" },
-  model: { type: String, default: "qwen3:8b" },
+  provider: { type: String, default: "deepseek" },
+  model: { type: String, default: "" },
 });
 const emit = defineEmits(["notice", "accepted"]);
 
@@ -59,6 +61,7 @@ const selectedCandidateRevisionNumber = ref(0);
 const candidateDiff = ref(null);
 const acceptanceImpact = ref(null);
 const semanticAdvisory = ref(null);
+const criticAdvisory = ref(null);
 const fullBookCompilation = ref(null);
 const arcCandidates = ref([]);
 const chapterCandidates = ref([]);
@@ -82,6 +85,9 @@ const storyBible = computed(
     selectedRun.value?.candidate?.story_bible ||
     selectedRun.value?.story_bible_result?.candidate ||
     null,
+);
+const optionalProposals = computed(() =>
+  blueprintOptionalProposals(selectedRun.value),
 );
 const novelPlan = computed(
   () =>
@@ -107,6 +113,14 @@ const canRunSemanticAdvisory = computed(
     canRevalidate.value &&
     !needsCoverageRevalidation.value &&
     unresolvedCount.value > 0,
+);
+const canRunCriticAdvisory = computed(
+  () =>
+    selectedRun.value?.status === "ready" &&
+    !selectedRun.value?.is_stale &&
+    !selectedRun.value?.authoritative_persisted &&
+    Boolean(selectedRun.value?.candidate && coverage.value) &&
+    !needsCoverageRevalidation.value,
 );
 const canCompileFullBook = computed(
   () =>
@@ -174,6 +188,7 @@ const canGenerateChapterBatch = computed(
 const canAcceptFullBook = computed(
   () =>
     Boolean(selectedRun.value) &&
+    optionalProposals.value.length === 0 &&
     !selectedRun.value.is_stale &&
     !selectedRun.value.full_book_acceptance_complete &&
     ["ready", "accepted"].includes(selectedRun.value.status) &&
@@ -447,6 +462,41 @@ async function runSemanticAdvisory() {
         ? "语义辅助证据已生成；确定性硬门状态保持不变"
         : `语义辅助当前不可用：${report.error || "embedding 服务不可用"}`,
       report.available ? "success" : "warning",
+    );
+  } catch (caught) {
+    explainError(caught);
+    await loadRuns({ silent: true });
+  } finally {
+    busy.value = "";
+  }
+}
+
+async function runCriticAdvisory(scope = "full_book") {
+  const run = selectedRun.value;
+  if (busy.value || !run || !canRunCriticAdvisory.value) return;
+  const novelId = props.novelId;
+  const userId = props.userId;
+  criticAdvisory.value = null;
+  busy.value = "critic-advisory";
+  error.value = "";
+  try {
+    const report = await api.runBlueprintCriticAdvisory(
+      novelId,
+      run.run_id,
+      blueprintCriticAdvisoryPayload(userId, scope),
+    );
+    if (
+      props.novelId !== novelId || props.userId !== userId ||
+      selectedRun.value?.run_id !== report.run_id ||
+      selectedRun.value?.revision !== report.source_revision
+    ) {
+      announce("审读期间已切换或更新候选，报告不再展示；请针对当前版本重新运行", "warning");
+      return;
+    }
+    criticAdvisory.value = report;
+    announce(
+      "DeepSeek Blueprint Critic 审读已完成；这是候选辅助意见，不改变硬门或接受状态",
+      "success",
     );
   } catch (caught) {
     explainError(caught);
@@ -1168,6 +1218,7 @@ watch(selectedRunId, () => {
   candidateDiff.value = null;
   acceptanceImpact.value = null;
   semanticAdvisory.value = null;
+  criticAdvisory.value = null;
   fullBookCompilation.value = null;
   arcCandidates.value = [];
   chapterCandidates.value = [];
@@ -1180,12 +1231,17 @@ watch(selectedRunId, () => {
   void loadFullBookValidation({ silent: true });
 });
 
+watch(() => selectedRun.value?.revision, () => {
+  criticAdvisory.value = null;
+});
+
 watch(
   () => [
     selectedRun.value?.candidate_revision,
     selectedRun.value?.full_book_compilation_revision,
   ],
   () => {
+    criticAdvisory.value = null;
     void loadArcCandidates();
     void loadChapterCandidates();
     void loadFullBookValidation({ silent: true });
@@ -1853,6 +1909,54 @@ onUnmounted(() => {
           </div>
 
           <template v-if="draftStoryBible">
+            <details
+              v-if="draftStoryBible.optional_proposals?.length"
+              class="blueprint-edit-group"
+              open
+            >
+              <summary>待作者裁决的可选提案（{{ draftStoryBible.optional_proposals.length }}）</summary>
+              <p class="blueprint-history-note warning">
+                提案不是正史。若决定采纳，请先把内容明确写入对应的 Story Bible 正史字段，再移除提案；移除提案本身只解除接受门禁，不会采纳其中设定。
+              </p>
+              <article
+                v-for="(proposal, index) in draftStoryBible.optional_proposals"
+                :key="proposal.proposal_id"
+                class="blueprint-edit-item"
+              >
+                <header>
+                  <strong>提案 {{ index + 1 }} · 需作者批准</strong>
+                  <button
+                    type="button"
+                    :aria-label="`撤回提案：${proposal.title}`"
+                    @click="draftStoryBible.optional_proposals.splice(index, 1)"
+                  >撤回提案（不代表采纳）</button>
+                </header>
+                <div class="blueprint-edit-grid">
+                  <label>标题<input v-model="proposal.title" maxlength="256" /></label>
+                  <label class="wide">
+                    提案内容
+                    <textarea v-model="proposal.proposal" rows="3" maxlength="4000"></textarea>
+                  </label>
+                  <label class="wide">
+                    影响字段（每行一项）
+                    <textarea
+                      :value="listText(proposal.affected_fields)"
+                      rows="2"
+                      @input="updateStringList(proposal, 'affected_fields', $event.target.value)"
+                    ></textarea>
+                  </label>
+                  <label>
+                    提出理由
+                    <textarea v-model="proposal.rationale" rows="2" maxlength="2000"></textarea>
+                  </label>
+                  <label>
+                    风险
+                    <textarea v-model="proposal.risks" rows="2" maxlength="2000"></textarea>
+                  </label>
+                </div>
+              </article>
+            </details>
+
             <details class="blueprint-edit-group" open>
               <summary>Story Bible · 世界与主题</summary>
               <div class="blueprint-edit-grid">
@@ -2109,6 +2213,23 @@ onUnmounted(() => {
             <h4>{{ storyBible.world?.name || "未命名世界" }}</h4>
             <p>{{ storyBible.world?.premise || storyBible.world?.atmosphere || "暂无世界摘要" }}</p>
           </article>
+          <p v-if="optionalProposals.length" class="blueprint-history-note warning">
+            有 {{ optionalProposals.length }} 项可选设定仍待作者裁决。它们不会进入正史，且故事圣经/完整全书接受门禁会保持关闭；请在编辑候选时逐项处理。
+          </p>
+          <details v-if="optionalProposals.length" class="blueprint-details" open>
+            <summary>待作者裁决的可选提案（{{ optionalProposals.length }}）</summary>
+            <article
+              v-for="proposal in optionalProposals"
+              :key="proposal.proposal_id"
+              class="blueprint-card"
+            >
+              <small>需作者批准 · {{ proposal.affected_fields.join("、") }}</small>
+              <h4>{{ proposal.title }}</h4>
+              <p>{{ proposal.proposal }}</p>
+              <p v-if="proposal.rationale"><b>理由：</b>{{ proposal.rationale }}</p>
+              <p v-if="proposal.risks"><b>风险：</b>{{ proposal.risks }}</p>
+            </article>
+          </details>
           <div class="blueprint-card-grid">
             <article
               v-for="character in storyBible.characters || []"
@@ -2258,7 +2379,7 @@ onUnmounted(() => {
           <div v-if="canRunSemanticAdvisory" class="coverage-advisory-action">
             <div>
               <strong>同义表达辅助审查</strong>
-              <small>使用 qwen3-embedding 查找可能相关的候选文本，只提供人工线索，绝不会把 unresolved 自动改为 covered。</small>
+              <small>使用本地 embedding 模型查找可能相关的候选文本，只提供人工线索，绝不会把 unresolved 自动改为 covered；小说文本生成固定使用 DeepSeek。</small>
             </div>
             <button
               type="button"
@@ -2271,6 +2392,48 @@ onUnmounted(() => {
             v-if="semanticAdvisory && !semanticAdvisory.available"
             class="blueprint-warning"
           >语义辅助不可用：{{ semanticAdvisory.error }}。确定性 coverage 和接受门禁未受影响。</div>
+          <div v-if="canRunCriticAdvisory" class="coverage-advisory-action">
+            <div>
+              <strong>DeepSeek Blueprint Critic</strong>
+              <small>全书审读包含当前完整 Arc/Chapter 计划，缺章或失效则拒绝调用。基础审读仅含 Brief、Story Bible、Novel Plan，不能判断章节覆盖。引文校验不等于意见正确，两者均不改变硬门、接受门或正文。</small>
+            </div>
+            <button
+              type="button"
+              class="quiet-button"
+              :disabled="Boolean(busy)"
+              @click="runCriticAdvisory('foundation')"
+            >{{ busy === "critic-advisory" ? "审读中…" : "仅审读基础候选" }}</button>
+            <button
+              v-if="fullBookCompilationArtifact"
+              type="button"
+              class="quiet-button"
+              :disabled="Boolean(busy)"
+              @click="runCriticAdvisory('full_book')"
+            >运行完整全书 Critic</button>
+          </div>
+          <article v-if="criticAdvisory" class="blueprint-critic-report">
+            <div class="blueprint-section-title">
+              <div>
+                <p class="eyebrow">DEEPSEEK BLUEPRINT CRITIC · {{ criticAdvisory.model }}</p>
+                <h3>{{ criticAdvisory.decision === "review_required" ? "发现额外风险" : "未发现额外问题（不代表接受）" }}</h3>
+              </div>
+              <span>{{ criticAdvisory.review_scope === "full_book" ? "完整全书" : "仅基础候选" }} · 候选修订 {{ criticAdvisory.candidate_revision }} · {{ criticAdvisory.findings.length }} 项</span>
+            </div>
+            <p>{{ criticAdvisory.summary }}</p>
+            <small>审读范围：{{ criticAdvisory.reviewed_arc_count }} 弧 / {{ criticAdvisory.reviewed_chapter_count }} 章。已逐字校验引文，未证明语义结论正确；这是模型意见，仍需核对上下文。</small>
+            <small>确定性版本 {{ criticAdvisory.coverage_validator_version }}：{{ criticAdvisory.unresolved_requirement_count }} 项待确认、{{ criticAdvisory.conflicting_requirement_count }} 项冲突；本报告不改变这些硬门。Brief SHA-256：{{ criticAdvisory.brief_sha256 }}</small>
+            <div
+              v-for="(finding, index) in criticAdvisory.findings"
+              :key="criticAdvisory.candidate_revision + '-' + index"
+              class="blueprint-critic-finding"
+            >
+              <strong>{{ finding.severity }} · {{ finding.category }} · {{ finding.requirement_ids.join("、") || "全局风险" }}</strong>
+              <p>{{ finding.issue }}</p>
+              <small v-if="finding.brief_path">Brief · {{ finding.brief_path }}：{{ finding.brief_excerpt }}</small>
+              <small v-if="finding.candidate_path">候选 · {{ finding.candidate_path }}：{{ finding.candidate_excerpt }}</small>
+              <small>建议：{{ finding.recommendation }}</small>
+            </div>
+          </article>
           <label v-if="unresolvedCount" class="blueprint-confirm">
             <input v-model="confirmUnresolved" type="checkbox" />
             <span>我已人工检查 {{ unresolvedCount }} 项待确认要求，仍决定接受当前候选。</span>

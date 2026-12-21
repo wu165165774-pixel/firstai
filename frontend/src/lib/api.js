@@ -126,6 +126,12 @@ export const api = {
     request("/novels", { method: "POST", body: payload }),
   getProject: (novelId) => request(`/novels/${novelId}`),
   getBookBrief: (novelId) => request(`/novels/${novelId}/book-brief`),
+  listBookBriefRevisions: (novelId, { limit = 20, offset = 0 } = {}) =>
+    request(`/novels/${novelId}/book-brief/revisions${query({ limit, offset })}`),
+  getBookBriefRevision: (novelId, revision) =>
+    request(`/novels/${novelId}/book-brief/revisions/${revision}`),
+  getBookBriefSource: (novelId, projectRevision) =>
+    request(`/novels/${novelId}/book-brief/sources/${projectRevision}`),
   updateBookBrief: (novelId, payload) =>
     request(`/novels/${novelId}/book-brief`, {
       method: "PATCH",
@@ -411,6 +417,11 @@ export const api = {
       `/novels/${novelId}/blueprints/runs/${runId}/candidate/coverage-advisory`,
       { method: "POST", body: payload },
     ),
+  runBlueprintCriticAdvisory: (novelId, runId, payload) =>
+    request(
+      `/novels/${novelId}/blueprints/runs/${runId}/candidate/critic-advisory`,
+      { method: "POST", body: payload },
+    ),
   acceptBlueprintRun: (novelId, runId, payload) =>
     request(`/novels/${novelId}/blueprints/runs/${runId}/accept`, {
       method: "POST",
@@ -621,6 +632,8 @@ export const api = {
   listWorkflows: (novelId) =>
     request(`/workflows/runs${query({ novel_id: novelId, limit: 100 })}`),
   getWorkflow: (runId) => request(`/workflows/runs/${runId}`),
+  cancelWorkflow: (runId) =>
+    request(`/workflows/runs/${runId}/cancel`, { method: "POST" }),
   resumeWorkflow: (runId, requestOverrides = {}) =>
     request(`/workflows/runs/${runId}/resume`, {
       method: "POST",

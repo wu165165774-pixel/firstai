@@ -1,5 +1,6 @@
 import time
 import uuid
+from typing import Any
 
 from openai import AsyncOpenAI
 
@@ -33,7 +34,37 @@ class DeepSeekProvider(BaseChatProvider):
         self.client = AsyncOpenAI(
             api_key=settings.deepseek_api_key,
             base_url=settings.deepseek_base_url,
+            timeout=settings.deepseek_request_timeout_seconds,
+            max_retries=settings.deepseek_max_retries,
         )
+
+    @staticmethod
+    def _completion_kwargs(request: ChatRequest) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {
+            "model": request.model,
+            "messages": [
+                {
+                    "role": msg.role,
+                    "content": msg.content,
+                }
+                for msg in request.messages
+            ],
+            "temperature": (
+                0.7 if request.temperature is None else request.temperature
+            ),
+            "max_tokens": request.max_tokens,
+        }
+        if request.response_format == "json_object":
+            kwargs["response_format"] = {"type": "json_object"}
+        if request.reasoning_effort == "none":
+            # DeepSeek-compatible gateways may enable hidden thinking for
+            # Flash models even when the application asks for the ordinary
+            # answer lane.  Explicitly disable it so structured review JSON
+            # cannot consume the whole completion budget before emitting text.
+            # ``thinking.type`` is the DeepSeek-compatible switch; keep it in
+            # extra_body so OpenAI's client forwards it unchanged.
+            kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
+        return kwargs
 
 
     async def chat(
@@ -45,25 +76,9 @@ class DeepSeekProvider(BaseChatProvider):
         start = time.time()
 
 
-        response = await self.client.chat.completions.create(
-            model=request.model or self.model,
-
-            messages=[
-                {
-                    "role": msg.role,
-                    "content": msg.content,
-                }
-                for msg in request.messages
-            ],
-
-            temperature=(
-                0.7
-                if request.temperature is None
-                else request.temperature
-            ),
-
-            max_tokens=request.max_tokens,
-        )
+        kwargs = self._completion_kwargs(request)
+        kwargs["model"] = request.model or self.model
+        response = await self.client.chat.completions.create(**kwargs)
 
 
         latency = (
@@ -104,6 +119,10 @@ class DeepSeekProvider(BaseChatProvider):
             usage=usage,
 
             latency_ms=latency,
+            metadata={
+                "reasoning_effort": request.reasoning_effort,
+                "thinking_enabled": request.reasoning_effort != "none",
+            },
         )
 
 
@@ -112,21 +131,10 @@ class DeepSeekProvider(BaseChatProvider):
         request: ChatRequest
     ):
 
-        stream = await self.client.chat.completions.create(
-
-            model=request.model or self.model,
-
-            messages=[
-                {
-                    "role": msg.role,
-                    "content": msg.content,
-                }
-                for msg in request.messages
-            ],
-
-            stream=True,
-
-        )
+        kwargs = self._completion_kwargs(request)
+        kwargs["model"] = request.model or self.model
+        kwargs["stream"] = True
+        stream = await self.client.chat.completions.create(**kwargs)
 
 
         async for chunk in stream:

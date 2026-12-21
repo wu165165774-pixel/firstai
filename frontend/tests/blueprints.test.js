@@ -11,6 +11,7 @@ import {
   blueprintCreatePayload,
   blueprintFullBookCompilationPayload,
   blueprintFullBookAcceptPayload,
+  blueprintOptionalProposals,
   blueprintPlanningCandidateUpdatePayload,
   blueprintStages,
   blueprintStatusLabel,
@@ -27,6 +28,7 @@ import {
   candidateImpactLabel,
   candidateRevisionKindLabel,
   blueprintSemanticAdvisoryPayload,
+  blueprintCriticAdvisoryPayload,
   needsBlueprintCoverageRevalidation,
   quickCreateBookBriefPayload,
   semanticAdvisoryStatusLabel,
@@ -72,6 +74,27 @@ test("Blueprint actions follow candidate and acceptance boundaries", () => {
   assert.equal(canRevalidateBlueprint(ready), true);
   assert.equal(needsBlueprintCoverageRevalidation(ready), false);
   assert.equal(canCancelBlueprint(ready), true);
+
+  const unresolvedProposal = {
+    proposal_id: "optional-world-rule",
+    title: "可选规则",
+    requires_author_approval: true,
+  };
+  const withProposal = {
+    ...ready,
+    story_bible_result: {
+      candidate: { optional_proposals: [unresolvedProposal] },
+    },
+  };
+  assert.deepEqual(blueprintOptionalProposals(withProposal), [unresolvedProposal]);
+  assert.equal(canAcceptBlueprint(withProposal), false);
+  assert.equal(
+    canAcceptBlueprint({
+      ...ready,
+      candidate: { story_bible: { optional_proposals: [unresolvedProposal] } },
+    }),
+    false,
+  );
 
   assert.equal(canAcceptBlueprint({ ...ready, is_stale: true }), false);
   assert.equal(canEditBlueprint({ ...ready, is_stale: true }), false);
@@ -129,8 +152,7 @@ test("Blueprint payloads preserve user and optimistic revision", () => {
     {
       user_id: "writer",
       instruction: "保持公平悬疑",
-      provider: "qwen_local",
-      model: "qwen3:8b",
+      provider: "deepseek",
       use_memory: false,
       reasoning_effort: "medium",
       story_bible_temperature: 0.25,
@@ -276,6 +298,20 @@ test("Blueprint payloads preserve user and optimistic revision", () => {
   );
 });
 
+test("Blueprint defaults defer model selection to the configured Provider", () => {
+  const payload = blueprintCreatePayload({ userId: "writer" });
+  assert.equal(payload.provider, "deepseek");
+  assert.equal(Object.hasOwn(payload, "model"), false);
+  assert.equal(
+    blueprintCreatePayload({
+      userId: "writer",
+      provider: "qwen_local",
+      model: "qwen3:8b",
+    }).model,
+    "qwen3:8b",
+  );
+});
+
 test("Blueprint labels expose review and coverage states", () => {
   assert.equal(blueprintStatusLabel("ready"), "候选待审核");
   assert.equal(
@@ -301,4 +337,16 @@ test("Blueprint labels expose review and coverage states", () => {
   );
   assert.equal(storyStageLabel("low_point"), "最低谷");
   assert.equal(narrativeRhythmLabel("aftermath"), "余");
+});
+
+test("Blueprint Critic advisory payload is scoped to the current user", () => {
+  assert.deepEqual(
+    blueprintCriticAdvisoryPayload("  writer  "),
+    { user_id: "writer", scope: "full_book" },
+  );
+  assert.deepEqual(
+    blueprintCriticAdvisoryPayload("writer", "foundation"),
+    { user_id: "writer", scope: "foundation" },
+  );
+  assert.throws(() => blueprintCriticAdvisoryPayload("writer", "unknown"));
 });

@@ -1,6 +1,9 @@
 param(
     [string]$NovelId = "",
-    [string]$AccessToken = ""
+    [string]$AccessToken = "",
+    [string]$ApiRoot = "http://127.0.0.1:18080/api/v1",
+    [string]$ContainerName = "",
+    [switch]$SkipRestart
 )
 
 $ErrorActionPreference = "Stop"
@@ -124,15 +127,25 @@ function Verify-Archive([string]$Path, [string]$ExpectedNovelId, [string]$Expect
 
 try {
     Set-Location $repoRoot
-    Write-Output "[1/5] Restart Backend with export route"
-    docker-compose restart backend
-    if ($LASTEXITCODE -ne 0) { throw "Backend restart failed" }
+    if (-not $SkipRestart) {
+        Write-Output "[1/5] Restart Backend with export route"
+        if ($ContainerName) {
+            docker restart $ContainerName
+        }
+        else {
+            docker-compose restart backend
+        }
+        if ($LASTEXITCODE -ne 0) { throw "Backend restart failed" }
+    }
+    else {
+        Write-Output "[1/5] Use the already running isolated Backend"
+    }
 
     Write-Output "[2/5] Wait for Backend"
     $healthy = $false
     for ($attempt = 0; $attempt -lt 30; $attempt++) {
         try {
-            $health = Invoke-WebRequest -UseBasicParsing -TimeoutSec 3 http://127.0.0.1:18080/api/v1/health
+            $health = Invoke-WebRequest -UseBasicParsing -TimeoutSec 3 "$ApiRoot/health"
             if ($health.StatusCode -eq 200) {
                 $healthy = $true
                 break
@@ -145,14 +158,19 @@ try {
     if (-not $healthy) { throw "Backend health check failed" }
 
     if (-not $NovelId) {
-        $NovelId = docker-compose exec -T backend python -c "import sqlite3; c=sqlite3.connect('/app/data/novels.db'); r=c.execute('SELECT novel_id FROM manuscript_chapters WHERE accepted_revision IS NOT NULL GROUP BY novel_id ORDER BY COUNT(*) DESC, novel_id LIMIT 1').fetchone(); print(r[0] if r else '')"
+        if ($ContainerName) {
+            $NovelId = docker exec $ContainerName python -c "import sqlite3; c=sqlite3.connect('/app/data/novels.db'); r=c.execute('SELECT novel_id FROM manuscript_chapters WHERE accepted_revision IS NOT NULL GROUP BY novel_id ORDER BY COUNT(*) DESC, novel_id LIMIT 1').fetchone(); print(r[0] if r else '')"
+        }
+        else {
+            $NovelId = docker-compose exec -T backend python -c "import sqlite3; c=sqlite3.connect('/app/data/novels.db'); r=c.execute('SELECT novel_id FROM manuscript_chapters WHERE accepted_revision IS NOT NULL GROUP BY novel_id ORDER BY COUNT(*) DESC, novel_id LIMIT 1').fetchone(); print(r[0] if r else '')"
+        }
         if ($LASTEXITCODE -ne 0) { throw "Could not inspect accepted Manuscript scope" }
         $NovelId = $NovelId.Trim()
     }
     if (-not $NovelId) { throw "No novel with accepted Manuscript was found" }
 
     $encodedNovelId = [System.Uri]::EscapeDataString($NovelId)
-    $uri = "http://127.0.0.1:18080/api/v1/novels/$encodedNovelId/export"
+    $uri = "$ApiRoot/novels/$encodedNovelId/export"
     Write-Output "[3/5] Download export twice"
     $first = Download-Archive $uri $archiveOne
     $second = Download-Archive $uri $archiveTwo

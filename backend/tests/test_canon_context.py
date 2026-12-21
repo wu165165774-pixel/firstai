@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import tempfile
 import unittest
 
@@ -513,6 +514,43 @@ class CanonContextBuilderTests(CanonFixture):
         )
         self.assertIn("char_missing", context)
         self.assertIn("unresolved_entity_ids", context)
+
+    def test_dense_canon_preserves_every_identity_constraint_and_rule_exception(self) -> None:
+        cast = [self.create_entity(f"char_{n}", f"演员{n}", aliases=[f"小{n}"]) for n in range(9)]
+        rules = [{"name": f"规则{n}", "constraint": f"条件{n}", "exceptions": [f"除非{n}"]} for n in range(7)]
+        rules[-1]["constraint"] = "条件" * 260 + "，但本人不得指定。"
+        self.service.update_story_bible(self.novel_id, StoryBibleUpdate(
+            expected_revision=self.service.get_story_bible(self.novel_id).revision,
+            world={"港口": "背景" * 1200}, rules=rules, characters=[
+                {"entity_id": e.entity_id, "name": e.canonical_name, "description": "经历" * 600,
+                 "secret": "不许泄露的名字"} for e in cast
+            ],
+        ))
+        ids = [e.entity_id for e in cast] + ["unregistered"]
+        rendered = asyncio.run(self._build(ids))
+        self.assertLessEqual(len(rendered), self.builder.CONTEXT_CHAR_BUDGET)
+        payload = json.loads(rendered[rendered.index("{"):])
+        self.assertEqual(payload["rules"], rules)
+        self.assertEqual(payload["hard_constraints"], self.project.constraints)
+        self.assertEqual(payload["unresolved_entity_ids"], ["unregistered"])
+        self.assertEqual([(e["entity_id"], e["canonical_name"], e["aliases"]) for e in payload["entities"]],
+                         [(e.entity_id, e.canonical_name, e.aliases) for e in cast])
+        self.assertNotIn("不许泄露的名字", rendered)
+
+    def test_oversized_rules_are_not_presented_as_truncated_permissions(self):
+        rules = [{"constraint": "可以" + "观察" * 2000 + "但禁止带离。", "exceptions": ["只在闭馆后"]}]
+        self.service.update_story_bible(self.novel_id, StoryBibleUpdate(
+            expected_revision=self.service.get_story_bible(self.novel_id).revision, rules=rules,
+        ))
+        preview = asyncio.run(self._build(["char_lin"]))
+        self.assertNotIn("可以观察", preview)
+        self.assertEqual(json.loads(preview[preview.index("{"):])["omitted_records"], 1)
+        full = asyncio.run(self.builder.build(self.novel_id, active_entity_ids=["char_lin"], grounded_chapter=True))
+        self.assertEqual(json.loads(full[full.index("{"):])["rules"], rules)
+        self.assertLessEqual(len(full), self.builder.CHAPTER_CORE_CHAR_BUDGET)
+        with patch.object(CanonContextBuilder, "CHAPTER_CORE_CHAR_BUDGET", 3800):
+            with self.assertRaisesRegex(ValueError, "Canon context budget"):
+                asyncio.run(self.builder.build(self.novel_id, grounded_chapter=True))
 
     def test_unknown_novel_returns_empty_context(self) -> None:
         context = asyncio.run(

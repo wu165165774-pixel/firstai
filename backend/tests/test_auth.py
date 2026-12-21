@@ -229,6 +229,25 @@ class AuthenticationApiTests(unittest.TestCase):
             headers=self.headers("alpha-token-1234567890"),
         )
         self.assertEqual(owned_run.status_code, 200)
+        hidden_reassessment = self.client.post(
+            f"/api/v1/workflows/runs/{run['run_id']}/state-reassessment",
+            headers=self.headers("beta-token-12345678901"),
+            json={"manuscript_chapter_id": "other-manuscript", "manuscript_revision": 1,
+                  "expected_manuscript_revision": 1, "content_sha256": "0" * 64,
+                  "state_plan_id": "other-plan", "state_plan_revision": 1, "state_plan_digest": "0" * 64},
+        )
+        self.assertEqual(hidden_reassessment.status_code, 404)
+
+        private_project = novels_api.service.create_project(NovelProjectCreate(
+            user_id="auth-alpha", title="Rebind ownership", genre="test", premise="private",
+        ))
+        hidden_rebind = self.client.post(
+            f"/api/v1/novels/{private_project.novel_id}/orchestrations/unknown/state-reassessment-rebind",
+            headers=self.headers("beta-token-12345678901"),
+            json={"expected_revision": 1, "action": "prepare", "sequence_no": 1,
+                  "workflow_run_id": "other-run", "confirm": True},
+        )
+        self.assertEqual(hidden_rebind.status_code, 404)
 
         memory_id = f"auth-memory-{uuid.uuid4().hex}"
         asyncio.run(

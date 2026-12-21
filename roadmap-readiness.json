@@ -1,0 +1,37 @@
+{
+  "format": "novelforge-roadmap-readiness",
+  "format_version": 2,
+  "roadmap": "2.1",
+  "minimum_book_word_count": 80000,
+  "required_text_provider": "deepseek",
+  "required_exports": [
+    "zip",
+    "docx",
+    "epub"
+  ],
+  "human_review": {
+    "required": false,
+    "default_status": "waived_by_user",
+    "waiver_reason": "project_owner_opt_out",
+    "optional_feedback_supported": true,
+    "minimum_readers": 1,
+    "minimum_overall_score": 80,
+    "minimum_dimension_score": 70,
+    "required_dimensions": [
+      "causality",
+      "character_credibility",
+      "continuity",
+      "opening_appeal",
+      "pacing",
+      "prose",
+      "reading_willingness"
+    ],
+    "organizer_verification_required_if_provided": true
+  },
+  "engineering_evidence": [
+    "migration",
+    "rollback",
+    "recovery"
+  ],
+  "hosted_release_required": true
+}

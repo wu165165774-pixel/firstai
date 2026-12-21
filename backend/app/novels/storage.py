@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -13,6 +14,9 @@ from typing import Any
 from pydantic import ValidationError
 
 from .schemas import (
+    BookBrief,
+    BookBriefProjectSource,
+    BookBriefRevision,
     ChapterPlan,
     ChapterPlanCreate,
     ChapterPlanRevision,
@@ -40,6 +44,9 @@ from .schemas import (
     StoryBibleUpdate,
     clean_entity_name,
     normalize_entity_name,
+)
+from .briefs import (
+    BRIEF_HISTORY_STATEMENTS, BRIEF_HISTORY_TRIGGERS, brief_content_hash, brief_from_project,
 )
 
 
@@ -136,6 +143,9 @@ class NovelProjectStorage:
 
     def _init_db(self) -> None:
         with self._connect() as conn:
+            fresh_database = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='novel_projects'"
+            ).fetchone() is None
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS novel_projects (
@@ -524,7 +534,133 @@ class NovelProjectStorage:
                 """
             )
             self._backfill_novel_plans(conn)
+            if fresh_database:
+                self._initialize_book_brief_history(conn)
             conn.commit()
+
+    @classmethod
+    def _initialize_book_brief_history(cls, conn: sqlite3.Connection) -> None:
+        """Bootstrap a new DB or explicitly migrate an existing offline DB only."""
+        for statement in BRIEF_HISTORY_STATEMENTS:
+            conn.execute(statement)
+        now = _utc_now()
+        for row in conn.execute("SELECT novel_id FROM novel_projects ORDER BY novel_id").fetchall():
+            cls._record_book_brief(conn, row["novel_id"], now, origin="legacy_baseline")
+
+    @staticmethod
+    def _require_book_brief_history(conn: sqlite3.Connection) -> None:
+        tables = {row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' "
+            "AND name IN ('book_brief_revisions','book_brief_project_sources')"
+        )}
+        if len(tables) != 2:
+            raise NovelRevisionConflictError("Book Brief history requires explicit schema v9 migration.")
+        triggers = {row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='trigger'"
+        )}
+        if not BRIEF_HISTORY_TRIGGERS <= triggers:
+            raise NovelRevisionConflictError("Book Brief history immutable triggers are missing.")
+
+    @classmethod
+    def _record_book_brief(
+        cls, conn: sqlite3.Connection, novel_id: str, captured_at: str, *, origin: str,
+    ) -> None:
+        cls._require_book_brief_history(conn)
+        row = conn.execute(
+            "SELECT p.*, b.revision AS story_bible_revision FROM novel_projects p "
+            "JOIN story_bibles b ON b.novel_id=p.novel_id WHERE p.novel_id=?", (novel_id,),
+        ).fetchone()
+        if row is None:
+            raise NovelProjectNotFoundError(novel_id)
+        brief = brief_from_project(cls._project_from_row(row))
+        digest = brief_content_hash(brief)
+        existing = conn.execute(
+            "SELECT r.content_hash FROM book_brief_project_sources s "
+            "JOIN book_brief_revisions r ON r.novel_id=s.novel_id AND r.revision=s.brief_revision "
+            "WHERE s.novel_id=? AND s.project_revision=?", (novel_id, brief.project_revision),
+        ).fetchone()
+        if existing is not None:
+            if existing["content_hash"] != digest:
+                raise NovelRevisionConflictError("Book Brief source drift without a Project revision.")
+            return
+        latest = conn.execute(
+            "SELECT * FROM book_brief_revisions "
+            "WHERE novel_id=? ORDER BY revision DESC LIMIT 1", (novel_id,),
+        ).fetchone()
+        if latest is not None:
+            cls._book_brief_revision_from_row(latest)
+        if latest is not None and latest["content_hash"] == digest:
+            revision = int(latest["revision"])
+        else:
+            revision = int(latest["revision"]) + 1 if latest else 1
+            snapshot = _json_dump(brief.model_dump(mode="json"))
+            conn.execute(
+                "INSERT INTO book_brief_revisions (novel_id,revision,source_project_revision,"
+                "content_hash,snapshot_hash,snapshot_json,origin,created_at) VALUES (?,?,?,?,?,?,?,?)",
+                (novel_id, revision, brief.project_revision, digest,
+                 hashlib.sha256(snapshot.encode("utf-8")).hexdigest(), snapshot, origin, captured_at),
+            )
+        conn.execute(
+            "INSERT INTO book_brief_project_sources (novel_id,project_revision,brief_revision,captured_at) "
+            "VALUES (?,?,?,?)", (novel_id, brief.project_revision, revision, captured_at),
+        )
+
+    @staticmethod
+    def _book_brief_revision_from_row(row: sqlite3.Row) -> BookBriefRevision:
+        try:
+            snapshot = BookBrief.model_validate_json(row["snapshot_json"])
+        except ValidationError as exc:
+            raise NovelRevisionConflictError("Book Brief history snapshot is invalid.") from exc
+        if (
+            hashlib.sha256(row["snapshot_json"].encode("utf-8")).hexdigest() != row["snapshot_hash"]
+            or brief_content_hash(snapshot) != row["content_hash"]
+            or snapshot.novel_id != row["novel_id"]
+            or snapshot.project_revision != int(row["source_project_revision"])
+        ):
+            raise NovelRevisionConflictError("Book Brief history snapshot integrity mismatch.")
+        return BookBriefRevision(
+            novel_id=row["novel_id"], revision=row["revision"],
+            source_project_revision=row["source_project_revision"],
+            content_hash=row["content_hash"], snapshot_hash=row["snapshot_hash"], snapshot=snapshot,
+            origin=row["origin"], created_at=row["created_at"],
+        )
+
+    def list_book_brief_revisions(
+        self, novel_id: str, *, limit: int = 100, offset: int = 0,
+    ) -> list[BookBriefRevision]:
+        self.get_project(novel_id)
+        with self._connect() as conn:
+            self._require_book_brief_history(conn)
+            rows = conn.execute(
+                "SELECT * FROM book_brief_revisions WHERE novel_id=? ORDER BY revision DESC LIMIT ? OFFSET ?",
+                (novel_id, min(max(int(limit), 1), 100), max(int(offset), 0)),
+            ).fetchall()
+        return [self._book_brief_revision_from_row(row) for row in rows]
+
+    def get_book_brief_revision(self, novel_id: str, revision: int) -> BookBriefRevision:
+        self.get_project(novel_id)
+        with self._connect() as conn:
+            self._require_book_brief_history(conn)
+            row = conn.execute(
+                "SELECT * FROM book_brief_revisions WHERE novel_id=? AND revision=?", (novel_id, revision),
+            ).fetchone()
+        if row is None:
+            raise NovelProjectNotFoundError(f"Book Brief revision {novel_id}:{revision}")
+        return self._book_brief_revision_from_row(row)
+
+    def get_book_brief_project_source(self, novel_id: str, project_revision: int) -> BookBriefProjectSource:
+        self.get_project(novel_id)
+        with self._connect() as conn:
+            self._require_book_brief_history(conn)
+            row = conn.execute(
+                "SELECT s.*, r.content_hash FROM book_brief_project_sources s "
+                "JOIN book_brief_revisions r ON r.novel_id=s.novel_id AND r.revision=s.brief_revision "
+                "WHERE s.novel_id=? AND s.project_revision=?", (novel_id, project_revision),
+            ).fetchone()
+        if row is None:
+            raise NovelProjectNotFoundError(f"Book Brief source {novel_id}:{project_revision}")
+        self.get_book_brief_revision(novel_id, int(row["brief_revision"]))
+        return BookBriefProjectSource(**dict(row))
 
     def create_project(
         self,
@@ -535,6 +671,7 @@ class NovelProjectStorage:
 
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            self._require_book_brief_history(conn)
             conn.execute(
                 """
                 INSERT INTO novel_projects (
@@ -629,6 +766,7 @@ class NovelProjectStorage:
                 self._novel_plan_from_row(plan_row),
                 now,
             )
+            self._record_book_brief(conn, novel_id, now, origin="project_create")
             conn.commit()
 
         return self.get_project(novel_id)
@@ -744,6 +882,8 @@ class NovelProjectStorage:
                 conn.commit()
                 return self.get_project(novel_id)
 
+            self._require_book_brief_history(conn)
+
             column_map = {
                 "title": "title",
                 "genre": "genre",
@@ -784,6 +924,7 @@ class NovelProjectStorage:
                 """,
                 tuple(values),
             )
+            self._record_book_brief(conn, novel_id, now, origin="project_update")
             conn.commit()
 
         return self.get_project(novel_id)
@@ -3029,6 +3170,7 @@ class NovelProjectStorage:
         *,
         arc_id: str | None = None,
         volume_number: int | None = None,
+        include_archived: bool = False,
         limit: int = 100,
         offset: int = 0,
     ) -> list[ChapterPlan]:
@@ -3037,6 +3179,9 @@ class NovelProjectStorage:
 
         clauses = ["c.novel_id = ?"]
         params: list[Any] = [novel_id]
+
+        if not include_archived:
+            clauses.append("COALESCE(json_extract(c.metadata_json, '$.archived'), 0) != 1")
 
         if arc_id is not None:
             clauses.append("c.arc_id = ?")

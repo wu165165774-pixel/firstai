@@ -1,0 +1,17 @@
+ARG NOVELFORGE_BACKEND_BASE_IMAGE=novel-ai-backend:latest
+FROM ${NOVELFORGE_BACKEND_BASE_IMAGE}
+
+ENV DEBIAN_FRONTEND=noninteractive
+USER root
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements-test.lock /tmp/requirements-test.lock
+
+RUN python -m pip install --no-cache-dir \
+        --disable-pip-version-check \
+        -r /tmp/requirements-test.lock \
+    && rm /tmp/requirements-test.lock \
+    && python -m pip check

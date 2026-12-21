@@ -4,6 +4,7 @@ import hashlib
 import json
 from typing import Any
 
+from app.chapter_length import scene_targets
 from app.novels.schemas import ChapterPlan
 
 from .schemas import SceneContract, ScenePlan, SceneStateChange
@@ -55,18 +56,20 @@ class ScenePlanner:
         turning_point: str,
     ) -> list[SceneStateChange]:
         raw = beat.metadata.get("state_changes", [])
-        if isinstance(raw, list):
+        if not isinstance(raw, list) or len(raw) > 8 or any(not isinstance(item, dict) for item in raw):
+            raise SceneEngineConflictError(
+                f"Invalid state_changes metadata for {beat.beat_id}: expected at most 8 objects"
+            )
+        if raw:
             parsed: list[SceneStateChange] = []
-            for item in raw[:8]:
-                if isinstance(item, dict):
-                    try:
-                        parsed.append(SceneStateChange.model_validate(item))
-                    except ValueError as exc:
-                        raise SceneEngineConflictError(
-                            f"Invalid state_changes metadata for {beat.beat_id}: {exc}"
-                        ) from exc
-            if parsed:
-                return parsed
+            for item in raw:
+                try:
+                    parsed.append(SceneStateChange.model_validate(item))
+                except ValueError as exc:
+                    raise SceneEngineConflictError(
+                        f"Invalid state_changes metadata for {beat.beat_id}: {exc}"
+                    ) from exc
+            return parsed
         change_type = str(beat.metadata.get("state_change_type", "action"))
         if change_type not in {
             "action",
@@ -93,13 +96,12 @@ class ScenePlanner:
         value = metadata.get(key, [])
         if isinstance(value, str):
             value = [value]
-        if not isinstance(value, list):
-            return []
-        return list(dict.fromkeys(
-            str(item).strip()
-            for item in value
-            if str(item).strip()
-        ))[:16]
+        if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+            raise SceneEngineConflictError(f"Invalid {key} metadata: expected strings")
+        limit = 32 if key in {"required_terms", "forbidden_terms", "reserved_terms"} else 16
+        if len(value) > limit:
+            raise SceneEngineConflictError(f"Invalid {key} metadata: maximum {limit} markers")
+        return list(dict.fromkeys(item.strip() for item in value if item.strip()))
 
     @classmethod
     def _quality_contract(cls, metadata: dict[str, Any]) -> dict[str, Any]:
@@ -137,8 +139,7 @@ class ScenePlanner:
             if key not in {"created_at", "updated_at", "is_stale"}
         }
         source_digest = _digest(source)
-        per_scene = chapter.target_word_count // len(ordered)
-        remainder = chapter.target_word_count % len(ordered)
+        targets = scene_targets(chapter.target_word_count, len(ordered))
         contracts: list[SceneContract] = []
         prior_state = chapter.opening_state.strip() or "章节开始时的既定状态"
         for index, beat in enumerate(ordered):
@@ -230,7 +231,7 @@ class ScenePlanner:
                     beat,
                     turning_point=turning_point,
                 ),
-                target_word_count=per_scene + (1 if index < remainder else 0),
+                target_word_count=targets[index],
                 source_digest=source_digest,
             )
             contracts.append(contract)

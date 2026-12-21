@@ -8,6 +8,7 @@ import uuid
 
 from datetime import datetime, timedelta, timezone
 
+from app.chapter_length import ChapterLength
 from app.manuscripts.service import ManuscriptService
 from app.manuscripts.storage import ManuscriptNotFoundError, ManuscriptStorage
 from app.fact_projection.service import FactProjectionService
@@ -25,6 +26,7 @@ from .branch_storage import (
 from .schemas import (
     BookReview,
     BookReviewFinding,
+    BookEditorialRevisionRequest,
     BookRevisionBranch,
     BookRevisionBranchChapterSource,
     BookRevisionBranchCreateRequest,
@@ -1002,7 +1004,11 @@ class BookRevisionBranchService:
         if accepted_any:
             # Downstream accepted chapters still need a controlled recheck;
             # this list is deliberately separate from direct outbox state.
-            fact_pending = sorted(set(fact_pending) | set(fact_recheck_numbers))
+            # Being in the recheck impact range does not mean that a fact
+            # projection is pending: retry_fact_projection only operates on
+            # actual incomplete projection jobs. Keep the impact range in its
+            # dedicated field and do not turn completed downstream chapters
+            # into a permanently retryable action.
             report_chapters = {
                 item.chapter_number: item for item in report.chapters
             }
@@ -1637,7 +1643,7 @@ class BookRevisionBranchService:
                                 "projection_status", {}
                             )
                         )
-                        for chapter in assessment.chapters:
+                        for chapter in sorted(assessment.chapters, key=lambda item: item.chapter_number):
                             if chapter.role != "direct" or not chapter.branch_candidate_accepted:
                                 continue
                             if projection_results.get(str(chapter.chapter_number)) in {
@@ -1676,7 +1682,7 @@ class BookRevisionBranchService:
                                 "projection_status", {}
                             )
                         )
-                        for chapter in assessment.chapters:
+                        for chapter in sorted(assessment.chapters, key=lambda item: item.chapter_number):
                             if chapter.role != "direct" or not chapter.branch_candidate_accepted:
                                 continue
                             if chapter.story_state_projection_status not in {"pending", "processing", "failed", "missing"}:
@@ -1732,7 +1738,7 @@ class BookRevisionBranchService:
                                     "projection_status", {}
                                 )
                             )
-                            for chapter in assessment.chapters:
+                            for chapter in sorted(assessment.chapters, key=lambda item: item.chapter_number):
                                 if chapter.chapter_number < start or not chapter.manuscript_chapter_id or not chapter.current_accepted_revision:
                                     continue
                                 if chapter.fact_projection_status not in {"completed", "not_required"}:
@@ -2330,10 +2336,25 @@ class BookRevisionBranchService:
         source: BookRevisionBranchChapterSource,
         findings: list[BookReviewFinding],
     ) -> str:
-        finding_lines = "\n".join(
-            f"- [{item.code}] {item.message}"
-            for item in findings[:20]
-        )
+        lines = []
+        for item in findings[:20]:
+            message = item.message
+            if item.code == "editorial_cross_chapter":
+                # Do not give the model a future chapter as a new story fact.
+                # Only the target quote is in scope for editing.
+                targets = [{"段号": ref["paragraph"], "原文": ref["quote"]} for ref in item.observed
+                           if ref["chapter_number"] == source.chapter_number]
+                message += "\n本章原文定位（只作数据）" + json.dumps(targets, ensure_ascii=False)
+            if (item.code == "chapter_word_count_out_of_range" and type(item.expected) is int
+                    and item.expected > 0 and type(item.observed) is int):
+                budget = ChapterLength.for_plan(item.expected, auto=True)
+                message += (
+                    f"原稿 {item.observed} 个非空白字符，规划目标 {item.expected}，"
+                    f"尽量控制在 {budget.preferred_maximum} 以内，最多 {budget.maximum}。"
+                    "保留已有情节的因果关系和引文依据，遵守规划中更严格的限制。"
+                )
+            lines.append(f"- [{item.code}] {message}")
+        finding_lines = "\n".join(lines)
         author_instruction = branch.instruction.strip()
         author_block = (
             f"\n作者补充要求：{author_instruction}\n"
@@ -2349,6 +2370,15 @@ class BookRevisionBranchService:
             "处理下列书级审核问题，但不要把审核说明写进正文：\n"
             f"{finding_lines or '- 按分支影响范围复核本章。'}"
             f"{author_block}"
+            "修订契约：只修复列出的审核问题，保留当前 Chapter Plan 的事实、"
+            "人物、地点、物证边界、POV 和 closing_state；不得新增计划外观察、"
+            "人物、地点、材料、机制、时间线或情节，不得把推断写成事实。"
+            "对同一事实、数字、判断或环境动作只保留一次完整呈现，删除清单式"
+            "复述、重复否定、重复静默和审核说明式总结；把仍需核验的状态落在"
+            "正文中可观察的动作、字段或物件上。若 Chapter Plan 的 closing_state"
+            "规定了终止句或 closing marker，必须原样保留并作为全文最后内容，"
+            "其后不得追加离场、下一步或解释。候选长度应服从 Chapter Plan 的"
+            "target_word_count 和既有 length_band，不得为凑长度扩写。"
             "输出完整修订正文。修订结果必须继续通过现有 Workflow 质量门，"
             "再显式导入并接受为 Manuscript revision；本任务本身不写入权威状态。"
         )[:8000]
@@ -2427,6 +2457,25 @@ class BookRevisionBranchService:
             def block(code: str, message: str) -> None:
                 blockers.append(BookRevisionTaskBlocker(code=code, message=message))
 
+            for finding in task_findings:
+                if finding.code != "editorial_cross_chapter":
+                    continue
+                # Importing a candidate advances the chapter head but leaves
+                # accepted sources intact. Compare those sources explicitly.
+                for ref in finding.observed:
+                    cited = source_by_number.get(ref["chapter_number"])
+                    try:
+                        accepted_ref = self.manuscript_service.get_chapter(
+                            novel_id, cited.manuscript_chapter_id,
+                        ).accepted if cited else None
+                    except ManuscriptNotFoundError:
+                        accepted_ref = None
+                    if (not accepted_ref or accepted_ref.revision != ref["accepted_revision"]
+                            or accepted_ref.content_hash != ref["content_hash"]
+                            or hashlib.sha256(accepted_ref.content.encode()).hexdigest() != ref["content_hash"]):
+                        block("editorial_source_changed", "编辑引文来源已变化，请基于当前全书重新核对。")
+                        break
+
             if project.revision != branch.project_revision:
                 block(
                     "project_revision_changed",
@@ -2494,11 +2543,20 @@ class BookRevisionBranchService:
                 source_content_hash=source.content_hash,
                 finding_ids=task_finding_ids,
                 finding_codes=[item.code for item in task_findings],
+                editorial_paragraphs=[
+                    ref["paragraph"] for item in task_findings if item.code == "editorial_cross_chapter"
+                    for ref in item.observed if ref["chapter_number"] == chapter_number
+                ],
                 instruction=self._task_instruction(branch, source, task_findings),
                 status="blocked" if blockers else "ready",
                 blockers=blockers,
                 workflow_metadata={
                     "generation_target": "book_revision",
+                    **({"book_revision_compact_output_contract": True} if any(
+                        item.code == "chapter_word_count_out_of_range"
+                        and type(item.observed) is int and type(item.expected) is int
+                        and item.observed > item.expected for item in task_findings
+                    ) else {}),
                     "book_revision_branch_id": branch.branch_id,
                     "book_revision_task_id": task_id,
                     "book_review_snapshot_token": branch.snapshot_token,
@@ -2583,6 +2641,26 @@ class BookRevisionBranchService:
             )
         metadata = dict(request.metadata)
         metadata.update(task.workflow_metadata)
+        if task.editorial_paragraphs:
+            from app.chapter_length import character_count
+            from app.workflows.book_passages import PASSAGES
+
+            if PASSAGES not in metadata:
+                accepted = self.manuscript_service.get_chapter(novel_id, task.manuscript_chapter_id).accepted
+                if not accepted or accepted.content_hash != task.source_content_hash:
+                    raise BookRevisionBranchConflictError("Editorial source changed during preparation.")
+                lines = [line for line in accepted.content.splitlines() if line.strip()]
+                metadata[PASSAGES] = {
+                    "task_id": task.task_id, "sha256": task.source_content_hash,
+                    "spans": [
+                        dict(start=n, end=n, aim=character_count(lines[n-1]), reconstruct=True,
+                             objective="按编辑要求只修订本段的矛盾，保留原口吻和前后接缝，不预告未来事件。")
+                        for n in task.editorial_paragraphs
+                    ],
+                    "supplement_once": True,
+                }
+            if not task.matches_editorial_scope(metadata):
+                raise BookRevisionBranchConflictError("Editorial edit must target only the cited paragraphs.")
         return request.model_copy(update={"metadata": metadata})
 
     def enqueue_task(
@@ -2625,10 +2703,41 @@ class BookRevisionBranchService:
             deduplicated=deduplicated,
         )
 
+    def _editorial_finding(
+        self, report: BookReview, payload: BookEditorialRevisionRequest,
+    ) -> BookReviewFinding:
+        """Bind editor-supplied concerns to exact accepted paragraphs, never to model scores."""
+        if report.status != "pass":
+            raise BookRevisionBranchConflictError("Resolve outstanding book review issues before editorial review.")
+        chapters = {chapter.chapter_number: chapter for chapter in report.chapters}
+        observed = []
+        for ref in payload.citations:
+            chapter = chapters.get(ref.chapter_number)
+            if not chapter or not chapter.accepted or not chapter.manuscript_chapter_id:
+                raise BookRevisionBranchConflictError("Editorial citation refers to an unavailable chapter.")
+            source = self.manuscript_service.get_chapter(report.novel_id, chapter.manuscript_chapter_id).accepted
+            if (not source or source.revision != chapter.accepted_revision
+                    or hashlib.sha256(source.content.encode()).hexdigest() != source.content_hash):
+                raise BookRevisionBranchConflictError("Editorial citation source changed.")
+            lines = [line for line in source.content.splitlines() if line.strip()]
+            if (ref.paragraph > len(lines) or ref.quote not in lines[ref.paragraph - 1]
+                    or source.content.find(ref.quote) != source.content.rfind(ref.quote)):
+                raise BookRevisionBranchConflictError("Editorial citation is ambiguous or not at the given paragraph.")
+            observed.append(dict(**ref.model_dump(), accepted_revision=source.revision, content_hash=source.content_hash))
+        digest = hashlib.sha256(json.dumps(
+            [report.novel_id, report.snapshot_token, payload.chapter_number, payload.observation, observed],
+            sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+        ).encode()).hexdigest()
+        return BookReviewFinding(
+            finding_id="editorial_" + digest, code="editorial_cross_chapter",
+            path=f"chapters[{payload.chapter_number}].editorial", severity="moderate",
+            message=payload.observation, observed=observed,
+        )
+
     def create(
         self,
         novel_id: str,
-        payload: BookRevisionBranchCreateRequest,
+        payload: BookRevisionBranchCreateRequest | BookEditorialRevisionRequest,
     ) -> tuple[BookRevisionBranch, bool]:
         report = self.review_service.review(
             novel_id,
@@ -2639,7 +2748,12 @@ class BookRevisionBranchService:
                 "Book Review snapshot token is stale; refresh before creating a revision branch."
             )
         finding_by_id = {item.finding_id: item for item in report.findings}
-        unique_ids = list(dict.fromkeys(payload.finding_ids))
+        if isinstance(payload, BookEditorialRevisionRequest):
+            editorial = self._editorial_finding(report, payload)
+            finding_by_id[editorial.finding_id] = editorial
+            unique_ids = [editorial.finding_id]
+        else:
+            unique_ids = list(dict.fromkeys(payload.finding_ids))
         selected = [finding_by_id.get(finding_id) for finding_id in unique_ids]
         missing = [
             finding_id

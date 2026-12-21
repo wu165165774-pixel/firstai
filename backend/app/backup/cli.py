@@ -27,6 +27,10 @@ def _parser() -> argparse.ArgumentParser:
     )
     create.add_argument("--backup-id")
     create.add_argument(
+        "--blueprint-db", type=Path,
+        help="Candidate SQLite path under data-root (restored as blueprint_runs.db).",
+    )
+    create.add_argument(
         "--confirm-offline",
         action="store_true",
         required=True,
@@ -57,6 +61,7 @@ def main(argv: list[str] | None = None) -> int:
                 output_root=args.output_root,
                 backup_id=args.backup_id,
                 offline_confirmed=args.confirm_offline,
+                blueprint_db_path=args.blueprint_db,
             )
             payload = {
                 "result": "ok",

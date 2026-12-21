@@ -1,12 +1,18 @@
 from __future__ import annotations
 
+import asyncio
+import os
+import sqlite3
 import tempfile
 import unittest
+import copy
 from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from sqlite_test_utils import sqlite_connection
 from app.manuscripts.schemas import ManuscriptAcceptRequest
 from app.manuscripts.service import ManuscriptService
 from app.manuscripts.storage import ManuscriptStorage
@@ -26,6 +32,7 @@ from app.orchestrator.storage import (
     NovelOrchestrationConflictError,
     NovelOrchestrationStorage,
 )
+from app.workers.orchestration_worker import NovelOrchestrationWorker
 from app.workflows.async_queue import WorkflowAsyncQueue
 from app.workflows.grounding import ChapterWorkflowGroundingService
 from app.workflows.schemas import (
@@ -179,6 +186,19 @@ class NovelOrchestratorFixture:
             self.payload(**updates),
         ).orchestration
 
+    def background_worker(self):
+        with patch.dict(
+            os.environ,
+            {
+                "MEMORY_DB_PATH": self.temp.name + "/worker-memory.db",
+                "NOVELFORGE_TEMPORAL_GRAPH_DB_PATH": (
+                    self.temp.name + "/worker-temporal.db"
+                ),
+                "FAISS_INDEX_DIR": self.temp.name + "/worker-faiss",
+            },
+        ):
+            return NovelOrchestrationWorker(self.service)
+
     def complete_workflow(
         self,
         detail,
@@ -303,9 +323,7 @@ class NovelOrchestrationStorageTests(
     unittest.TestCase,
 ):
     def test_schema_contains_state_machine_tables(self) -> None:
-        import sqlite3
-
-        with sqlite3.connect(self.workflow_db) as conn:
+        with sqlite_connection(self.workflow_db) as conn:
             tables = {
                 row[0]
                 for row in conn.execute(
@@ -328,6 +346,17 @@ class NovelOrchestrationStorageTests(
             [event.event_type for event in reopened.events[:2]],
             ["orchestration_created", "chapter_workflow_queued"],
         )
+
+    def test_runnable_scan_excludes_manual_acceptance_boundary(self) -> None:
+        created = self.create(end_chapter_number=1)
+        self.complete_workflow(created)
+        candidate = self.service.advance(
+            self.project.novel_id,
+            created.orchestration_id,
+            expected_revision=created.revision,
+        )
+        self.assertEqual(candidate.status, "waiting_for_acceptance")
+        self.assertEqual(self.storage.list_runnable(), [])
 
 
 class NovelOrchestrationServiceTests(
@@ -371,6 +400,147 @@ class NovelOrchestrationServiceTests(
             self.chapters[0].chapter_plan_id,
         )
         self.assertIn("潮汐第1章", run["request"]["instruction"])
+
+    def test_background_worker_resumes_workflow_but_never_accepts_supervised_candidate(self) -> None:
+        created = self.create(end_chapter_number=1)
+        self.complete_workflow(created)
+        worker = self.background_worker()
+
+        self.assertEqual(asyncio.run(worker.run_once()), 1)
+        waiting = self.service.get(
+            self.project.novel_id,
+            created.orchestration_id,
+        )
+        self.assertEqual(waiting.status, "waiting_for_acceptance")
+        self.assertIsNone(waiting.steps[0].accepted_revision)
+        self.assertEqual(asyncio.run(worker.run_once()), 0)
+        current = self.service.get(
+            self.project.novel_id,
+            created.orchestration_id,
+        )
+        self.assertEqual(current.revision, waiting.revision)
+        self.assertEqual(
+            [event.event_type for event in current.events].count(
+                "auto_acceptance_blocked"
+            ),
+            0,
+        )
+
+    def test_background_worker_advances_only_authorized_auto_acceptances(self) -> None:
+        detail = self.create(
+            end_chapter_number=2,
+            workflow={
+                "production_mode": "authorized_auto",
+                "authorization_id": "background-worker-approval",
+                "authorization_revision": 1,
+                "authorization_expires_at": (
+                    datetime.now(timezone.utc) + timedelta(hours=1)
+                ).isoformat(),
+                "minimum_overall_score": 0,
+                "minimum_dimension_score": 0,
+                "auto_accept_minimum_overall_score": 85,
+                "auto_accept_minimum_dimension_score": 80,
+            },
+        )
+        worker = self.background_worker()
+
+        self.complete_workflow(detail, committee=True)
+        self.assertEqual(asyncio.run(worker.run_once()), 1)
+        next_chapter = self.service.get(
+            self.project.novel_id,
+            detail.orchestration_id,
+        )
+        self.assertEqual(next_chapter.status, "ready")
+        self.assertEqual(next_chapter.accepted_chapters, 1)
+        self.assertEqual(next_chapter.current_sequence_no, 2)
+        self.assertEqual(
+            [event.event_type for event in next_chapter.events].count(
+                "chapter_auto_accepted"
+            ),
+            1,
+        )
+        self.assertEqual(asyncio.run(worker.run_once()), 1)
+        second_chapter = self.service.get(
+            self.project.novel_id,
+            detail.orchestration_id,
+        )
+        self.assertEqual(second_chapter.status, "waiting_for_workflow")
+
+        self.complete_workflow(second_chapter, committee=True)
+        self.assertEqual(asyncio.run(worker.run_once()), 1)
+        completed = self.service.get(
+            self.project.novel_id,
+            detail.orchestration_id,
+        )
+        self.assertEqual(completed.status, "completed")
+        self.assertEqual(completed.accepted_chapters, 2)
+
+    def test_advance_and_worker_cannot_skip_missing_state_or_unsettled_facts(self) -> None:
+        detail = self.create(end_chapter_number=2, workflow={
+            "production_mode": "authorized_auto", "authorization_id": "projection-test",
+            "authorization_revision": 1,
+            "authorization_expires_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+        })
+        self.complete_workflow(detail, committee=True)
+        ready = self.import_candidate(detail)
+        self.assertEqual(ready.status, "ready")
+        worker = self.background_worker()
+        state = self.grounding.story_state_storage
+        with patch.object(state, "get_current_plan"), patch.object(
+            state, "find_projection_job", return_value=None,
+        ):
+            with self.assertRaisesRegex(NovelOrchestrationConflictError, "story_state_projection_missing"):
+                self.import_candidate(ready)
+            self.assertEqual(asyncio.run(worker.run_once()), 0)
+        with patch.object(self.manuscript_service, "has_incomplete_fact_projections", return_value=True):
+            with self.assertRaisesRegex(NovelOrchestrationConflictError, "fact_projection_unsettled"):
+                self.import_candidate(ready)
+            assessment = self.service.assess_recovery(detail.novel_id, detail.orchestration_id)
+            self.assertIsNone(assessment.reusable_checkpoint)
+            self.assertEqual(assessment.status, "blocked_by_prior_chapter")
+            self.assertIn("prior_chapter_projection_incomplete", assessment.reasons)
+        self.assertEqual(self.service.get(detail.novel_id, detail.orchestration_id), ready)
+        self.assertEqual(self.import_candidate(ready).status, "waiting_for_workflow")
+
+    def test_review_max_tokens_default_is_bound_to_chapter_requests(self) -> None:
+        created = self.create()
+        self.assertEqual(created.workflow.review_max_tokens, 3600)
+        run = self.queue.run_storage.get_run(created.steps[0].workflow_run_id)
+        request = ChapterWorkflowRequest.model_validate(run["request"])
+        self.assertEqual(request.review_max_tokens, 3600)
+
+    def test_legacy_orchestration_retry_upgrades_review_budget(self) -> None:
+        created = self.create(
+            workflow={
+                "instruction_template": "写第 {chapter_number} 章。",
+                "review_max_tokens": 1200,
+                "use_memory": False,
+                "auto_rewrite": False,
+                "minimum_overall_score": 0,
+                "minimum_dimension_score": 0,
+                "require_all_issues_resolved": False,
+            }
+        )
+        step = created.steps[0]
+        run_id = step.workflow_run_id
+        assert run_id is not None
+        self.queue.run_storage.fail_run(run_id, "temporary timeout")
+        self.queue.mark_failed(run_id)
+        failed = self.service.advance(
+            self.project.novel_id,
+            created.orchestration_id,
+            expected_revision=created.revision,
+        )
+        retried = self.service.retry(
+            self.project.novel_id,
+            created.orchestration_id,
+            expected_revision=failed.revision,
+        )
+        self.assertEqual(retried.status, "waiting_for_workflow")
+        request = ChapterWorkflowRequest.model_validate(
+            self.queue.run_storage.get_run(run_id)["request"]
+        )
+        self.assertEqual(request.review_max_tokens, 3600)
 
     def test_critic_policy_is_persisted_and_bound_to_each_workflow_request(self) -> None:
         created = self.create(
@@ -518,6 +688,82 @@ class NovelOrchestrationServiceTests(
         ):
             self.create()
 
+    def test_create_rejects_adjacent_duplicate_title_outside_selection(self) -> None:
+        previous = self.chapters[1]
+        current = self.chapters[2]
+        self.novel_service.update_chapter_plan(
+            self.project.novel_id,
+            current.chapter_plan_id,
+            ChapterPlanUpdate(
+                expected_revision=current.revision,
+                title=previous.title,
+            ),
+        )
+
+        with self.assertRaisesRegex(
+            NovelOrchestrationConflictError,
+            "duplicate_title:chapter_3:chapter_2",
+        ):
+            self.create(start_chapter_number=3, end_chapter_number=3)
+        self.assertEqual(self.storage.list(self.project.novel_id), [])
+
+    def test_create_rejects_reversed_adjacent_state_transition(self) -> None:
+        previous = self.chapters[1]
+        current = self.chapters[2]
+        previous = self.novel_service.update_chapter_plan(
+            self.project.novel_id,
+            previous.chapter_plan_id,
+            ChapterPlanUpdate(
+                expected_revision=previous.revision,
+                opening_state="调查员尚未取得封存记录。",
+                closing_state="调查员取得封存记录并锁定保管人。",
+            ),
+        )
+        self.novel_service.update_chapter_plan(
+            self.project.novel_id,
+            current.chapter_plan_id,
+            ChapterPlanUpdate(
+                expected_revision=current.revision,
+                opening_state=previous.closing_state,
+                closing_state=previous.opening_state,
+            ),
+        )
+
+        with self.assertRaisesRegex(
+            NovelOrchestrationConflictError,
+            "reverse_state_transition:chapter_3:chapter_2",
+        ):
+            self.create(start_chapter_number=3, end_chapter_number=3)
+        self.assertEqual(self.storage.list(self.project.novel_id), [])
+
+    def test_create_rejects_adjacent_duplicate_narrative_shape(self) -> None:
+        previous = self.chapters[1]
+        current = self.chapters[2]
+        self.novel_service.update_chapter_plan(
+            self.project.novel_id,
+            current.chapter_plan_id,
+            ChapterPlanUpdate(
+                expected_revision=current.revision,
+                objective=previous.objective,
+                summary=previous.summary,
+                pov_character_id=previous.pov_character_id,
+                pov_character_name=previous.pov_character_name,
+                opening_state=previous.opening_state,
+                closing_state=previous.closing_state,
+                conflict=previous.conflict,
+                reveal=previous.reveal,
+                hook=previous.hook,
+                scene_beats=previous.scene_beats,
+            ),
+        )
+
+        with self.assertRaisesRegex(
+            NovelOrchestrationConflictError,
+            "duplicate_narrative_shape:chapter_3:chapter_2",
+        ):
+            self.create(start_chapter_number=3, end_chapter_number=3)
+        self.assertEqual(self.storage.list(self.project.novel_id), [])
+
     def test_advance_is_idempotent_while_workflow_is_active(self) -> None:
         created = self.create()
         advanced = self.service.advance(
@@ -527,6 +773,29 @@ class NovelOrchestrationServiceTests(
         )
         self.assertEqual(advanced.revision, created.revision)
         self.assertEqual(advanced.status, "waiting_for_workflow")
+
+    def test_worker_does_not_count_polling_an_active_workflow_as_progress(self):
+        waiting = self.create(end_chapter_number=1)
+        worker = self.background_worker()
+        self.assertEqual(asyncio.run(worker.run_once()), 0)
+        self.assertEqual(self.service.get(waiting.novel_id, waiting.orchestration_id), waiting)
+
+    def test_worker_rotates_past_an_older_pending_workflow_and_wraps(self):
+        first = self.create(end_chapter_number=1)
+        later = self.create(end_chapter_number=1)
+        self.complete_workflow(later)
+        worker = self.background_worker()
+        worker.batch_size = 1
+        for _ in range(2):
+            asyncio.run(worker.run_once())
+        result = self.service.get(later.novel_id, later.orchestration_id)
+        self.assertEqual(result.status, "waiting_for_acceptance")
+        self.assertEqual(result.accepted_chapters, 0)
+        self.assertEqual(self.service.get(first.novel_id, first.orchestration_id), first)
+        self.complete_workflow(first, approved=False)
+        self.assertEqual(asyncio.run(worker.run_once()), 1)
+        self.assertNotEqual(self.service.get(first.novel_id, first.orchestration_id).revision, first.revision)
+        self.assertEqual(self.service.get(later.novel_id, later.orchestration_id), result)
 
     def test_success_imports_candidate_without_accepting_or_advancing(self) -> None:
         created = self.create()
@@ -778,6 +1047,59 @@ class NovelOrchestrationServiceTests(
         )
         self.assertIsNone(manuscript.chapter.accepted_revision)
 
+    def test_authorized_auto_fails_closed_for_invalid_quality_scores(self) -> None:
+        """NaN, infinity, bounds violations, and bools must never auto-accept."""
+        for invalid in (float("nan"), float("inf"), -1, 101, True, "broken"):
+            with self.subTest(invalid=repr(invalid)):
+                created = self.create(
+                    end_chapter_number=1,
+                    workflow={
+                        "production_mode": "authorized_auto",
+                        "authorization_id": f"invalid-score-{repr(invalid)}",
+                        "authorization_revision": 1,
+                        "authorization_expires_at": (
+                            datetime.now(timezone.utc) + timedelta(hours=1)
+                        ).isoformat(),
+                        "minimum_overall_score": 0,
+                        "minimum_dimension_score": 0,
+                        "auto_accept_minimum_overall_score": 0,
+                        "auto_accept_minimum_dimension_score": 0,
+                    },
+                )
+                self.complete_workflow(created, committee=True)
+                original_get_run = self.queue.run_storage.get_run
+
+                def corrupted_get_run(run_id: str):
+                    run = copy.deepcopy(original_get_run(run_id))
+                    vector = run["result"]["committee_report"]["quality_vector"]
+                    vector["pacing"] = invalid
+                    return run
+
+                with patch.object(
+                    self.queue.run_storage,
+                    "get_run",
+                    side_effect=corrupted_get_run,
+                ):
+                    waiting = self.import_candidate(created)
+
+                self.assertEqual(waiting.status, "waiting_for_acceptance")
+                self.assertEqual(waiting.steps[0].status, "candidate_ready")
+                self.assertIsNone(waiting.steps[0].accepted_revision)
+                self.assertEqual(
+                    waiting.events[-1].event_type,
+                    "auto_acceptance_blocked",
+                )
+                self.assertIn(
+                    "quality_vector_invalid",
+                    waiting.events[-1].payload["blockers"],
+                )
+                evidence = waiting.events[-1].payload["evidence"]
+                self.assertIsNone(evidence["quality_vector"])
+                # The persisted audit payload must remain strict-JSON safe.
+                import json
+
+                json.dumps(evidence, allow_nan=False)
+
     def test_authorization_can_be_revoked_without_touching_candidate_flow(self) -> None:
         created = self.create(
             end_chapter_number=1,
@@ -986,6 +1308,67 @@ class NovelOrchestrationServiceTests(
             [accepted.chapter.manuscript_chapter_id],
         )
 
+    def test_process_restart_reconciles_accepted_revision_before_next_chapter(self) -> None:
+        created = self.create(end_chapter_number=2)
+        self.complete_workflow(created, content="第一章已接受连续性标记。")
+        candidate = self.import_candidate(created)
+        accepted = self.accept_candidate(candidate)
+        self.assertEqual(accepted.accepted_revision.revision, 1)
+
+        # Simulate process restart after the Manuscript acceptance commit but
+        # before the orchestration checkpoint records that acceptance.
+        restarted_novel_service = NovelProjectService(
+            NovelProjectStorage(self.novel_db)
+        )
+        restarted_queue = WorkflowAsyncQueue(self.workflow_db)
+        restarted_manuscript_storage = ManuscriptStorage(self.novel_db)
+        restarted_manuscript_service = ManuscriptService(
+            restarted_manuscript_storage,
+            restarted_queue.run_storage,
+        )
+        restarted_service = NovelOrchestrationService(
+            NovelOrchestrationStorage(self.workflow_db),
+            restarted_queue,
+            restarted_novel_service,
+            restarted_manuscript_service,
+            ChapterWorkflowGroundingService(
+                restarted_novel_service,
+                manuscript_storage=restarted_manuscript_storage,
+            ),
+        )
+        persisted = restarted_service.get(
+            self.project.novel_id,
+            candidate.orchestration_id,
+        )
+        self.assertEqual(persisted.status, "waiting_for_acceptance")
+        self.assertIsNone(persisted.steps[0].accepted_revision)
+
+        resumed = restarted_service.advance(
+            self.project.novel_id,
+            candidate.orchestration_id,
+            expected_revision=persisted.revision,
+        )
+        self.assertEqual(resumed.status, "waiting_for_workflow")
+        self.assertEqual(resumed.current_sequence_no, 2)
+        self.assertEqual(resumed.accepted_chapters, 1)
+        self.assertEqual(resumed.steps[0].accepted_revision, 1)
+        accepted_events = [
+            event for event in resumed.events if event.event_type == "chapter_accepted"
+        ]
+        self.assertEqual(len(accepted_events), 1)
+
+        repeated = restarted_service.advance(
+            self.project.novel_id,
+            candidate.orchestration_id,
+            expected_revision=resumed.revision,
+        )
+        self.assertEqual(repeated.revision, resumed.revision)
+        self.assertEqual(repeated.accepted_chapters, 1)
+        self.assertEqual(
+            len([event for event in repeated.events if event.event_type == "chapter_accepted"]),
+            1,
+        )
+
     def test_pause_does_not_cancel_inflight_and_resume_reconciles(self) -> None:
         created = self.create()
         paused = self.service.pause(
@@ -1031,13 +1414,179 @@ class NovelOrchestrationServiceTests(
         self.assertEqual(retried.steps[0].workflow_run_id, run_id)
         self.assertEqual(self.queue.get_control(run_id)["queue_status"], "queued")
 
+    def test_legacy_default_timeout_uses_longer_deployment_timeout_on_retry(self) -> None:
+        created = self.create()
+        run_id = created.steps[0].workflow_run_id
+        self.queue.run_storage.fail_run(run_id, "temporary failure")
+        self.queue.mark_failed(run_id)
+        failed = self.service.advance(
+            self.project.novel_id,
+            created.orchestration_id,
+            expected_revision=created.revision,
+        )
+
+        with patch.dict(os.environ, {"NOVELFORGE_WORKFLOW_TIMEOUT_SECONDS": "1800"}):
+            retried = self.service.retry(
+                self.project.novel_id,
+                created.orchestration_id,
+                expected_revision=failed.revision,
+            )
+
+        self.assertEqual(retried.status, "waiting_for_workflow")
+        self.assertEqual(
+            self.queue.get_control(run_id)["timeout_seconds"],
+            1800.0,
+        )
+
     def test_quality_gate_failure_auto_retries_with_new_run(self) -> None:
         created = self.create()
         old_run = self.complete_workflow(created, approved=False)
         retried = self.import_candidate(created)
         self.assertEqual(retried.status, "waiting_for_workflow")
-        self.assertNotEqual(retried.steps[0].workflow_run_id, old_run)
+        child_run_id = retried.steps[0].workflow_run_id
+        self.assertNotEqual(child_run_id, old_run)
         self.assertEqual(retried.steps[0].workflow_attempt, 2)
+        child = self.queue.run_storage.get_run(child_run_id)
+        self.assertEqual(child["parent_run_id"], old_run)
+        self.assertEqual(child["root_run_id"], old_run)
+        self.assertEqual(
+            child["request"]["metadata"]["resumed_from_run_id"],
+            old_run,
+        )
+        self.assertEqual(
+            child["request"]["metadata"]["checkpoint_content_length"],
+            len(self.queue.run_storage.get_run(old_run)["latest_content"]),
+        )
+
+    def _budgeted_orchestration(self, limit=3):
+        return self.create(
+            end_chapter_number=1,
+            workflow={
+                "production_mode": "authorized_auto", "authorization_id": "budget-test",
+                "authorization_revision": 1,
+                "authorization_expires_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+            },
+            queue={"max_chapter_attempts": limit, "max_attempts": 3},
+        )
+
+    def test_auto_crossing_records_completed_arc_before_next_chapter(self):
+        self.arc = self.novel_service.create_story_arc(
+            self.project.novel_id,
+            StoryArcCreate(volume_number=1, arc_number=2, title="翻查旧港",
+                           objective="找到旧港。", target_chapter_start=4, target_chapter_end=4),
+        )
+        self._create_chapter(4)
+        detail = self.create(workflow={
+            "production_mode": "authorized_auto", "authorization_id": "arc-test",
+            "authorization_revision": 1,
+            "authorization_expires_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(),
+        })
+        for number in (1, 2, 3):
+            self.assertNotIn("previous_arc_review", detail.events[-1].payload)
+            self.complete_workflow(detail, committee=True, content="证" * (1300 if number == 2 else 1000))
+            ready = self.import_candidate(detail)
+            self.assertEqual(ready.status, "ready")
+            detail = self.import_candidate(ready)
+        self.assertEqual(detail.current_sequence_no, 4)
+        report = detail.events[-1].payload["previous_arc_review"]
+        self.assertEqual(report["status"], "review_required")
+        self.assertEqual(report["through_chapter"], 3)
+        self.assertEqual(report["actual_word_count"], 3300)
+        self.assertEqual(report["review_required_chapters"], [2])
+        self.assertEqual(report["findings"][0]["code"], "chapter_word_count_out_of_range")
+        self.assertEqual(self.service.assess_recovery(
+            detail.novel_id, detail.orchestration_id,
+        ).evidence["previous_arc_review"], report)
+
+    def test_auto_review_defaults_to_full_json_budget_and_respects_explicit_effort(self):
+        from app.workflows.chapter_workflow import ChapterWorkflow
+
+        created = self._budgeted_orchestration()
+        run = self.queue.run_storage.get_run(created.steps[0].workflow_run_id)
+        request = ChapterWorkflowRequest.model_validate(run["request"])
+        self.assertEqual(request.review_reasoning_effort, "none")
+        self.assertEqual(ChapterWorkflow._effective_review_tokens(request, retry=False), 8000)
+        explicit = created.workflow.model_dump(mode="json")
+        explicit["review_reasoning_effort"] = "low"
+        restored = self.payload(workflow=explicit).workflow
+        self.assertEqual(restored.review_reasoning_effort, "low")
+        self.assertEqual(self.payload().workflow.review_reasoning_effort, "medium")
+
+    def test_production_child_jobs_share_budget_and_explicit_retry_cannot_reset_it(self):
+        current = self._budgeted_orchestration()
+        root = current.steps[0].workflow_run_id
+        for remaining in (3, 2, 1):
+            run_id = current.steps[0].workflow_run_id
+            self.assertEqual(self.queue.get_control(run_id)["max_attempts"], remaining)
+            self.assertEqual(self.queue.run_storage.get_run(run_id)["root_run_id"], root)
+            self.complete_workflow(current, approved=False)
+            current = self.import_candidate(current)
+        self.assertEqual(current.status, "failed")
+        self.assertIn("chapter_attempt_limit_reached", current.error)
+        assessment = self.service.assess_recovery(
+            current.novel_id, current.orchestration_id, expected_revision=current.revision,
+        )
+        self.assertFalse(assessment.retry_allowed)
+        self.assertIn("chapter_attempt_limit_reached", assessment.reasons)
+        self.assertEqual(assessment.evidence["chapter_attempts_spent"], 3)
+        with self.assertRaisesRegex(NovelOrchestrationConflictError, "chapter_attempt_limit_reached"):
+            self.service.retry(current.novel_id, current.orchestration_id,
+                               expected_revision=current.revision, reset_attempts=True)
+        self.assertEqual(self.service.get(current.novel_id, current.orchestration_id), current)
+
+    def test_production_failed_job_preserves_queue_claims_on_retry(self):
+        current = self._budgeted_orchestration(2)
+        run_id = current.steps[0].workflow_run_id
+        for claimed in (1, 2):
+            self.assertEqual(self.queue.claim_next(worker_id="test", lease_seconds=30)[0], run_id)
+            self.queue.run_storage.fail_run(run_id, "temporary failure")
+            self.queue.mark_failed(run_id)
+            current = self.import_candidate(current)
+            if claimed == 1:
+                current = self.service.retry(current.novel_id, current.orchestration_id,
+                                             expected_revision=current.revision)
+                control = self.queue.get_control(run_id)
+                self.assertEqual((control["attempt_count"], control["max_attempts"]), (1, 2))
+        with self.assertRaisesRegex(NovelOrchestrationConflictError, "chapter_attempt_limit_reached"):
+            self.service.retry(current.novel_id, current.orchestration_id,
+                               expected_revision=current.revision)
+
+    def test_production_budget_excludes_402_and_still_requires_explicit_retry(self):
+        current = self._budgeted_orchestration(1)
+        run_id = current.steps[0].workflow_run_id
+        self.queue.run_storage.finalize_run(run_id, ChapterWorkflowResult(
+            status="review_failed", draft="保留草稿。", final_content="保留草稿。",
+            quality_gate_passed=False, metadata={"termination_reason": "provider_insufficient_balance"},
+        ))
+        self.queue.mark_terminal(run_id)
+        blocked = self.import_candidate(current)
+        self.assertEqual(blocked.status, "failed")
+        resumed = self.service.retry(blocked.novel_id, blocked.orchestration_id,
+                                     expected_revision=blocked.revision)
+        self.assertEqual(self.queue.get_control(resumed.steps[0].workflow_run_id)["max_attempts"], 1)
+        self.complete_workflow(resumed, committee=True)
+        self.assertEqual(self.import_candidate(resumed).status, "completed")
+
+    def test_review_only_stop_retains_draft_without_automatic_child(self) -> None:
+        created = self.create()
+        run_id = created.steps[0].workflow_run_id
+        reason = "specialist_review_scope_requires_human_review"
+        self.queue.run_storage.finalize_run(run_id, ChapterWorkflowResult(
+            status="review_required", draft="待核引文。", final_content="待核引文。",
+            quality_gate_passed=False, metadata={"termination_reason": reason},
+        ))
+        self.queue.mark_terminal(run_id)
+        with patch.object(self.service, "_enqueue_current", side_effect=AssertionError):
+            stopped = self.service.advance(
+                self.project.novel_id, created.orchestration_id,
+                expected_revision=created.revision,
+            )
+        self.assertEqual(stopped.status, "failed")
+        self.assertIn(reason, stopped.error)
+        self.assertEqual(stopped.steps[0].workflow_run_id, run_id)
+        self.assertEqual(stopped.steps[0].workflow_attempt, 1)
+        self.assertEqual(stopped.events[-1].event_type, "orchestration_failed")
+        self.assertEqual(self.queue.run_storage.get_run(run_id)["latest_content"], "待核引文。")
 
     def test_resumable_workflow_retries_with_new_run_on_advance(self) -> None:
         created = self.create()
@@ -1063,8 +1612,103 @@ class NovelOrchestrationServiceTests(
         )
 
         self.assertEqual(retried.status, "waiting_for_workflow")
-        self.assertNotEqual(retried.steps[0].workflow_run_id, old_run)
+        child_run_id = retried.steps[0].workflow_run_id
+        self.assertNotEqual(child_run_id, old_run)
         self.assertEqual(retried.steps[0].workflow_attempt, 2)
+        child = self.queue.run_storage.get_run(child_run_id)
+        self.assertEqual(child["parent_run_id"], old_run)
+        self.assertEqual(child["root_run_id"], old_run)
+        self.assertEqual(
+            child["request"]["metadata"]["resumed_from_run_id"],
+            old_run,
+        )
+        self.assertEqual(
+            child["request"]["metadata"]["checkpoint_content_length"],
+            len("正文 checkpoint。"),
+        )
+
+    def test_provider_402_preserves_draft_and_waits_for_explicit_retry(self) -> None:
+        created = self.create()
+        step = created.steps[0]
+        old_run = str(step.workflow_run_id)
+        draft = "保留的完整章节草稿。"
+        result = ChapterWorkflowResult(
+            status="review_failed",
+            draft=draft,
+            final_content=draft,
+            quality_gate_passed=False,
+            metadata={
+                "error": "Error code: 402 - Insufficient Balance",
+                "failed_stage": "review",
+                "termination_reason": "provider_insufficient_balance",
+            },
+        )
+        self.queue.run_storage.finalize_run(old_run, result)
+        self.queue.mark_terminal(old_run)
+
+        blocked = self.service.advance(
+            self.project.novel_id,
+            created.orchestration_id,
+            expected_revision=created.revision,
+        )
+
+        self.assertEqual(blocked.status, "failed")
+        self.assertIn("HTTP 402", blocked.error or "")
+        self.assertIn("explicitly retry", blocked.error or "")
+        self.assertEqual(blocked.steps[0].workflow_run_id, old_run)
+        retained = self.queue.run_storage.get_run(old_run)
+        self.assertEqual(retained["latest_content"], draft)
+        self.assertTrue(retained["resumable"])
+        self.assertFalse(retained["quality_gate_passed"])
+        self.assertEqual(
+            self.queue.get_control(old_run)["queue_status"],
+            "completed",
+        )
+
+        # Failed orchestrations are excluded from background recovery, so the
+        # provider is not called again until an explicit retry is requested.
+        self.assertEqual(
+            self.storage.list_runnable(limit=10),
+            [],
+        )
+
+        assessment = self.service.assess_recovery(
+            self.project.novel_id,
+            created.orchestration_id,
+            expected_revision=blocked.revision,
+        )
+        self.assertEqual(assessment.status, "blocked_by_review")
+        self.assertEqual(assessment.recommended_action, "retry")
+        self.assertTrue(assessment.retry_allowed)
+        self.assertIn(
+            "provider_insufficient_balance",
+            assessment.reasons,
+        )
+        self.assertTrue(assessment.evidence["draft_resumable"])
+        self.assertEqual(assessment.evidence["draft_characters"], len(draft))
+        retried = self.service.recover(
+            self.project.novel_id,
+            created.orchestration_id,
+            expected_revision=blocked.revision,
+            action="retry",
+        )
+        child_run_id = retried.steps[0].workflow_run_id
+        self.assertEqual(retried.status, "waiting_for_workflow")
+        self.assertNotEqual(child_run_id, old_run)
+        child = self.queue.run_storage.get_run(str(child_run_id))
+        self.assertEqual(child["parent_run_id"], old_run)
+        self.assertEqual(
+            child["request"]["metadata"]["resumed_from_run_id"],
+            old_run,
+        )
+        self.assertEqual(
+            child["request"]["metadata"]["checkpoint_content_length"],
+            len(draft),
+        )
+        self.assertEqual(
+            self.queue.run_storage.get_run(old_run)["latest_content"],
+            draft,
+        )
 
     def test_human_can_retry_without_accepting_candidate(self) -> None:
         created = self.create()

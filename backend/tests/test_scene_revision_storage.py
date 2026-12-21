@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-import unittest
-import uuid
-
+import hashlib
 import sqlite3
+import tempfile
+import unittest
 from pathlib import Path
 
 from app.workflows.schemas import (
@@ -19,16 +19,12 @@ from app.schema_migrations.service import SchemaMigrationService
 
 class SceneRevisionStorageTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.temp_dir = Path(".tmp") / f"scene-revision-{uuid.uuid4().hex}"
-        self.temp_dir.mkdir(parents=True, exist_ok=False)
+        directory = tempfile.TemporaryDirectory(prefix="scene-revision-")
+        self.addCleanup(directory.cleanup)
+        self.temp_dir = Path(directory.name)
         self.storage = WorkflowRunStorage(
             str(self.temp_dir / "workflow.db")
         )
-
-    def tearDown(self) -> None:
-        for path in self.temp_dir.glob("*"):
-            path.unlink()
-        self.temp_dir.rmdir()
 
     @staticmethod
     def _request() -> ChapterWorkflowRequest:
@@ -154,10 +150,49 @@ class SceneRevisionStorageTests(unittest.TestCase):
         )
         detail = self.storage.finalize_run(run["run_id"], result)
         self.assertEqual(len(detail["scene_revisions"]), 1)
-        self.assertEqual(len(detail["versions"]), 1)
+        self.assertEqual(len(detail["versions"]), 2)
+        self.assertEqual(detail["versions"][-1]["content"], "正文。")
         self.assertNotEqual(
             detail["scene_revisions"][0]["scene_revision_id"],
-            detail["versions"][0]["version_id"],
+            detail["versions"][-1]["version_id"],
+        )
+
+    def test_segmented_draft_persists_exact_compiled_chapter_version(self) -> None:
+        run = self.storage.create_run(self._request())
+        final_content = "第一场正文。\n\n第二场正文。"
+        result = ChapterWorkflowResult(
+            status="completed",
+            final_content=final_content,
+            quality_gate_passed=True,
+            workflow_steps=[
+                self._step(
+                    scene_revision_id="scene-rev-1",
+                    retry_index=0,
+                    content="第一场正文。",
+                    valid=True,
+                    committed=True,
+                    attempt_index=1,
+                    scene_order=1,
+                ),
+                self._step(
+                    scene_revision_id="scene-rev-2",
+                    retry_index=0,
+                    content="第二场正文。",
+                    valid=True,
+                    committed=True,
+                    attempt_index=2,
+                    scene_order=2,
+                ),
+            ],
+        )
+
+        detail = self.storage.finalize_run(run["run_id"], result)
+
+        self.assertEqual(len(detail["scene_revisions"]), 2)
+        self.assertEqual(detail["versions"][-1]["content"], final_content)
+        self.assertEqual(
+            detail["versions"][-1]["content_hash"],
+            hashlib.sha256(final_content.encode("utf-8")).hexdigest(),
         )
 
     def test_schema_v3_migration_creates_scene_revision_table(self) -> None:

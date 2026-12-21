@@ -88,6 +88,11 @@ test("pipeline stages expose stale and accepted state", () => {
   assert.equal(stages[5].detail, "1/2 章已接受");
 });
 
+test("workflow cancellation status has a localized label", () => {
+  assert.equal(statusLabel("cancelling"), "取消中");
+  assert.equal(statusLabel("cancelled"), "已取消");
+});
+
 test("latest approved revision ignores superseded candidates", () => {
   const result = latestApprovedRevision([
     { revision: 3, review_status: "superseded" },

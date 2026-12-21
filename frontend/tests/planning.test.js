@@ -71,6 +71,25 @@ test("planner generation preserves fixed coordinates", () => {
   assert.equal(chapter.max_tokens, 3000);
 });
 
+test("planner model follows the runtime Provider unless explicitly overridden", () => {
+  const configured = plannerGeneratePayload(
+    "novel_plan",
+    {},
+    "生成大纲",
+  );
+  assert.equal(configured.provider, "deepseek");
+  assert.equal(Object.hasOwn(configured, "model"), false);
+
+  const override = plannerGeneratePayload(
+    "novel_plan",
+    {},
+    "生成大纲",
+    { provider: "qwen_local", model: "qwen3:8b" },
+  );
+  assert.equal(override.provider, "qwen_local");
+  assert.equal(override.model, "qwen3:8b");
+});
+
 test("planner acceptance reuses candidate coordinates and source revisions", () => {
   const generated = {
     target: "chapter_plan",

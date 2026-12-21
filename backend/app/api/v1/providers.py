@@ -10,6 +10,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from pydantic import field_validator
 
 from app.llm.bootstrap import llm_manager, registry
+from app.llm.exceptions import ProviderConfigurationError
+from app.llm.policy import require_deepseek_text_model
 from app.llm.schemas import ProviderCatalogData, ProviderCatalogResponse
 
 
@@ -84,6 +86,22 @@ async def test_provider(payload: ProviderTestRequest) -> ProviderTestResponse:
 
     base_url = payload.base_url.strip().rstrip("/")
     started = time.perf_counter()
+
+    try:
+        require_deepseek_text_model(
+            "openai" if payload.protocol == "openai_compatible" else payload.protocol,
+            payload.model,
+        )
+    except ProviderConfigurationError:
+        return ProviderTestResponse(
+            data={
+                "ok": False,
+                "protocol": payload.protocol,
+                "model": payload.model,
+                "latency_ms": 0,
+                "error": "disabled_by_model_policy",
+            }
+        )
 
     async def probe() -> tuple[str, str]:
         if payload.protocol in {"ollama", "openai_compatible"}:

@@ -5,6 +5,14 @@ from app.novels.schemas import ChapterPlan, ChapterPlanSceneBeat
 from app.scene_engine import ScenePlan, ScenePlanner
 
 
+SUPPORTED_FIXTURE_PROFILES = (
+    "mystery",
+    "romance",
+    "fantasy",
+    "realism",
+)
+
+
 @dataclass(frozen=True)
 class BenchmarkScenario:
     scenario_id: str
@@ -14,9 +22,14 @@ class BenchmarkScenario:
 
 
 def build_scenarios(fixture_profile: str = "mystery") -> list[BenchmarkScenario]:
-    if fixture_profile not in {"mystery", "romance"}:
+    if fixture_profile not in SUPPORTED_FIXTURE_PROFILES:
         raise ValueError(f"unsupported benchmark fixture profile: {fixture_profile}")
-    label_prefix = "" if fixture_profile == "mystery" else "言情"
+    label_prefix = {
+        "mystery": "",
+        "romance": "言情",
+        "fantasy": "幻想",
+        "realism": "现实",
+    }[fixture_profile]
     return [
         BenchmarkScenario("short", f"{label_prefix}短章节", 1200, fixture_profile),
         BenchmarkScenario("medium", f"{label_prefix}中章节", 2400, fixture_profile),
@@ -110,6 +123,181 @@ def _build_romance_fixture(target_characters: int) -> tuple[ChapterPlan, ScenePl
     return plan, ScenePlanner().compile(plan)
 
 
+def _build_fantasy_fixture(target_characters: int) -> tuple[ChapterPlan, ScenePlan]:
+    beats = [
+        ChapterPlanSceneBeat(
+            beat_id="arrival",
+            order=1,
+            title="灰塔的星纹",
+            summary="阿岚进入坍塌的灰塔，发现沉睡多年的星纹正在苏醒。",
+            purpose="建立魔法异变目标并让阿岚取得通往云桥的线索。",
+            character_ids=["char_alan"],
+            location_id="loc_grey_tower",
+            metadata={
+                "rhythm": "build",
+                "required_terms": ["阿岚", "灰塔", "星纹"],
+                "reserved_terms": ["云桥", "龙印"],
+                "state_change_markers": ["苏醒"],
+                "state_change_type": "knowledge",
+                "turning_point": "阿岚确认星纹苏醒，并指向禁行的云桥。",
+                "exit_state": "阿岚知道灰塔异变与云桥另一端有关。",
+            },
+        ),
+        ChapterPlanSceneBeat(
+            beat_id="crossing",
+            order=2,
+            title="云桥的试炼",
+            summary="阿岚踏上云桥，被守桥人祁夜拦下并要求交出星纹线索。",
+            purpose="让线索引发阵营冲突，迫使阿岚决定是否保护祁夜。",
+            character_ids=["char_alan", "char_qiye"],
+            location_id="loc_cloud_bridge",
+            metadata={
+                "rhythm": "tension",
+                "required_terms": ["云桥", "祁夜"],
+                "reserved_terms": ["龙印"],
+                "state_change_markers": ["选择", "守护"],
+                "state_change_type": "decision",
+                "turning_point": "阿岚选择守护祁夜，并共同穿过正在崩裂的云桥。",
+                "exit_state": "阿岚暂时与祁夜结盟，准备查明龙印异变。",
+            },
+        ),
+        ChapterPlanSceneBeat(
+            beat_id="reveal",
+            order=3,
+            title="龙印的裂痕",
+            summary="祁夜展示龙印的裂痕，揭露王庭封印正在借阿岚的血脉松动。",
+            purpose="揭露异变代价并留下阿岚必须追查自身血脉的下一章问题。",
+            character_ids=["char_alan", "char_qiye"],
+            location_id="loc_cloud_bridge",
+            metadata={
+                "rhythm": "revelation",
+                "required_terms": ["龙印", "封印"],
+                "state_change_markers": ["裂痕", "血脉"],
+                "state_change_type": "knowledge",
+                "turning_point": "阿岚发现龙印裂痕会回应自己的血脉。",
+                "exit_state": "阿岚决定在王庭察觉前查清血脉与封印的关系。",
+            },
+        ),
+    ]
+    plan = ChapterPlan(
+        chapter_plan_id="benchmark-fantasy-chapter-001",
+        novel_id="benchmark-fantasy-novel",
+        arc_id="benchmark-fantasy-arc-001",
+        volume_number=1,
+        arc_number=1,
+        chapter_number=7,
+        revision=1,
+        source_project_revision=1,
+        source_story_bible_revision=1,
+        source_novel_plan_revision=1,
+        source_story_arc_revision=1,
+        title="星纹与龙印",
+        objective="让灰塔异变从个人探索升级为王庭封印与血脉危机。",
+        summary="阿岚追随苏醒的星纹穿过云桥，发现龙印裂痕会回应自己的血脉。",
+        pov_character_id="char_alan",
+        pov_character_name="阿岚",
+        opening_state="阿岚只知道灰塔已经沉寂多年，不明白星纹为何再次发光。",
+        closing_state="阿岚决定查清自身血脉与王庭封印的关系。",
+        conflict="阿岚需要祁夜带路，却无法判断守桥人是否忠于王庭。",
+        reveal="王庭龙印的裂痕会回应阿岚的血脉。",
+        hook="封印松动也许不是灾难，而是有人等待已久的召唤。",
+        scene_beats=beats,
+        target_word_count=target_characters,
+        created_at="2026-01-01T00:00:00+00:00",
+        updated_at="2026-01-01T00:00:00+00:00",
+    )
+    return plan, ScenePlanner().compile(plan)
+
+
+def _build_realism_fixture(target_characters: int) -> tuple[ChapterPlan, ScenePlan]:
+    beats = [
+        ChapterPlanSceneBeat(
+            beat_id="arrival",
+            order=1,
+            title="医院的缴费单",
+            summary="林雯在医院整理父亲的缴费单，发现老厂区补偿款从未到账。",
+            purpose="建立家庭经济压力并让林雯取得第一份可核对的欠款证据。",
+            character_ids=["char_linwen"],
+            location_id="loc_city_hospital",
+            metadata={
+                "rhythm": "build",
+                "required_terms": ["林雯", "医院", "缴费单"],
+                "reserved_terms": ["社区", "录音"],
+                "state_change_markers": ["欠款"],
+                "state_change_type": "knowledge",
+                "turning_point": "林雯确认补偿款欠款足以覆盖父亲下一阶段治疗。",
+                "exit_state": "林雯掌握了补偿款未到账的缴费与欠款证据。",
+            },
+        ),
+        ChapterPlanSceneBeat(
+            beat_id="crossing",
+            order=2,
+            title="社区听证会",
+            summary="林雯带着缴费单参加社区听证会，周启劝她接受延期协议。",
+            purpose="把家庭困境推向公共冲突，迫使林雯在立即签字与继续追查之间选择。",
+            character_ids=["char_linwen", "char_zhouqi"],
+            location_id="loc_community_hall",
+            metadata={
+                "rhythm": "tension",
+                "required_terms": ["社区", "周启"],
+                "reserved_terms": ["录音"],
+                "state_change_markers": ["选择", "签字"],
+                "state_change_type": "decision",
+                "turning_point": "林雯选择不在延期协议上签字，要求公开原始会议记录。",
+                "exit_state": "林雯拒绝私下和解，并迫使周启面对公开记录。",
+            },
+        ),
+        ChapterPlanSceneBeat(
+            beat_id="reveal",
+            order=3,
+            title="录音里的证词",
+            summary="周启交出一段录音，证明改造会议曾承诺优先支付医疗困难家庭。",
+            purpose="揭露制度承诺与现实执行的落差，并留下公开证词的代价。",
+            character_ids=["char_linwen", "char_zhouqi"],
+            location_id="loc_community_hall",
+            metadata={
+                "rhythm": "revelation",
+                "required_terms": ["录音", "改造"],
+                # These are explicit alternative evidence phrases for the
+                # same knowledge transition. Real prose may describe learning
+                # the recorded promise without calling it testimony.
+                "state_change_markers": ["证词", "隐瞒", "承诺"],
+                "state_change_type": "knowledge",
+                "turning_point": "林雯从录音中听见被隐瞒的优先支付承诺。",
+                "exit_state": "林雯决定公开证词，同时承担父亲治疗可能继续延误的风险。",
+            },
+        ),
+    ]
+    plan = ChapterPlan(
+        chapter_plan_id="benchmark-realism-chapter-001",
+        novel_id="benchmark-realism-novel",
+        arc_id="benchmark-realism-arc-001",
+        volume_number=1,
+        arc_number=1,
+        chapter_number=7,
+        revision=1,
+        source_project_revision=1,
+        source_story_bible_revision=1,
+        source_novel_plan_revision=1,
+        source_story_arc_revision=1,
+        title="欠款与证词",
+        objective="让家庭医疗压力升级为对老厂区改造承诺的公开追问。",
+        summary="林雯追查父亲的补偿款，在社区听证会上取得一段被隐瞒的会议录音。",
+        pov_character_id="char_linwen",
+        pov_character_name="林雯",
+        opening_state="林雯只知道父亲的治疗费不足，不确定补偿款卡在什么环节。",
+        closing_state="林雯决定公开录音证词，并承担继续追查的现实代价。",
+        conflict="林雯急需治疗费，但签署延期协议会放弃追查补偿承诺的机会。",
+        reveal="改造会议曾承诺优先支付医疗困难家庭，却有人隐瞒了记录。",
+        hook="公开录音能推动补偿，也可能让父亲失去眼前唯一的照护资源。",
+        scene_beats=beats,
+        target_word_count=target_characters,
+        created_at="2026-01-01T00:00:00+00:00",
+        updated_at="2026-01-01T00:00:00+00:00",
+    )
+    return plan, ScenePlanner().compile(plan)
+
+
 def build_chapter_fixture(
     target_characters: int = 2400,
     fixture_profile: str = "mystery",
@@ -120,6 +308,10 @@ def build_chapter_fixture(
         raise ValueError("target_characters must allow three scenes")
     if fixture_profile == "romance":
         return _build_romance_fixture(target_characters)
+    if fixture_profile == "fantasy":
+        return _build_fantasy_fixture(target_characters)
+    if fixture_profile == "realism":
+        return _build_realism_fixture(target_characters)
     if fixture_profile != "mystery":
         raise ValueError(f"unsupported benchmark fixture profile: {fixture_profile}")
     beats = [
@@ -138,14 +330,14 @@ def build_chapter_fixture(
                 "state_change_markers": ["暗号"],
                 "state_change_type": "knowledge",
                 "turning_point": "沈璃确认暗号来自林昭。",
-                "exit_state": "沈璃掌握了指向北门的暗号。",
+                "exit_state": "沈璃掌握了指向北门第三班货签的暗号。",
             },
         ),
         ChapterPlanSceneBeat(
             beat_id="crossing",
             order=2,
             title="北门的盘问",
-            summary="沈璃带着暗号前往北门，被守卫盘问并迫使林昭现身。",
+            summary="沈璃带着指向北门第三班货签的暗号前往北门，被守卫盘问并迫使林昭现身。",
             purpose="让线索带来阻力，迫使沈璃在信任与真相之间做选择。",
             character_ids=["char_shenli", "char_linzhao"],
             location_id="loc_north_gate",
@@ -158,7 +350,7 @@ def build_chapter_fixture(
                 # one, while the benchmark keeps the choice auditable.
                 "state_change_markers": ["选择", "决定"],
                 "state_change_type": "decision",
-                "turning_point": "沈璃选择替林昭挡下一句盘问。",
+                "turning_point": "沈璃用暗号指向的北门第三班货签替林昭挡下一句盘问。",
                 "exit_state": "沈璃暂时替林昭隐瞒了暗号来源。",
             },
         ),

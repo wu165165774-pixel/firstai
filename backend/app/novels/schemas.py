@@ -234,6 +234,29 @@ class BookBrief(BaseModel):
     updated_at: str
 
 
+class BookBriefRevision(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    novel_id: str
+    revision: int = Field(ge=1)
+    source_project_revision: int = Field(ge=1)
+    content_hash: str
+    snapshot_hash: str
+    snapshot: BookBrief
+    origin: Literal["project_create", "project_update", "legacy_baseline"]
+    created_at: str
+
+
+class BookBriefProjectSource(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    novel_id: str
+    project_revision: int = Field(ge=1)
+    brief_revision: int = Field(ge=1)
+    content_hash: str
+    captured_at: str
+
+
 class StoryBibleUpdate(BaseModel):
     expected_revision: int | None = Field(default=None, ge=1)
     world: dict[str, Any] | None = None
@@ -409,11 +432,37 @@ class EntityResolution(BaseModel):
 class NovelPlanPlotBeat(BaseModel):
     beat_id: str = Field(min_length=1, max_length=128)
     order: int = Field(ge=1, le=100_000)
+    target_chapter: int | None = Field(default=None, ge=1, le=1_000_000)
     title: str = Field(min_length=1, max_length=256)
     summary: str = Field(default="", max_length=8000)
     purpose: str = Field(default="", max_length=4000)
     character_ids: list[str] = Field(default_factory=list)
-    metadata: dict[str, Any] = Field(default_factory=dict)
+    metadata: dict[str, Any] = Field(
+        default_factory=dict,
+        json_schema_extra={
+            "description": (
+                "For a per-chapter progression Brief, include a text-bound "
+                "chapter_progression object with kind, subject, before, after, and cause."
+            ),
+            "properties": {
+                "chapter_progression": {
+                    "type": "object",
+                    "properties": {
+                        "kind": {
+                            "type": "string",
+                            "enum": ["evidence", "relationship", "action"],
+                        },
+                        "subject": {"type": "string", "minLength": 1},
+                        "before": {"type": "string", "minLength": 1},
+                        "after": {"type": "string", "minLength": 1},
+                        "cause": {"type": "string", "minLength": 1},
+                    },
+                    "required": ["kind", "subject", "before", "after", "cause"],
+                    "additionalProperties": False,
+                }
+            },
+        },
+    )
 
 
 class NovelPlanCharacterArc(BaseModel):
@@ -678,6 +727,24 @@ class BookBriefResponse(BaseModel):
     code: int = 0
     message: str = "success"
     data: BookBrief
+
+
+class BookBriefRevisionResponse(BaseModel):
+    code: int = 0
+    message: str = "success"
+    data: BookBriefRevision
+
+
+class BookBriefRevisionListResponse(BaseModel):
+    code: int = 0
+    message: str = "success"
+    data: list[BookBriefRevision] = Field(default_factory=list)
+
+
+class BookBriefProjectSourceResponse(BaseModel):
+    code: int = 0
+    message: str = "success"
+    data: BookBriefProjectSource
 
 
 class NovelEntityResponse(BaseModel):

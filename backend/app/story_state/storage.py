@@ -19,6 +19,8 @@ from .schemas import (
     StoryStateProjectionJob,
     StoryStatePlan,
     StoryStatePlanRecord,
+    StoryStateScheduleRepairSource,
+    StoryStateScheduleRepairPreviewRequest,
 )
 
 
@@ -635,14 +637,6 @@ class StoryStateStorage:
                     "before this chapter can be projected: chapter "
                     f"{pending_before['chapter_number']}."
                 )
-            existing = conn.execute(
-                "SELECT * FROM chapter_state_deltas WHERE delta_id = ?",
-                (delta.delta_id,),
-            ).fetchone()
-            if existing is not None and existing["delta_digest"] != digest:
-                raise StoryStateConflictError(
-                    f"Stable ChapterStateDelta ID collision: {delta.delta_id}"
-                )
             coordinate = conn.execute(
                 """
                 SELECT * FROM chapter_state_deltas
@@ -650,6 +644,22 @@ class StoryStateStorage:
                 """,
                 (delta.manuscript_chapter_id, delta.manuscript_revision),
             ).fetchone()
+            existing = conn.execute(
+                "SELECT * FROM chapter_state_deltas WHERE delta_id = ?",
+                (delta.delta_id,),
+            ).fetchone()
+            if (
+                existing is not None
+                and existing["delta_digest"] != digest
+                and not (
+                    existing["status"] == "needs_revalidation"
+                    and coordinate is not None
+                    and coordinate["delta_id"] == delta.delta_id
+                )
+            ):
+                raise StoryStateConflictError(
+                    f"Stable ChapterStateDelta ID collision: {delta.delta_id}"
+                )
             if coordinate is not None and coordinate["delta_id"] != delta.delta_id:
                 raise StoryStateConflictError(
                     "Accepted Manuscript revision already has a different "
@@ -724,11 +734,11 @@ class StoryStateStorage:
                 conn.execute(
                     """
                     UPDATE chapter_state_deltas
-                    SET status = 'validated', invalidated_by_delta_id = NULL,
-                        updated_at = ?
+                    SET delta_digest = ?, delta_json = ?, status = 'validated',
+                        invalidated_by_delta_id = NULL, updated_at = ?
                     WHERE delta_id = ?
                     """,
-                    (now, delta.delta_id),
+                    (digest, _json_dump(delta), now, delta.delta_id),
                 )
             snapshot = self._rebuild_snapshot(conn, delta.novel_id, now)
             row = conn.execute(
@@ -846,6 +856,47 @@ class StoryStateStorage:
             conn.commit()
         return self._build_snapshot(novel_id, 1, rows)
 
+    def recent_grounding_sources(
+        self, snapshot: NovelStateSnapshot,
+    ) -> list[tuple[ChapterStateDelta, dict[str, Any]]]:
+        """Read recent applied changes and their still-accepted prose in one statement."""
+        ids = snapshot.applied_delta_ids[-24:]
+        if not ids:
+            return []
+        placeholders = ",".join("?" for _ in ids)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT d.delta_id, d.delta_digest, d.delta_json, c.chapter_number,
+                       c.manuscript_chapter_id, c.accepted_revision, r.content, r.content_hash
+                FROM chapter_state_deltas d
+                JOIN manuscript_chapters c
+                  ON c.manuscript_chapter_id = d.manuscript_chapter_id
+                 AND c.novel_id = d.novel_id AND c.chapter_number = d.chapter_number
+                 AND c.accepted_revision = d.manuscript_revision
+                JOIN manuscript_revisions r
+                  ON r.manuscript_chapter_id = c.manuscript_chapter_id
+                 AND r.revision = c.accepted_revision
+                WHERE d.novel_id = ? AND d.status = 'validated'
+                  AND d.delta_id IN ({placeholders})
+                ORDER BY d.chapter_number, d.manuscript_chapter_id, d.manuscript_revision, d.delta_id
+                """, (snapshot.novel_id, *ids),
+            ).fetchall()
+        if [r["delta_id"] for r in rows] != ids:
+            raise StoryStateConflictError("Accepted grounding sources changed after snapshot.")
+        sources = []
+        for row in rows:
+            delta = ChapterStateDelta.model_validate_json(row["delta_json"])
+            if (delta.novel_id != snapshot.novel_id or delta.delta_id != row["delta_id"]
+                    or delta.chapter_number != row["chapter_number"]
+                    or delta.chapter_number > snapshot.through_chapter
+                    or delta.manuscript_chapter_id != row["manuscript_chapter_id"]
+                    or delta.manuscript_revision != row["accepted_revision"]
+                    or self._delta_digest(delta) != row["delta_digest"]):
+                raise StoryStateConflictError("Accepted grounding delta does not match its source.")
+            sources.append((delta, dict(row)))
+        return sources
+
     def list_deltas(
         self,
         novel_id: str,
@@ -904,6 +955,85 @@ class StoryStateStorage:
             ).fetchone()
         return int(row["next_revision"])
 
+    def _schedule_repair_candidate(
+        self, conn: sqlite3.Connection, novel_id: str,
+        request: StoryStateScheduleRepairPreviewRequest, *, allow_replay: bool = False,
+    ) -> StoryStatePlan:
+        from app.novels.storage import NovelProjectStorage
+        from .schedule import character_schedule_repair_candidate
+
+        base_row = conn.execute(
+            "SELECT * FROM story_state_plans WHERE novel_id=? AND plan_id=?",
+            (novel_id, request.expected_plan_id),
+        ).fetchone()
+        current_row = conn.execute(
+            "SELECT * FROM story_state_plans WHERE novel_id=? AND is_current=1", (novel_id,),
+        ).fetchone()
+        if base_row is None or current_row is None:
+            raise StoryStateConflictError("Schedule repair base plan no longer matches.")
+        base = self._plan_from_row(base_row)
+        current = self._plan_from_row(current_row)
+        if (base.plan.plan_revision != request.expected_plan_revision
+                or base.plan_digest != request.expected_plan_digest):
+            raise StoryStateConflictError("Schedule repair base revision/digest mismatch.")
+        replay = (
+            allow_replay and isinstance(current.plan.source, StoryStateScheduleRepairSource)
+            and current.plan.source.source_id == base.plan_id
+            and current.plan.source.source_revision == base.plan.plan_revision
+            and current.plan.source.base_plan_digest == base.plan_digest
+        )
+        if current.plan_id != base.plan_id and not replay:
+            raise StoryStateConflictError("Schedule repair current plan revision conflict.")
+        book_end = max((item.resolution_chapter_end for item in base.plan.threads), default=0)
+        rows = conn.execute(
+            """
+            SELECT c.*, p.revision AS current_project_revision,
+                   b.revision AS current_story_bible_revision,
+                   pl.revision AS current_novel_plan_revision,
+                   a.revision AS current_story_arc_revision,
+                   a.volume_number AS current_volume_number, a.arc_number AS current_arc_number
+            FROM chapter_plans c
+            JOIN novel_projects p ON p.novel_id=c.novel_id
+            JOIN story_bibles b ON b.novel_id=c.novel_id
+            JOIN novel_plans pl ON pl.novel_id=c.novel_id
+            JOIN story_arcs a ON a.novel_id=c.novel_id AND a.arc_id=c.arc_id
+            WHERE c.novel_id=? AND c.chapter_number<=?
+              AND COALESCE(json_extract(c.metadata_json, '$.archived'), 0)!=1
+            ORDER BY c.chapter_number, c.chapter_plan_id
+            """, (novel_id, book_end),
+        ).fetchall()
+        try:
+            candidate = character_schedule_repair_candidate(
+                base, [NovelProjectStorage._chapter_plan_from_row(row) for row in rows],
+            )
+        except ValueError as exc:
+            raise StoryStateConflictError(str(exc)) from exc
+        if not replay:
+            # Inspect accepted ledgers, not just a potentially stale snapshot.
+            changed_ids = {
+                new.thread_id for old, new in zip(base.plan.threads, candidate.threads, strict=True)
+                if old.open_chapter != new.open_chapter
+            }
+            deltas = conn.execute(
+                "SELECT delta_json FROM chapter_state_deltas WHERE novel_id=? AND status!='retracted'",
+                (novel_id,),
+            ).fetchall()
+            if any(
+                change.get("thread_id") in changed_ids
+                for row in deltas for change in json.loads(row[0]).get("thread_changes", [])
+            ):
+                raise StoryStateConflictError("Schedule repair cannot move an already occurred character thread.")
+        return candidate
+
+    def preview_character_schedule_repair(
+        self, novel_id: str, request: StoryStateScheduleRepairPreviewRequest, *, allow_replay: bool = False,
+    ) -> StoryStatePlan:
+        with self._connect() as conn:
+            conn.execute("BEGIN")
+            candidate = self._schedule_repair_candidate(conn, novel_id, request, allow_replay=allow_replay)
+            conn.commit()
+        return candidate
+
     def save_plan(self, plan: StoryStatePlan) -> StoryStatePlanRecord:
         digest = hashlib.sha256(
             _json_dump(plan).encode("utf-8")
@@ -921,6 +1051,15 @@ class StoryStateStorage:
         now = _utc_now()
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if isinstance(source, StoryStateScheduleRepairSource):
+                expected = self._schedule_repair_candidate(
+                    conn, plan.novel_id, StoryStateScheduleRepairPreviewRequest(
+                        expected_plan_id=source.source_id, expected_plan_revision=source.source_revision,
+                        expected_plan_digest=source.base_plan_digest,
+                    ), allow_replay=True,
+                )
+                if expected.model_dump(mode="json") != plan.model_dump(mode="json"):
+                    raise StoryStateConflictError("Schedule repair candidate/source changed before atomic save.")
             existing = conn.execute(
                 """
                 SELECT * FROM story_state_plans

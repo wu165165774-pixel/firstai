@@ -9,6 +9,9 @@ from fastapi import (
 
 from app.novels.schemas import (
     BookBriefResponse,
+    BookBriefProjectSourceResponse,
+    BookBriefRevisionListResponse,
+    BookBriefRevisionResponse,
     BookBriefUpdate,
     ChapterPlanCreate,
     ChapterPlanListResponse,
@@ -77,7 +80,10 @@ def _conflict(exc: Exception) -> HTTPException:
 async def create_novel_project(
     payload: NovelProjectCreate,
 ) -> NovelProjectResponse:
-    project = service.create_project(payload)
+    try:
+        project = service.create_project(payload)
+    except NovelRevisionConflictError as exc:
+        raise _conflict(exc) from exc
     return NovelProjectResponse(data=project)
 
 
@@ -175,6 +181,52 @@ async def update_book_brief(
     except NovelRevisionConflictError as exc:
         raise _conflict(exc) from exc
     return BookBriefResponse(data=brief)
+
+
+@router.get(
+    "/{novel_id}/book-brief/revisions",
+    response_model=BookBriefRevisionListResponse,
+)
+async def list_book_brief_revisions(
+    novel_id: str,
+    limit: int = Query(default=100, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+) -> BookBriefRevisionListResponse:
+    try:
+        revisions = service.list_book_brief_revisions(novel_id, limit=limit, offset=offset)
+    except NovelProjectNotFoundError as exc:
+        raise _not_found(exc) from exc
+    except NovelRevisionConflictError as exc:
+        raise _conflict(exc) from exc
+    return BookBriefRevisionListResponse(data=revisions)
+
+
+@router.get(
+    "/{novel_id}/book-brief/revisions/{revision}",
+    response_model=BookBriefRevisionResponse,
+)
+async def get_book_brief_revision(novel_id: str, revision: int) -> BookBriefRevisionResponse:
+    try:
+        result = service.get_book_brief_revision(novel_id, revision)
+    except NovelProjectNotFoundError as exc:
+        raise _not_found(exc) from exc
+    except NovelRevisionConflictError as exc:
+        raise _conflict(exc) from exc
+    return BookBriefRevisionResponse(data=result)
+
+
+@router.get(
+    "/{novel_id}/book-brief/sources/{project_revision}",
+    response_model=BookBriefProjectSourceResponse,
+)
+async def get_book_brief_source(novel_id: str, project_revision: int) -> BookBriefProjectSourceResponse:
+    try:
+        result = service.get_book_brief_project_source(novel_id, project_revision)
+    except NovelProjectNotFoundError as exc:
+        raise _not_found(exc) from exc
+    except NovelRevisionConflictError as exc:
+        raise _conflict(exc) from exc
+    return BookBriefProjectSourceResponse(data=result)
 
 
 @router.get(
@@ -603,6 +655,7 @@ async def list_chapter_plans(
         ge=1,
         le=10_000,
     ),
+    include_archived: bool = Query(default=False),
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
 ) -> ChapterPlanListResponse:
@@ -611,6 +664,7 @@ async def list_chapter_plans(
             novel_id,
             arc_id=arc_id,
             volume_number=volume_number,
+            include_archived=include_archived,
             limit=limit,
             offset=offset,
         )

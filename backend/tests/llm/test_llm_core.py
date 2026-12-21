@@ -1,3 +1,4 @@
+import asyncio
 import pytest
 from app.llm.base import BaseChatProvider
 from app.llm.exceptions import ProviderAlreadyRegisteredError, ProviderNotFoundError
@@ -26,13 +27,14 @@ def test_chat_message():
     message = ChatMessage(role="user", content="hello")
     assert message.role == "user"
 
-@pytest.mark.asyncio
-async def test_manager_chat():
+def test_manager_chat():
     registry = ProviderRegistry()
-    registry.register("fake", FakeProvider)
-    response = await LLMManager(registry).chat(
-        "fake",
-        ChatRequest(messages=[ChatMessage(role="user", content="hello")]),
+    registry.register("deepseek", FakeProvider)
+    response = asyncio.run(
+        LLMManager(registry).chat(
+            "deepseek",
+            ChatRequest(messages=[ChatMessage(role="user", content="hello")]),
+        )
     )
     assert response.content == "hello"
     assert response.provider == "fake"

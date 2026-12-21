@@ -36,6 +36,11 @@ from app.blueprints.schemas import (
     BlueprintSemanticAdvisoryRequest,
     BlueprintSemanticAdvisoryResponse,
 )
+from app.blueprints.critic_advisory import (
+    BlueprintCriticAdvisoryError,
+    BlueprintCriticAdvisoryRequest,
+    BlueprintCriticAdvisoryResponse,
+)
 from app.blueprints.service import (
     BlueprintBriefNotReadyError,
     BlueprintCandidateValidationError,
@@ -51,6 +56,9 @@ from app.blueprints.storage import (
 from app.novels.storage import NovelProjectNotFoundError
 from app.planner.parser import PlannerOutputError
 from app.story_bible_generation.parser import StoryBibleOutputError
+from app.story_bible_generation.grounding_review import (
+    StoryBibleGroundingReviewError,
+)
 
 
 router = APIRouter(prefix="/novels/{novel_id}/blueprints")
@@ -931,6 +939,39 @@ async def run_blueprint_semantic_coverage_advisory(
 
 
 @router.post(
+    "/runs/{run_id}/candidate/critic-advisory",
+    response_model=BlueprintCriticAdvisoryResponse,
+)
+async def run_blueprint_critic_coverage_advisory(
+    novel_id: str,
+    run_id: str,
+    payload: BlueprintCriticAdvisoryRequest,
+) -> BlueprintCriticAdvisoryResponse:
+    try:
+        report = await _service().coverage_critic_advisory(
+            novel_id,
+            run_id,
+            payload,
+        )
+    except (
+        NovelProjectNotFoundError,
+        BlueprintRunNotFoundError,
+    ) as exc:
+        raise _not_found(exc) from exc
+    except (
+        BlueprintRunConflictError,
+        BlueprintSourceStaleError,
+    ) as exc:
+        raise _conflict(exc) from exc
+    except BlueprintCriticAdvisoryError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(exc),
+        ) from exc
+    return BlueprintCriticAdvisoryResponse(data=report)
+
+
+@router.post(
     "/runs/{run_id}/resume",
     response_model=BlueprintRunResponse,
 )
@@ -951,9 +992,15 @@ async def resume_blueprint_run(
         BlueprintSourceStaleError,
     ) as exc:
         raise _conflict(exc) from exc
+    except BlueprintCandidateValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
     except (
         StoryBibleOutputError,
         PlannerOutputError,
+        StoryBibleGroundingReviewError,
     ) as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,

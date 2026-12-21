@@ -14,6 +14,8 @@ import { promptRevisionSummary } from "../lib/prompts.js";
 const props = defineProps({
   novelId: { type: String, required: true },
   workspace: { type: Object, required: true },
+  provider: { type: String, default: "deepseek" },
+  model: { type: String, default: "" },
 });
 const emit = defineEmits(["notice", "refresh"]);
 
@@ -183,8 +185,8 @@ async function generateCandidate() {
     const result = target.value === "story_bible"
       ? await api.generateStoryBibleCandidate(props.novelId, {
           instruction: String(instruction.value || "").trim(),
-          provider: "qwen_local",
-          model: "qwen3:8b",
+          provider: props.provider || "deepseek",
+          ...(props.model ? { model: props.model } : {}),
           use_memory: false,
           reasoning_effort: "medium",
           temperature: 0.25,
@@ -192,7 +194,12 @@ async function generateCandidate() {
         })
       : await api.generatePlanCandidate(
           props.novelId,
-          plannerGeneratePayload(target.value, editor, instruction.value),
+          plannerGeneratePayload(
+            target.value,
+            editor,
+            instruction.value,
+            { provider: props.provider, model: props.model },
+          ),
         );
     generated.value = result;
     candidateText.value = JSON.stringify(result.candidate, null, 2);
@@ -342,7 +349,7 @@ watch(
     </form>
 
     <aside class="planner-panel panel">
-      <p class="eyebrow">LOCAL QWEN PLANNER</p>
+      <p class="eyebrow">AI PLANNER</p>
       <h2>候选生成与审核</h2>
       <template>
         <p class="planner-help">生成只返回经过校验的 candidate，接受前不会写入数据库。Story Bible 接受后会自动注册并对齐角色、地点等规范实体。</p>
@@ -351,7 +358,7 @@ watch(
         </label>
         <div v-if="plannerGate" class="planner-gate">{{ plannerGate }}</div>
         <button type="button" class="wide-button" :disabled="busy || Boolean(plannerGate)" @click="generateCandidate">
-          {{ busy === 'generate' ? 'Qwen 生成中…' : '生成候选' }}
+          {{ busy === 'generate' ? 'AI 生成中…' : '生成候选' }}
         </button>
         <template v-if="generated">
           <div class="candidate-meta">

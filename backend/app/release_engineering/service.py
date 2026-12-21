@@ -3,12 +3,18 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import math
+import os
 import re
+import subprocess
+import tempfile
 import tomllib
 import zipfile
 
 from pathlib import Path, PurePosixPath
 from typing import Any
+
+from app.schema_version import CURRENT_SCHEMA_VERSION
 
 
 RELEASE_FORMAT = "novelforge-source-release"
@@ -26,10 +32,74 @@ _DIRECT_REQUIREMENT = re.compile(
     r"^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^]]+\])?"
 )
 _IMAGE_DIGEST = re.compile(r"^[^\s@]+@sha256:[0-9a-f]{64}$")
+_SCRIPT_PATH_REFERENCE = re.compile(
+    r"(?:(backend/)?scripts/)([A-Za-z0-9_.-]+\.(?:py|ps1))"
+)
 _ACTION_PIN = re.compile(
     r"^\s*-?\s*uses:\s*([^@\s]+)@([0-9a-f]{40})(?:\s+#.*)?$"
 )
 _ZIP_TIMESTAMP = (1980, 1, 1, 0, 0, 0)
+
+# Only test source and shared fixtures used by the distributed drills belong
+# in the ZIP. Databases, local notebooks and test output stay on the host.
+_DRILL_INPUTS = {
+    "scripts/sprint10e_v1_release_drill.ps1": (
+        "docker-compose.yml", "docker-compose.worker.yml",
+        "docker-compose.test-isolated.yml", "backend/Dockerfile.test",
+        "backend/requirements-test.lock", "backend/pytest.ini",
+        "backend/scripts/recheck_benchmark_review.py",
+        "backend/tests/__init__.py", "backend/tests/roadmap_autobook_fixture.py",
+        "backend/tests/sqlite_test_utils.py",
+        "backend/tests/test_release_engineering.py", "backend/tests/test_dependency_lock.py",
+        "backend/tests/test_schema_migrations.py", "backend/tests/test_plugin_catalog.py",
+        "backend/tests/test_plugin_runtime.py", "frontend/tests/api.test.js",
+    ),
+    "scripts/sprint11h_book_revision_multicontainer_drill.ps1": (
+        "docker-compose.book-revision-drill.yml", "backend/tests/__init__.py",
+        "backend/tests/book_revision_multi_container_probe.py",
+    ),
+}
+
+_PUBLISHED_OPERATIONS = (
+    "docs/operations/RELEASE.md",
+    "docs/operations/R8_QUALITY_ACCEPTANCE.md",
+    "docs/operations/R8_ISOLATED_BOOK_RUN.md",
+    "docs/operations/EDITION_STATE_RECOVERY.md",
+    "docs/operations/EDITION_BOOK_REVISION.md",
+)
+
+# These entry points are imported by the public runners and operations guides.
+# Keep historical single-book repairs and local experiments out of distributions.
+_BACKEND_TOOLS = frozenset({
+    "audit_blueprint_plan_deepseek.py",
+    "audit_edition_continuity_deepseek.py",
+    "bootstrap_review_database.py",
+    "prepare_r8_isolated_book.py",
+    "r8_autobook.py",
+    "r8_author_design.py",
+    "r8_autobook_status.py",
+    "r8_blueprint_evidence.py",
+    "r8_book_revision.py",
+    "r8_chapter_plan_repair.py",
+    "r8_chapter_replay.py",
+    "r8_edition_human_review.py",
+    "r8_edition_plan_preview.py",
+    "r8_edition_resume.py",
+    "r8_edition_state_recovery.py",
+    "r8_fixed_brief_policy.py",
+    "r8_isolated_recovery_drill.py",
+    "r8_plan_revision_branch.py",
+    "r8_requirement_review.py",
+    "r8_revised_edition.py",
+    "run_blueprint_creative_proposal.py",
+    "run_blueprint_critic_advisory.py",
+    "run_brief_history_migration_drill.py",
+    "run_restored_brief_runtime_drill.py",
+    "verify_auth_runtime.py",
+})
+
+# Needed by offline benchmark regression, never installed in production.
+_TEST_ONLY_TOOLS = frozenset({"recheck_benchmark_review.py"})
 
 
 class ReleaseValidationError(RuntimeError):
@@ -45,6 +115,13 @@ def _json_bytes(value: Any) -> bytes:
 
 def _sha256(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
+
+
+def _line_ending_stable_sha256(value: bytes) -> str:
+    """Hash UTF-8 text independent of BOM and Git line-ending conversion."""
+    if value.startswith(b"\xef\xbb\xbf"):
+        value = value[3:]
+    return _sha256(value.replace(b"\r\n", b"\n").replace(b"\r", b"\n"))
 
 
 class ReleaseEngineeringService:
@@ -64,6 +141,392 @@ class ReleaseEngineeringService:
                 f"Release metadata must be an object: {relative}"
             )
         return value
+
+    def promote_10e_acceptance(self, source: str | Path) -> dict[str, Any]:
+        """Register a verified clean-checkout isolated 10E run without editing it."""
+        data_path = self.repo_root / "data"
+        isolated_path = data_path / "isolated_acceptance_runs"
+        if data_path.is_symlink() or isolated_path.is_symlink():
+            raise ReleaseValidationError(
+                "10E acceptance paths must not use directory symlinks."
+            )
+        try:
+            isolated_root = isolated_path.resolve(strict=True)
+            isolated_root.relative_to(self.repo_root)
+        except (OSError, ValueError) as exc:
+            raise ReleaseValidationError(
+                "10E evidence directory must remain under the repository data directory."
+            ) from exc
+        try:
+            source_path = Path(source)
+            if not source_path.is_absolute():
+                source_path = self.repo_root / source_path
+            source_path = source_path.resolve(strict=True)
+            source_path.relative_to(isolated_root)
+        except (OSError, ValueError) as exc:
+            raise ReleaseValidationError(
+                "10E evidence must be an existing file under data/isolated_acceptance_runs."
+            ) from exc
+        if not source_path.is_file():
+            raise ReleaseValidationError("10E evidence must be a regular file.")
+
+        try:
+            output_parent = (self.repo_root / "data").resolve(strict=True)
+            output_parent.relative_to(self.repo_root)
+        except (OSError, ValueError) as exc:
+            raise ReleaseValidationError(
+                "10E acceptance output directory must remain under the repository."
+            ) from exc
+        output_path = output_parent / "sprint10e_acceptance.json"
+
+        root = self._git_root()
+        if root is None or root != self.repo_root:
+            raise ReleaseValidationError(
+                "10E acceptance registration requires the repository Git root."
+            )
+
+        def git_output(*arguments: str) -> str:
+            result = subprocess.run(
+                ["git", "-C", str(self.repo_root), *arguments],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            if result.returncode != 0:
+                raise ReleaseValidationError(
+                    "Could not verify the current 10E source checkout."
+                )
+            return result.stdout.strip()
+
+        status = git_output("status", "--porcelain=v1", "--untracked-files=all")
+        if status:
+            raise ReleaseValidationError(
+                "10E acceptance can only be registered from a clean source checkout."
+            )
+        source_commit = git_output("rev-parse", "HEAD").lower()
+        if re.fullmatch(r"[0-9a-f]{40}", source_commit) is None:
+            raise ReleaseValidationError("Current Git source commit is invalid.")
+
+        try:
+            raw_evidence = source_path.read_bytes()
+            evidence = json.loads(
+                raw_evidence.decode("utf-8-sig"),
+                object_pairs_hook=self._unique_json_object,
+                parse_constant=self._reject_json_constant,
+            )
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            raise ReleaseValidationError("10E evidence JSON is invalid.") from exc
+        if not isinstance(evidence, dict):
+            raise ReleaseValidationError("10E evidence must be a JSON object.")
+
+        contract = self.readiness_contract()
+        if contract["journey_sprint"] != "10E":
+            raise ReleaseValidationError(
+                "Current release readiness does not require the 10E journey."
+            )
+        release_version = contract["release_version"]
+        if set(self.versions().values()) != {release_version}:
+            raise ReleaseValidationError(
+                "Application, package, lock, and 10E readiness versions must match."
+            )
+        historical_acceptance: bytes | None = None
+        if output_path.exists() or output_path.is_symlink():
+            if output_path.is_symlink() or not output_path.is_file():
+                raise ReleaseValidationError(
+                    "Existing 10E acceptance path is not a regular tracked file."
+                )
+            try:
+                historical_acceptance = output_path.read_bytes()
+                tracked = subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(self.repo_root),
+                        "show",
+                        "HEAD:data/sprint10e_acceptance.json",
+                    ],
+                    check=False,
+                    capture_output=True,
+                )
+                old_value = json.loads(
+                    historical_acceptance.decode("utf-8-sig"),
+                    object_pairs_hook=self._unique_json_object,
+                    parse_constant=self._reject_json_constant,
+                )
+            except (
+                OSError,
+                UnicodeDecodeError,
+                json.JSONDecodeError,
+                ValueError,
+            ) as exc:
+                raise ReleaseValidationError(
+                    "Existing 10E acceptance record is invalid."
+                ) from exc
+            if (
+                tracked.returncode != 0
+                or _line_ending_stable_sha256(tracked.stdout)
+                != _line_ending_stable_sha256(historical_acceptance)
+                or not isinstance(old_value, dict)
+                or old_value.get("sprint") != "10E"
+                or old_value.get("result") != "PASS"
+                or not isinstance(old_value.get("version"), str)
+                or self._version_core(old_value["version"])
+                is None
+                or self._version_core(contract["release_version"]) is None
+                or self._version_core(old_value["version"])
+                >= self._version_core(contract["release_version"])
+            ):
+                raise ReleaseValidationError(
+                    "Only an unchanged, tracked PASS record from an older 10E version may be replaced."
+                )
+        if (
+            evidence.get("sprint") != "10E"
+            or evidence.get("version") != contract["release_version"]
+            or evidence.get("result") != "PASS"
+            or evidence.get("rehearsal_only") is not False
+            or evidence.get("source_worktree_clean") is not True
+            or evidence.get("source_commit") != source_commit
+        ):
+            raise ReleaseValidationError(
+                "10E evidence must be a passing, non-rehearsal run from this clean source commit."
+            )
+
+        script_path = self.repo_root / "scripts/sprint10e_v1_release_drill.ps1"
+        try:
+            current_script_hash = _line_ending_stable_sha256(script_path.read_bytes())
+        except OSError as exc:
+            raise ReleaseValidationError("10E drill script is missing.") from exc
+        if evidence.get("drill_script_sha256") != current_script_hash:
+            raise ReleaseValidationError(
+                "10E evidence drill script does not match the current source."
+            )
+
+        journey = evidence.get("product_journey")
+        if not isinstance(journey, dict) or journey.get("result") != "OK":
+            raise ReleaseValidationError("10E product journey result is invalid.")
+        checks = journey.get("checks")
+        if not isinstance(checks, dict) or any(
+            checks.get(key) is not True
+            for key in contract["required_journey_checks"]
+        ):
+            raise ReleaseValidationError("10E product journey checks are incomplete.")
+
+        planning = journey.get("planning")
+        manuscript = journey.get("manuscript")
+        workflow = journey.get("workflow")
+        projection = journey.get("fact_projection")
+        export = journey.get("export")
+        schema_migration = journey.get("schema_migration")
+        if (
+            not isinstance(planning, dict)
+            or planning.get("targets") != 3
+            or isinstance(planning.get("generations"), bool)
+            or not isinstance(planning.get("generations"), int)
+            or planning["generations"] < 3
+            or planning.get("candidate_only") is not True
+            or planning.get("explicitly_accepted") is not True
+            or not isinstance(manuscript, dict)
+            or manuscript.get("explicitly_accepted") is not True
+            or not isinstance(workflow, dict)
+            or workflow.get("execution_status") != "succeeded"
+            or workflow.get("workflow_status") != "completed"
+            or workflow.get("quality_gate_passed") is not True
+            or workflow.get("review_approved") is not True
+            or workflow.get("terminal_action_verified") is not True
+            or workflow.get("unresolved_issue_ids") != []
+            or not isinstance(workflow.get("quality_scores"), dict)
+            or not isinstance(projection, dict)
+            or projection.get("status") != "completed"
+            or projection.get("failed") != 0
+            or isinstance(projection.get("total"), bool)
+            or not isinstance(projection.get("total"), int)
+            or projection.get("completed") != projection.get("total")
+            or projection.get("total", 0) < 1
+            or not isinstance(export, dict)
+            or export.get("deterministic") is not True
+            or not isinstance(schema_migration, dict)
+            or schema_migration.get("result") != "verified"
+            or schema_migration.get("target_version") != CURRENT_SCHEMA_VERSION
+            or not isinstance(schema_migration.get("backup_id"), str)
+            or not schema_migration["backup_id"]
+        ):
+            raise ReleaseValidationError(
+                "10E planning, quality, acceptance, projection, or export evidence is incomplete."
+            )
+        scores = workflow["quality_scores"]
+        score_values = [
+            scores.get(key)
+            for key in (
+                "overall",
+                "continuity",
+                "character_consistency",
+                "world_consistency",
+                "plot_logic",
+                "prose_quality",
+                "pacing",
+            )
+        ]
+        final_characters = workflow.get("final_non_whitespace_characters")
+        length_policy = planning.get("chapter_length_policy")
+        if (
+            any(
+                isinstance(score, bool)
+                or not isinstance(score, (int, float))
+                or not math.isfinite(score)
+                for score in score_values
+            )
+            or score_values[0] < 80
+            or any(score < 70 for score in score_values[1:])
+            or not isinstance(length_policy, dict)
+            or not isinstance(final_characters, int)
+            or isinstance(final_characters, bool)
+            or not isinstance(
+                length_policy.get("minimum_non_whitespace_characters"), int
+            )
+            or isinstance(
+                length_policy.get("minimum_non_whitespace_characters"), bool
+            )
+            or not isinstance(
+                length_policy.get("absolute_maximum_non_whitespace_characters"),
+                int,
+            )
+            or isinstance(
+                length_policy.get("absolute_maximum_non_whitespace_characters"),
+                bool,
+            )
+            or length_policy["minimum_non_whitespace_characters"] < 1
+            or length_policy["absolute_maximum_non_whitespace_characters"]
+            < length_policy["minimum_non_whitespace_characters"]
+            or final_characters
+            < length_policy["minimum_non_whitespace_characters"]
+            or final_characters
+            > length_policy["absolute_maximum_non_whitespace_characters"]
+        ):
+            raise ReleaseValidationError(
+                "10E chapter quality scores or length evidence do not meet the required gate."
+            )
+        runtime = journey.get("runtime")
+        if not isinstance(runtime, dict) or (
+            runtime.get("text_provider") != "deepseek"
+            or runtime.get("worker_text_model") != runtime.get("text_model")
+            or not isinstance(runtime.get("text_model"), str)
+            or not runtime["text_model"]
+            or runtime.get("worker_running") is not True
+            or runtime.get("restart_durable") is not True
+            or runtime.get("user_scope_isolated") is not True
+            or runtime.get("backend_status") != 200
+            or runtime.get("frontend_status") != 200
+            or runtime.get("ollama_status") != 200
+        ):
+            raise ReleaseValidationError(
+                "10E text generation must use the configured DeepSeek model."
+            )
+
+        production = evidence.get("production_data")
+        if (
+            not isinstance(production, dict)
+            or production.get("modified") is not False
+            or evidence.get("production_data_modified") is not False
+            or not isinstance(production.get("novels_db_sha256_before"), str)
+            or re.fullmatch(
+                r"[0-9a-f]{64}", production["novels_db_sha256_before"]
+            )
+            is None
+            or production.get("novels_db_sha256_after")
+            != production.get("novels_db_sha256_before")
+            or evidence.get("secrets_recorded") is not False
+            or evidence.get("provider_endpoints_recorded") is not False
+            or evidence.get("business_content_recorded") is not False
+        ):
+            raise ReleaseValidationError(
+                "10E production-data or sensitive-data evidence is invalid."
+            )
+
+        automation = evidence.get("automation")
+        if (
+            not isinstance(automation, dict)
+            or automation.get("hosted_ci_executed") is not False
+            or automation.get("hosted_release_executed") is not False
+            or automation.get("local_equivalent_gates_passed") is not True
+        ):
+            raise ReleaseValidationError("10E automation evidence is invalid.")
+
+        temporary_path: str | None = None
+        try:
+            if historical_acceptance is None:
+                with output_path.open("xb") as handle:
+                    written = handle.write(raw_evidence)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                    if written != len(raw_evidence):
+                        raise OSError("Incomplete 10E acceptance evidence write")
+            else:
+                descriptor, temporary_path = tempfile.mkstemp(
+                    prefix=".sprint10e-acceptance-",
+                    suffix=".tmp",
+                    dir=output_parent,
+                )
+                with os.fdopen(descriptor, "wb") as handle:
+                    written = handle.write(raw_evidence)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                    if written != len(raw_evidence):
+                        raise OSError("Incomplete 10E acceptance evidence write")
+                if output_path.read_bytes() != historical_acceptance:
+                    raise ReleaseValidationError(
+                        "Historical 10E acceptance changed during registration."
+                    )
+                os.replace(temporary_path, output_path)
+                temporary_path = None
+        except FileExistsError as exc:
+            raise ReleaseValidationError(
+                "10E acceptance evidence already exists; refusing to overwrite it."
+            ) from exc
+        except OSError as exc:
+            raise ReleaseValidationError(
+                "10E acceptance evidence could not be registered."
+            ) from exc
+        finally:
+            if temporary_path is not None:
+                try:
+                    os.unlink(temporary_path)
+                except OSError:
+                    pass
+        if output_path.read_bytes() != raw_evidence:
+            raise ReleaseValidationError(
+                "10E acceptance evidence changed while being registered."
+            )
+        return {
+            "result": "registered",
+            "path": "data/sprint10e_acceptance.json",
+            "sha256": _sha256(raw_evidence),
+            "version": contract["release_version"],
+            "source_commit": source_commit,
+        }
+
+    @staticmethod
+    def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        value: dict[str, Any] = {}
+        for key, item in pairs:
+            if key in value:
+                raise ValueError(f"Duplicate JSON key: {key}")
+            value[key] = item
+        return value
+
+    @staticmethod
+    def _reject_json_constant(value: str) -> None:
+        raise ValueError(f"Invalid JSON constant: {value}")
+
+    @staticmethod
+    def _version_core(version: str) -> tuple[int, int, int] | None:
+        if _VERSION.fullmatch(version) is None:
+            return None
+        try:
+            core = version.split("-", 1)[0]
+            parts = tuple(int(part) for part in core.split("."))
+        except ValueError:
+            return None
+        return parts if len(parts) == 3 else None
 
     @staticmethod
     def _canonical_package_name(value: str) -> str:
@@ -196,11 +659,20 @@ class ReleaseEngineeringService:
                 raise ReleaseValidationError(
                     f"Release Dockerfile is missing: {relative}"
                 ) from exc
+            build_args: dict[str, str] = {}
             for index, line in enumerate(text.splitlines(), start=1):
                 stripped = line.strip()
+                if stripped.upper().startswith("ARG "):
+                    declaration = stripped[4:].split("#", 1)[0].strip()
+                    name, separator, value = declaration.partition("=")
+                    if separator and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+                        build_args[name] = value.strip()
                 if not stripped.upper().startswith("FROM "):
                     continue
                 ref = stripped.split()[1]
+                variable = re.fullmatch(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)", ref)
+                if variable is not None:
+                    ref = build_args.get(variable.group(1) or variable.group(2), "")
                 if _IMAGE_DIGEST.fullmatch(ref) is None:
                     raise ReleaseValidationError(
                         f"Container base image is not digest-pinned: {relative}:{index}"
@@ -218,6 +690,26 @@ class ReleaseEngineeringService:
                 "Ollama image must be pinned by SHA-256 digest."
             )
         refs["docker-compose.yml:ollama"] = ollama.group(1)
+        frontend_base = re.search(
+            r'(?m)^\s*NOVELFORGE_NGINX_BASE_IMAGE:\s*"'
+            r"\$\{NOVELFORGE_NGINX_BASE_IMAGE:-([^}]+)\}"
+            r'"\s*$',
+            compose,
+        )
+        frontend_dockerfile_bases = [
+            ref
+            for key, ref in refs.items()
+            if key.startswith("frontend/Dockerfile:")
+        ]
+        if (
+            frontend_base is None
+            or _IMAGE_DIGEST.fullmatch(frontend_base.group(1)) is None
+            or frontend_base.group(1) not in frontend_dockerfile_bases
+        ):
+            raise ReleaseValidationError(
+                "Frontend Compose base image default must match its digest-pinned Dockerfile ARG."
+            )
+        refs["docker-compose.yml:frontend_base_default"] = frontend_base.group(1)
 
         backend = (self.repo_root / "backend/Dockerfile").read_text(
             encoding="utf-8"
@@ -386,6 +878,161 @@ class ReleaseEngineeringService:
             "backup_required": decision != "blocked",
         }
 
+    def _git_root(self) -> Path | None:
+        try:
+            result = subprocess.run(
+                ["git", "-C", str(self.repo_root), "rev-parse", "--show-toplevel"],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+        except OSError as exc:
+            if (self.repo_root / ".git").exists():
+                raise ReleaseValidationError(
+                    "Git is required to verify a release checkout."
+                ) from exc
+            return None
+        if result.returncode != 0:
+            if (self.repo_root / ".git").exists():
+                raise ReleaseValidationError(
+                    "Git is required to verify a release checkout."
+                )
+            return None
+        return Path(result.stdout.strip()).resolve()
+
+    @classmethod
+    def _is_release_input(cls, relative: str) -> bool:
+        path = PurePosixPath(relative)
+        if "__pycache__" in path.parts or path.suffix in {".pyc", ".pyo"}:
+            return False
+        return cls._wanted(path) or bool(
+            re.fullmatch(r"data/sprint[^/]+_acceptance\.json", path.as_posix())
+        )
+
+    def _verify_release_source(
+        self,
+        *,
+        commit: str | None,
+        tag: str | None = None,
+        required: bool = False,
+    ) -> None:
+        root = self._git_root()
+        if root is None:
+            if required or commit is not None:
+                raise ReleaseValidationError(
+                    "Release source identity requires a Git checkout."
+                )
+            return
+        if root != self.repo_root:
+            raise ReleaseValidationError(
+                "Release repository root must be the Git checkout root."
+            )
+        if not commit:
+            raise ReleaseValidationError(
+                "A full commit SHA is required for a Git release checkout."
+            )
+        normalized_commit = commit.strip().lower()
+        if re.fullmatch(r"[0-9a-f]{40}", normalized_commit) is None:
+            raise ReleaseValidationError(
+                "Release commit must be a full 40-character SHA."
+            )
+
+        def git_output(*arguments: str) -> str:
+            try:
+                result = subprocess.run(
+                    ["git", "-C", str(self.repo_root), *arguments],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+            except OSError as exc:
+                raise ReleaseValidationError(
+                    "Git is required to verify a release checkout."
+                ) from exc
+            if result.returncode != 0:
+                raise ReleaseValidationError(
+                    "Release source identity could not be verified."
+                )
+            return result.stdout.strip()
+
+        current_commit = git_output("rev-parse", "HEAD").lower()
+        if normalized_commit != current_commit:
+            raise ReleaseValidationError(
+                "Release commit does not match the checked-out HEAD."
+            )
+        if tag is not None:
+            tag_commit = git_output(
+                "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"
+            ).lower()
+            if tag_commit != normalized_commit:
+                raise ReleaseValidationError(
+                    "Release tag does not point to the checked-out commit."
+                )
+
+        tracked = git_output("diff", "--name-only", "HEAD", "--").splitlines()
+        untracked = git_output(
+            "ls-files", "--others", "--exclude-standard", "--"
+        ).splitlines()
+        ignored = git_output(
+            "ls-files", "--others", "--ignored", "--exclude-standard", "--"
+        ).splitlines()
+        release_version = self.versions()["backend"]
+        try:
+            readiness = self.readiness_contract(release_version)
+        except ReleaseValidationError:
+            # Source identity tests and inspection tools may use a partial
+            # checkout. Full stable-release admission validates this contract
+            # later and remains fail-closed.
+            required_sprints: set[str] = set()
+        else:
+            required_sprints = {
+                item["sprint"] for item in readiness["required_acceptance"]
+            }
+
+        def ignored_release_input(path: str) -> bool:
+            relative = PurePosixPath(path)
+            if self._wanted(relative):
+                return True
+            if not re.fullmatch(
+                r"data/sprint[^/]+_acceptance\.json", relative.as_posix()
+            ):
+                return False
+            try:
+                value = json.loads(
+                    (self.repo_root / relative.as_posix()).read_text(
+                        encoding="utf-8"
+                    )
+                )
+            except (OSError, json.JSONDecodeError):
+                return False
+            if not isinstance(value, dict):
+                return False
+            if value.get("version") == release_version:
+                return True
+            return (
+                value.get("sprint") in required_sprints
+                and value.get("result") == "PASS"
+                and _VERSION.fullmatch(
+                    str(value.get("version") or "")
+                )
+                is not None
+            )
+
+        dirty_release_inputs = sorted(
+            {
+                PurePosixPath(path).as_posix()
+                for path in tracked
+                + untracked
+                + [path for path in ignored if ignored_release_input(path)]
+                if path and self._is_release_input(path)
+            }
+        )
+        if dirty_release_inputs:
+            raise ReleaseValidationError(
+                "Release source or acceptance inputs contain uncommitted changes "
+                f"({len(dirty_release_inputs)} file(s))."
+            )
+
     def versions(self) -> dict[str, str]:
         version_path = self.repo_root / "backend/app/version.py"
         try:
@@ -550,9 +1197,19 @@ class ReleaseEngineeringService:
         self,
         *,
         expected_version: str | None = None,
+        commit: str | None = None,
+        tag: str | None = None,
     ) -> dict[str, Any]:
-        status = self.validate(expected_version=expected_version)
+        status = self.validate(
+            expected_version=expected_version,
+            tag=tag,
+            commit=commit,
+        )
         version = status["version"]
+        if "-" not in version and commit is None:
+            raise ReleaseValidationError(
+                "Stable release Go/No-Go requires a commit-bound checkout."
+            )
         contract = self.readiness_contract(version)
         records = self._all_acceptance_values()
 
@@ -623,7 +1280,8 @@ class ReleaseEngineeringService:
                 "Product journey automation evidence is missing."
             )
         if (
-            journey_record["value"].get("production_data_modified") is not True
+            type(journey_record["value"].get("production_data_modified"))
+            is not bool
             or journey_record["value"].get("secrets_recorded") is not False
             or journey_record["value"].get("provider_endpoints_recorded")
             is not False
@@ -635,6 +1293,8 @@ class ReleaseEngineeringService:
             )
         hosted_ci = automation.get("hosted_ci_executed") is True
         hosted_release = automation.get("hosted_release_executed") is True
+        if contract["journey_sprint"] == "10E" and self._stable_version_after_1_0(version):
+            self._validate_stable_10e_source(journey_record, commit=commit)
         distribution_decision = (
             "go"
             if hosted_ci and hosted_release
@@ -649,6 +1309,9 @@ class ReleaseEngineeringService:
             "distribution_decision": distribution_decision,
             "hosted_ci_executed": hosted_ci,
             "hosted_release_executed": hosted_release,
+            "production_data_modified": journey_record["value"][
+                "production_data_modified"
+            ],
             "required_acceptance": accepted,
             "journey_acceptance": journey_record["path"],
             "journey_checks": {
@@ -657,11 +1320,76 @@ class ReleaseEngineeringService:
             },
         }
 
+    @staticmethod
+    def _stable_version_after_1_0(version: str) -> bool:
+        if "-" in version:
+            return False
+        try:
+            parts = tuple(int(part) for part in version.split("."))
+        except ValueError:
+            return False
+        return len(parts) == 3 and parts > (1, 0, 0)
+
+    def _validate_stable_10e_source(
+        self,
+        journey_record: dict[str, Any],
+        *,
+        commit: str | None,
+    ) -> None:
+        value = journey_record["value"]
+        if (
+            value.get("rehearsal_only") is not False
+            or value.get("source_worktree_clean") is not True
+            or not isinstance(value.get("source_commit"), str)
+            or re.fullmatch(r"[0-9a-f]{40}", value["source_commit"]) is None
+        ):
+            raise ReleaseValidationError(
+                "Current stable 10E journey must be non-rehearsal evidence from a clean source commit."
+            )
+        if commit is None or value["source_commit"] == commit.lower():
+            raise ReleaseValidationError(
+                "Stable 10E journey must precede the acceptance-only release commit."
+            )
+        commit = commit.lower()
+
+        script_path = self.repo_root / "scripts/sprint10e_v1_release_drill.ps1"
+        try:
+            script_hash = _line_ending_stable_sha256(script_path.read_bytes())
+        except OSError as exc:
+            raise ReleaseValidationError("Stable 10E journey script is missing.") from exc
+        if value.get("drill_script_sha256") != script_hash:
+            raise ReleaseValidationError(
+                "Stable 10E journey script does not match the release source."
+            )
+
+        def git(*arguments: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                ["git", "-C", str(self.repo_root), *arguments],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+
+        source_commit = value["source_commit"]
+        ancestry = git("merge-base", "--is-ancestor", source_commit, commit)
+        if ancestry.returncode != 0:
+            raise ReleaseValidationError(
+                "Stable 10E journey source commit is not an ancestor of the release commit."
+            )
+        changed = git(
+            "diff", "--name-only", "--no-renames", source_commit, commit, "--"
+        )
+        if changed.returncode != 0 or changed.stdout.splitlines() != [journey_record["path"]]:
+            raise ReleaseValidationError(
+                "Stable release must add only the verified 10E acceptance record after its journey run."
+            )
+
     def validate(
         self,
         *,
         expected_version: str | None = None,
         tag: str | None = None,
+        commit: str | None = None,
     ) -> dict[str, Any]:
         versions = self.versions()
         unique = set(versions.values())
@@ -679,10 +1407,15 @@ class ReleaseEngineeringService:
             raise ReleaseValidationError(
                 f"Tag {tag} does not match release version v{version}."
             )
+        if self._git_root() is not None or commit is not None:
+            self._verify_release_source(commit=commit, tag=tag, required=True)
 
-        compose = (self.repo_root / "docker-compose.yml").read_text(
-            encoding="utf-8"
-        )
+        try:
+            compose = (self.repo_root / "docker-compose.yml").read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ReleaseValidationError(
+                "Missing or unreadable release dependency: docker-compose.yml."
+            ) from exc
         if _ABSOLUTE_WINDOWS.search(compose):
             raise ReleaseValidationError(
                 "Compose build contexts must be repository-relative."
@@ -725,13 +1458,38 @@ class ReleaseEngineeringService:
     @staticmethod
     def _wanted(path: PurePosixPath) -> bool:
         value = path.as_posix()
+        if value.startswith("backend/tests/"):
+            return value in {
+                "backend/tests/__init__.py", "backend/tests/roadmap_autobook_fixture.py",
+                "backend/tests/sqlite_test_utils.py",
+                "backend/tests/book_revision_multi_container_probe.py",
+            } or bool(re.fullmatch(r"backend/tests/(?:llm/)?test_[a-z0-9_]+\.py", value))
+        if value.startswith("frontend/tests/"):
+            return bool(re.fullmatch(r"frontend/tests/[A-Za-z0-9_-]+\.test\.js", value))
+        if path.parent == PurePosixPath("backend/scripts"):
+            return path.name in _BACKEND_TOOLS or path.name in _TEST_ONLY_TOOLS
+        if path.parent == PurePosixPath("scripts"):
+            return path.name in {
+                "r8_brief_to_blueprint_mystery_run.py", "r8_brief_to_edition_mystery_run.py",
+                "r8_brief_to_blueprint_api.ps1", "run_r8_autobook.ps1",
+                "run_r8_chapter_replay.ps1",
+                "run_r8_isolated_blueprint.ps1", "run_r8_isolated_edition.ps1",
+                "run_r8_isolated_book_revision.ps1", "run_r8_plan_revision_branch.ps1",
+                "release.ps1",
+            } or bool(re.fullmatch(r"sprint[0-9]+[a-z0-9]*_[a-z0-9_]+\.ps1", path.name))
         if value in {
             ".env.example",
             "README.md",
             "docker-compose.yml",
             "docker-compose.worker.yml",
+            "docker-compose.test-isolated.yml",
+            "docker-compose.book-revision-drill.yml",
             "backend/Dockerfile",
+            "backend/Dockerfile.test",
+            "backend/requirements-test.lock",
+            "backend/pytest.ini",
             "backend/.dockerignore",
+            "backend/.env.example",
             "backend/pyproject.toml",
             "backend/requirements.lock",
             "backend/requirements.txt",
@@ -748,6 +1506,7 @@ class ReleaseEngineeringService:
             "plugins/.gitkeep",
             "release-compatibility.json",
             "release-readiness.json",
+            "roadmap-readiness.json",
             ".github/dependabot.yml",
         }:
             return True
@@ -756,23 +1515,90 @@ class ReleaseEngineeringService:
             "backend/app/",
             "frontend/src/",
             "frontend/scripts/",
-            "scripts/",
             "docs/operations/",
             "docs/sprints/",
         )
         return value.startswith(prefixes)
 
     def _source_files(self) -> dict[str, bytes]:
-        files: dict[str, bytes] = {}
+        # The source mount is read-only. Docker needs existing mount points
+        # for the isolated data and log tmpfs even on a clean extraction.
+        files = {name: b"" for name in (
+            "data/.gitkeep", "backend/data/.gitkeep", "backend/logs/.gitkeep",
+        )}
         for path in sorted(self.repo_root.rglob("*")):
-            if not path.is_file() or path.is_symlink():
-                continue
             relative = PurePosixPath(path.relative_to(self.repo_root).as_posix())
             if "__pycache__" in relative.parts or path.suffix in {".pyc", ".pyo"}:
                 continue
-            if self._wanted(relative):
-                files[relative.as_posix()] = path.read_bytes()
+            if not self._wanted(relative):
+                continue
+            if path.is_symlink() or not path.is_file():
+                continue
+            files[relative.as_posix()] = path.read_bytes()
         return files
+
+    @staticmethod
+    def _validate_drill_inputs(files: dict[str, bytes]) -> None:
+        for script, dependencies in _DRILL_INPUTS.items():
+            if script not in files:
+                continue
+            missing = sorted(set(dependencies).difference(files))
+            if missing:
+                raise ReleaseValidationError(
+                    f"Drill dependencies absent from the release package: {script} -> "
+                    + ", ".join(missing)
+                )
+
+    @staticmethod
+    def _validate_published_operations(files: dict[str, bytes]) -> None:
+        for document in _PUBLISHED_OPERATIONS:
+            if document not in files:
+                continue
+            text = files[document].decode("utf-8")
+            pattern = re.compile(
+                r"`(?:python -m )?(?:scripts|backend/scripts)/([A-Za-z0-9_.-]+\\.py)`"
+            )
+            for match in pattern.finditer(text):
+                name = match.group(1)
+                if f"backend/scripts/{name}" not in files:
+                    raise ReleaseValidationError(
+                        "Distributed documentation references a script absent "
+                        f"from the release package: {document} -> {name}."
+                    )
+            module_pattern = re.compile(
+                r"`python -m scripts\.([A-Za-z0-9_]+)(?:\s[^`]*)?`"
+            )
+            for match in module_pattern.finditer(text):
+                name = match.group(1) + ".py"
+                if f"backend/scripts/{name}" not in files:
+                    raise ReleaseValidationError(
+                        "Distributed documentation references a script absent "
+                        f"from the release package: {document} -> {name}."
+                    )
+
+    @staticmethod
+    def _validate_documented_script_references(files: dict[str, bytes]) -> None:
+        packaged = set(files)
+        for document, content in files.items():
+            if not document.endswith(".md"):
+                continue
+            try:
+                text = content.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ReleaseValidationError(
+                    f"Distributed Markdown is not valid UTF-8: {document}."
+                ) from exc
+            for backend_prefix, name in _SCRIPT_PATH_REFERENCE.findall(text):
+                candidates = (
+                    [f"backend/scripts/{name}"]
+                    if backend_prefix
+                    else [f"scripts/{name}", f"backend/scripts/{name}"]
+                )
+                if not any(candidate in packaged for candidate in candidates):
+                    raise ReleaseValidationError(
+                        "Distributed documentation references a script absent "
+                        f"from the release package: {document} -> {name}."
+                    )
 
     @staticmethod
     def _write_zip(files: dict[str, bytes]) -> bytes:
@@ -798,13 +1624,28 @@ class ReleaseEngineeringService:
         tag: str | None = None,
         commit: str | None = None,
     ) -> dict[str, Any]:
-        status = self.validate(expected_version=expected_version, tag=tag)
+        if self._git_root() is not None and commit is None:
+            raise ReleaseValidationError(
+                "Packaging from a Git checkout requires --commit."
+            )
+        status = self.validate(
+            expected_version=expected_version,
+            tag=tag,
+            commit=commit,
+        )
         version = status["version"]
         readiness = None
         if "-" not in version:
-            readiness = self.go_no_go(expected_version=version)
+            readiness = self.go_no_go(
+                expected_version=version,
+                commit=commit,
+                tag=tag,
+            )
         acceptance = [item["path"] for item in status["acceptance"]]
         payload = self._source_files()
+        self._validate_documented_script_references(payload)
+        self._validate_drill_inputs(payload)
+        self._validate_published_operations(payload)
         manifest = {
             "format": RELEASE_FORMAT,
             "format_version": RELEASE_FORMAT_VERSION,

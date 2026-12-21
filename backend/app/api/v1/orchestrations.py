@@ -3,6 +3,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Header, HTTPException, Query, Request, status
 
 from app.orchestrator.schemas import (
+    ChapterPlanRebindRequest,
     NovelOrchestrationControlRequest,
     NovelOrchestrationCreateRequest,
     NovelOrchestrationCreateResponse,
@@ -13,6 +14,7 @@ from app.orchestrator.schemas import (
     NovelOrchestrationRevokeAuthorizationRequest,
     NovelOrchestrationUpdateAuthorizationRequest,
     NovelOrchestrationRetryRequest,
+    NovelOrchestrationStateRebindRequest,
 )
 from app.orchestrator.service import NovelOrchestrationService
 from app.orchestrator.storage import (
@@ -46,6 +48,39 @@ def _admission(exc: WorkflowAdmissionError) -> HTTPException:
         detail={"code": exc.code, "message": str(exc)},
         headers={"Retry-After": str(exc.retry_after_seconds)},
     )
+
+
+@router.post("/{novel_id}/orchestrations/{orchestration_id}/chapter-plan-rebind")
+def rebind_novel_orchestration_plans(
+    novel_id: str, orchestration_id: str, payload: ChapterPlanRebindRequest,
+) -> dict:
+    from app.orchestrator.plan_rebind import rebind_chapter_plans
+
+    try:
+        return {"data": rebind_chapter_plans(service, novel_id, orchestration_id, payload)}
+    except NovelOrchestrationNotFoundError as exc:
+        raise _not_found(exc) from exc
+    except NovelOrchestrationConflictError as exc:
+        raise _conflict(exc) from exc
+
+
+@router.post(
+    "/{novel_id}/orchestrations/{orchestration_id}/state-reassessment-rebind",
+    response_model=NovelOrchestrationResponse,
+)
+def rebind_novel_orchestration_state(
+    novel_id: str, orchestration_id: str,
+    payload: NovelOrchestrationStateRebindRequest,
+) -> NovelOrchestrationResponse:
+    from app.orchestrator.state_rebind import rebind_state_reassessment
+
+    try:
+        detail = rebind_state_reassessment(service, novel_id, orchestration_id, payload)
+    except NovelOrchestrationNotFoundError as exc:
+        raise _not_found(exc) from exc
+    except NovelOrchestrationConflictError as exc:
+        raise _conflict(exc) from exc
+    return NovelOrchestrationResponse(data=detail)
 
 
 @router.post(

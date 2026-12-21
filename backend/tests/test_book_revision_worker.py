@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import multiprocessing
 import sqlite3
+from sqlite_test_utils import sqlite_connection
 import tempfile
+import time
 import unittest
 
 from datetime import datetime, timedelta, timezone
@@ -13,6 +16,98 @@ from app.book_review.branch_storage import (
     BookRevisionBranchStorage,
 )
 from app.book_review.coordinator_worker import BookRevisionCoordinatorWorker
+
+
+def _claim_coordinator_in_process(
+    db_path,
+    worker_id,
+    expected_revision,
+    start_event,
+    ready_queue,
+    result_queue,
+):
+    """Claim through a fresh process/connection against the shared SQLite file."""
+    storage = BookRevisionBranchStorage(db_path)
+    ready_queue.put(worker_id)
+    if not start_event.wait(timeout=10):
+        result_queue.put((worker_id, "timeout", 0, ""))
+        return
+    try:
+        claimed, _, did_claim = storage.claim_action_coordinator(
+            "novel-1",
+            "branch-1",
+            "ready-1",
+            expected_revision=expected_revision,
+            idempotency_key=f"{worker_id}-tick-r{expected_revision}",
+            lease_seconds=1,
+            lease_owner=worker_id,
+        )
+        result_queue.put(
+            (
+                worker_id,
+                "claimed" if did_claim else "observed",
+                claimed.revision,
+                claimed._lease_token or "",
+            )
+        )
+    except BookRevisionBranchConflictError:
+        result_queue.put((worker_id, "conflict", 0, ""))
+    except Exception as exc:
+        result_queue.put(
+            (worker_id, f"error:{type(exc).__name__}", 0, str(exc)[:200])
+        )
+
+
+def _claim_coordinator_backlog_in_process(
+    db_path,
+    worker_id,
+    coordinator_ids,
+    expected_revision,
+    start_event,
+    ready_queue,
+    result_queue,
+):
+    """Contend for the same coordinator backlog through an independent process."""
+    storage = BookRevisionBranchStorage(db_path)
+    ready_queue.put(worker_id)
+    if not start_event.wait(timeout=15):
+        result_queue.put((worker_id, [], [], ["start_timeout"]))
+        return
+
+    claimed_ids = []
+    conflict_ids = []
+    errors = []
+    for coordinator_id in coordinator_ids:
+        try:
+            _, _, did_claim = storage.claim_action_coordinator(
+                "novel-1",
+                "branch-1",
+                coordinator_id,
+                expected_revision=expected_revision,
+                idempotency_key=(
+                    f"{worker_id}-{coordinator_id}-r{expected_revision}"
+                ),
+                lease_seconds=1,
+                lease_owner=worker_id,
+            )
+            if did_claim:
+                claimed_ids.append(coordinator_id)
+            else:
+                errors.append(f"{coordinator_id}:observed_without_claim")
+        except BookRevisionBranchConflictError:
+            conflict_ids.append(coordinator_id)
+        except Exception as exc:
+            errors.append(
+                f"{coordinator_id}:{type(exc).__name__}:{str(exc)[:120]}"
+            )
+    result_queue.put((worker_id, claimed_ids, conflict_ids, errors))
+
+
+def _terminate_process(process):
+    """Keep a failed contention test from leaking a spawned interpreter."""
+    if process.is_alive():
+        process.terminate()
+    process.join(timeout=5)
 
 
 def _coordinator(
@@ -374,7 +469,7 @@ class BookRevisionCoordinatorStorageTests(unittest.TestCase):
         lease_expires_at: str | None = None,
     ):
         digest = "a" * 64
-        with sqlite3.connect(self.db_path) as conn:
+        with sqlite_connection(self.db_path) as conn:
             # This fixture exercises the scheduler SELECT in isolation; the
             # production write path still enforces all coordinator FKs.
             conn.execute("PRAGMA foreign_keys = OFF")
@@ -475,3 +570,214 @@ class BookRevisionCoordinatorStorageTests(unittest.TestCase):
                 lease_seconds=30,
                 lease_owner="node-b",
             )
+
+    def test_process_contention_and_restart_takeover_share_sqlite_lease(self):
+        """Independent processes get one winner and recover only after expiry."""
+        now = datetime.now(timezone.utc).isoformat()
+        self._insert_coordinator("ready-1", status="ready", updated_at=now)
+        context = multiprocessing.get_context("spawn")
+        start_event = context.Event()
+        ready_queue = context.Queue()
+        result_queue = context.Queue()
+        processes = [
+            context.Process(
+                target=_claim_coordinator_in_process,
+                args=(
+                    self.db_path,
+                    f"node-{index}",
+                    1,
+                    start_event,
+                    ready_queue,
+                    result_queue,
+                ),
+            )
+            for index in range(4)
+        ]
+        for process in processes:
+            process.start()
+            self.addCleanup(_terminate_process, process)
+        for _ in processes:
+            ready_queue.get(timeout=15)
+        start_event.set()
+        outcomes = [result_queue.get(timeout=15) for _ in processes]
+        for process in processes:
+            process.join(timeout=15)
+            self.assertEqual(process.exitcode, 0)
+
+        winners = [item for item in outcomes if item[1] == "claimed"]
+        conflicts = [item for item in outcomes if item[1] == "conflict"]
+        self.assertEqual(len(winners), 1)
+        self.assertEqual(len(conflicts), 3)
+        first = self.storage.get_action_coordinator(
+            "novel-1", "branch-1", "ready-1"
+        )
+        self.assertEqual(first.status, "running")
+        self.assertEqual(first.revision, 2)
+        self.assertEqual(first.current_action_attempt, 1)
+        self.assertEqual(first._lease_token, winners[0][3])
+
+        # Simulate the winning process disappearing. A replacement process
+        # must reuse the persisted action checkpoint after the lease expires.
+        lease_expires_at = datetime.fromisoformat(first.lease_expires_at)
+        wait_seconds = max(
+            (lease_expires_at - datetime.now(timezone.utc)).total_seconds(),
+            0.0,
+        )
+        time.sleep(wait_seconds + 0.2)
+        takeover_start = context.Event()
+        takeover_ready = context.Queue()
+        takeover_result = context.Queue()
+        replacement = context.Process(
+            target=_claim_coordinator_in_process,
+            args=(
+                self.db_path,
+                "node-replacement",
+                2,
+                takeover_start,
+                takeover_ready,
+                takeover_result,
+            ),
+        )
+        replacement.start()
+        self.addCleanup(_terminate_process, replacement)
+        takeover_ready.get(timeout=15)
+        takeover_start.set()
+        recovered = takeover_result.get(timeout=15)
+        replacement.join(timeout=15)
+
+        self.assertEqual(replacement.exitcode, 0)
+        self.assertEqual(recovered[1], "claimed")
+        self.assertEqual(recovered[2], 3)
+        current = self.storage.get_action_coordinator(
+            "novel-1", "branch-1", "ready-1"
+        )
+        self.assertEqual(current.revision, 3)
+        self.assertEqual(current.current_action_attempt, 1)
+        self.assertIn("node-replacement", current._lease_token)
+
+    def test_process_backlog_has_one_winner_per_row_and_full_restart_takeover(self):
+        """A shared backlog stays single-owner and is recoverable as a batch."""
+        coordinator_ids = [f"backlog-{index:03d}" for index in range(64)]
+        now = datetime.now(timezone.utc).isoformat()
+        for coordinator_id in coordinator_ids:
+            self._insert_coordinator(
+                coordinator_id,
+                status="ready",
+                updated_at=now,
+            )
+
+        context = multiprocessing.get_context("spawn")
+
+        def run_wave(worker_ids, expected_revision):
+            start_event = context.Event()
+            ready_queue = context.Queue()
+            result_queue = context.Queue()
+            processes = []
+            for index, worker_id in enumerate(worker_ids):
+                offset = index % len(coordinator_ids)
+                scan_order = coordinator_ids[offset:] + coordinator_ids[:offset]
+                process = context.Process(
+                    target=_claim_coordinator_backlog_in_process,
+                    args=(
+                        self.db_path,
+                        worker_id,
+                        scan_order,
+                        expected_revision,
+                        start_event,
+                        ready_queue,
+                        result_queue,
+                    ),
+                )
+                process.start()
+                self.addCleanup(_terminate_process, process)
+                processes.append(process)
+
+            for _ in processes:
+                ready_queue.get(timeout=30)
+            start_event.set()
+            outcomes = [result_queue.get(timeout=30) for _ in processes]
+            for process in processes:
+                process.join(timeout=30)
+                self.assertEqual(process.exitcode, 0)
+            return outcomes
+
+        first_wave = run_wave(
+            [f"node-backlog-{index}" for index in range(4)],
+            expected_revision=1,
+        )
+        first_claims = [
+            coordinator_id
+            for _, claimed_ids, _, _ in first_wave
+            for coordinator_id in claimed_ids
+        ]
+        first_conflicts = [
+            coordinator_id
+            for _, _, conflict_ids, _ in first_wave
+            for coordinator_id in conflict_ids
+        ]
+        first_errors = [
+            error
+            for _, _, _, errors in first_wave
+            for error in errors
+        ]
+        self.assertEqual(first_errors, [])
+        self.assertCountEqual(first_claims, coordinator_ids)
+        self.assertEqual(len(first_conflicts), len(coordinator_ids) * 3)
+
+        first_rows = [
+            self.storage.get_action_coordinator(
+                "novel-1", "branch-1", coordinator_id
+            )
+            for coordinator_id in coordinator_ids
+        ]
+        self.assertTrue(all(row.status == "running" for row in first_rows))
+        self.assertTrue(all(row.revision == 2 for row in first_rows))
+        self.assertTrue(
+            all(row.current_action_attempt == 1 for row in first_rows)
+        )
+
+        latest_expiry = max(
+            datetime.fromisoformat(row.lease_expires_at) for row in first_rows
+        )
+        wait_seconds = max(
+            (latest_expiry - datetime.now(timezone.utc)).total_seconds(),
+            0.0,
+        )
+        time.sleep(wait_seconds + 0.2)
+
+        second_wave = run_wave(
+            [f"node-restart-{index}" for index in range(3)],
+            expected_revision=2,
+        )
+        second_claims = [
+            coordinator_id
+            for _, claimed_ids, _, _ in second_wave
+            for coordinator_id in claimed_ids
+        ]
+        second_conflicts = [
+            coordinator_id
+            for _, _, conflict_ids, _ in second_wave
+            for coordinator_id in conflict_ids
+        ]
+        second_errors = [
+            error
+            for _, _, _, errors in second_wave
+            for error in errors
+        ]
+        self.assertEqual(second_errors, [])
+        self.assertCountEqual(second_claims, coordinator_ids)
+        self.assertEqual(len(second_conflicts), len(coordinator_ids) * 2)
+
+        recovered_rows = [
+            self.storage.get_action_coordinator(
+                "novel-1", "branch-1", coordinator_id
+            )
+            for coordinator_id in coordinator_ids
+        ]
+        self.assertTrue(all(row.revision == 3 for row in recovered_rows))
+        self.assertTrue(
+            all(row.current_action_attempt == 1 for row in recovered_rows)
+        )
+        self.assertTrue(
+            all("node-restart-" in row._lease_token for row in recovered_rows)
+        )

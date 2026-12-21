@@ -38,6 +38,7 @@ from app.workflows.run_schemas import (
     WorkflowRunListResponse,
     WorkflowRunResponse,
     WorkflowSceneRevisionListResponse,
+    WorkflowStateReassessmentRequest,
     WorkflowWorkerControlResponse,
     WorkflowWorkerListResponse,
 )
@@ -374,6 +375,26 @@ async def resume_workflow_run(
     return WorkflowRunResponse(
         data=detail
     )
+
+@router.post("/runs/{run_id}/state-reassessment", response_model=WorkflowRunResponse)
+async def reassess_workflow_state(
+    run_id: str,
+    payload: WorkflowStateReassessmentRequest,
+    request: Request,
+) -> WorkflowRunResponse:
+    from app.manuscripts.storage import ManuscriptConflictError, ManuscriptNotFoundError
+    from app.story_state.storage import StoryStateConflictError, StoryStateNotFoundError
+
+    try:
+        detail = await _run_service(request).reassess_state(run_id, payload)
+    except (KeyError, ManuscriptNotFoundError, StoryStateNotFoundError,
+            ChapterWorkflowGroundingNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (ValueError, ManuscriptConflictError, StoryStateConflictError,
+            ChapterWorkflowGroundingConflictError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return WorkflowRunResponse(data=detail)
+
 
 @router.post(
     "/chapter/runs/async",

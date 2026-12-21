@@ -1,11 +1,13 @@
 import unittest
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from app.config.settings import settings
 from app.llm.exceptions import ProviderRequestError
 from app.llm.providers.claude import ClaudeProvider
 from app.llm.providers.dashscope import DashScopeProvider
+from app.llm.providers.deepseek import DeepSeekProvider
 from app.llm.providers.openai_cloud import OpenAIProvider
 from app.llm.schemas import ChatMessage, ChatRequest
 
@@ -133,6 +135,10 @@ class CloudProviderAdapterTests(unittest.IsolatedAsyncioTestCase):
             "openai_api_key": settings.openai_api_key,
             "openai_base_url": settings.openai_base_url,
             "openai_model": settings.openai_model,
+            "openai_request_timeout_seconds": settings.openai_request_timeout_seconds,
+            "openai_max_retries": settings.openai_max_retries,
+            "deepseek_request_timeout_seconds": settings.deepseek_request_timeout_seconds,
+            "deepseek_max_retries": settings.deepseek_max_retries,
             "claude_api_key": settings.claude_api_key,
             "claude_base_url": settings.claude_base_url,
             "claude_model": settings.claude_model,
@@ -143,6 +149,8 @@ class CloudProviderAdapterTests(unittest.IsolatedAsyncioTestCase):
         }
         settings.openai_api_key = "test-openai-key"
         settings.openai_model = "openai-test"
+        settings.openai_request_timeout_seconds = 123.0
+        settings.openai_max_retries = 0
         settings.claude_api_key = "test-claude-key"
         settings.claude_model = "claude-test"
         settings.claude_max_tokens = 2048
@@ -188,6 +196,19 @@ class CloudProviderAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.content, "云端响应")
         self.assertEqual(response.usage.total_tokens, 18)
 
+    def test_openai_configures_request_timeout_and_sdk_retries(self) -> None:
+        with patch(
+            "app.llm.providers.openai_compatible.AsyncOpenAI"
+        ) as client_type:
+            OpenAIProvider()
+
+        client_type.assert_called_once_with(
+            api_key=settings.openai_api_key,
+            base_url=settings.openai_base_url,
+            timeout=123.0,
+            max_retries=0,
+        )
+
     async def test_openai_stream_and_health(self) -> None:
         client = FakeOpenAIClient()
         provider = OpenAIProvider(client=client)
@@ -203,6 +224,71 @@ class CloudProviderAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.completions.calls[0]["temperature"], 0.0)
         self.assertTrue(await provider.health())
         self.assertEqual(client.models.calls, [{}])
+
+    async def test_openai_disables_thinking_only_for_deepseek_models(self) -> None:
+        client = FakeOpenAIClient()
+        settings.openai_model = "deepseek-v4.1-flash"
+        provider = OpenAIProvider(client=client)
+        for model, effort, expected in (
+            (None, "none", True),
+            ("deepseek-v4.1-flash", "none", True),
+            ("vendor/deepseek-chat", "none", True),
+            ("deepseek-v4.1-flash", "medium", False),
+            ("gpt-compatible-model", "none", False),
+        ):
+            with self.subTest(model=model, effort=effort):
+                await provider.chat(ChatRequest(
+                    provider="openai",
+                    model=model,
+                    messages=[ChatMessage(role="user", content="Return JSON.")],
+                    reasoning_effort=effort,
+                    max_tokens=6000,
+                ))
+                kwargs = client.completions.calls[-1]
+                self.assertEqual(
+                    kwargs.get("extra_body"),
+                    {"thinking": {"type": "disabled"}} if expected else None,
+                )
+                self.assertEqual(kwargs["max_completion_tokens"], 6000)
+                if effort != "none":
+                    self.assertEqual(kwargs["reasoning_effort"], effort)
+        chunks = [chunk async for chunk in provider.stream_chat(ChatRequest(
+            provider="openai", model="deepseek-v4.1-flash",
+            messages=[ChatMessage(role="user", content="Return JSON.")],
+            reasoning_effort="none",
+        ))]
+        self.assertEqual(chunks, ["云", "端"])
+        self.assertEqual(client.completions.calls[-1]["extra_body"], {"thinking": {"type": "disabled"}})
+
+    def test_deepseek_json_mode_is_opt_in(self) -> None:
+        ordinary = DeepSeekProvider._completion_kwargs(ChatRequest(
+            provider="deepseek",
+            model="deepseek-flash",
+            messages=[ChatMessage(role="user", content="Return JSON.")],
+        ))
+        structured = DeepSeekProvider._completion_kwargs(ChatRequest(
+            provider="deepseek",
+            model="deepseek-flash",
+            messages=[ChatMessage(role="user", content="Return JSON.")],
+            response_format="json_object",
+        ))
+        self.assertNotIn("response_format", ordinary)
+        self.assertEqual(structured["response_format"], {"type": "json_object"})
+
+    def test_deepseek_configures_long_request_timeout_and_sdk_retries(self) -> None:
+        settings.deepseek_api_key = "test-deepseek-key"
+        settings.deepseek_base_url = "https://deepseek.example.test"
+        settings.deepseek_request_timeout_seconds = 321.0
+        settings.deepseek_max_retries = 1
+        with patch("app.llm.providers.deepseek.AsyncOpenAI") as client_type:
+            DeepSeekProvider()
+
+        client_type.assert_called_once_with(
+            api_key="test-deepseek-key",
+            base_url="https://deepseek.example.test",
+            timeout=321.0,
+            max_retries=1,
+        )
 
     async def test_dashscope_maps_thinking_and_streams_content(self) -> None:
         client = FakeOpenAIClient()

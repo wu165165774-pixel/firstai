@@ -1,11 +1,15 @@
 from __future__ import annotations
 
-import json
-from json import JSONDecodeError, JSONDecoder
 from typing import Any, Iterable, Literal, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.story_state.obligations import (
+    registry_proposal_required,
+    registry_transition_satisfies,
+)
+
+from .review_json import review_number, review_object
 from .schemas import ReviewReport, ReviewSeverity
 
 
@@ -246,28 +250,6 @@ class ReviewCommittee:
         "originality": "替换模板化反应，保留人物与当前处境特有的选择和细节。",
     }
 
-    @staticmethod
-    def _extract_json_object(content: str) -> dict[str, Any]:
-        decoder = JSONDecoder()
-        for index, character in enumerate(content):
-            if character != "{":
-                continue
-            try:
-                value, _ = decoder.raw_decode(content[index:])
-            except JSONDecodeError:
-                continue
-            if isinstance(value, dict):
-                return value
-        raise ValueError("critic output did not contain a JSON object")
-
-    @staticmethod
-    def _clamp_score(value: Any) -> float:
-        try:
-            parsed = float(value)
-        except (TypeError, ValueError):
-            raise ValueError("critic score must be numeric") from None
-        return round(max(0.0, min(100.0, parsed)), 2)
-
     @classmethod
     def _parse_llm_critic_result(
         cls,
@@ -279,20 +261,22 @@ class ReviewCommittee:
         content = str(raw.get("content") or "").strip()
         if not content:
             raise ValueError("critic output was empty")
-        payload = cls._extract_json_object(content)
+        payload = review_object(content)
         returned = str(payload.get("critic") or expected).strip().lower()
         if returned != expected:
             raise ValueError(
                 f"critic identity mismatch: expected {expected}, got {returned}"
             )
-        score = cls._clamp_score(payload.get("score"))
+        score = round(review_number(payload.get("score"), "critic score"), 2)
         raw_findings = payload.get("findings", [])
         if not isinstance(raw_findings, list):
             raise ValueError("critic findings must be a list")
         findings: list[CommitteeFinding] = []
         allowed_severity = {"critical", "major", "moderate", "minor"}
         allowed_scope = {"scene", "chapter", "review"}
-        for index, item in enumerate(raw_findings[:64], start=1):
+        if len(raw_findings) > 64:
+            raise ValueError("critic findings exceed the 64-item review limit")
+        for index, item in enumerate(raw_findings, start=1):
             if not isinstance(item, dict):
                 raise ValueError(f"critic finding {index} must be an object")
             severity = str(item.get("severity") or "moderate").lower()
@@ -307,11 +291,7 @@ class ReviewCommittee:
             recommendation = str(item.get("recommendation") or "").strip()
             if not issue or not evidence or not recommendation:
                 raise ValueError(f"critic finding {index} is missing evidence")
-            try:
-                confidence = float(item.get("confidence", 0.5))
-            except (TypeError, ValueError):
-                raise ValueError(f"invalid critic confidence at {index}") from None
-            confidence = max(0.0, min(1.0, confidence))
+            confidence = review_number(item.get("confidence", 0.5), "critic confidence", 1.0)
             findings.append(
                 CommitteeFinding(
                     finding_id=f"llm:{expected}:{code}"[:160],
@@ -434,7 +414,32 @@ class ReviewCommittee:
             by_critic[critic].append(code)
             scene_id = None
             rewrite_scope: Literal["scene", "chapter", "review"] = "chapter"
-            if reason.startswith("scene:"):
+            invalid_review_evidence = reason.startswith("review_evidence_not_in_current_content:")
+            recommendation = cls._critic_recommendations[critic]
+            length_parts = reason.removeprefix("chapter_boundary:").split(":")
+            if (
+                len(length_parts) == 3
+                and length_parts[1].isdigit()
+                and length_parts[2].isdigit()
+            ):
+                actual, limit = length_parts[1:]
+                if length_parts[0] in {
+                    "content_length_below_target", "content_length_below_boundary",
+                }:
+                    recommendation = (
+                        f"当前正文为{actual}个非空白字符，需补足至至少{limit}个。"
+                        "完整替换正文，在计划授权的既有场景节拍内、首次收束前补足必要动作、"
+                        "观察或因果衔接；不得新增计划外情节、重复注水或在收束后追加。"
+                    )
+                elif length_parts[0] == "content_length_above_boundary":
+                    recommendation = (
+                        f"当前正文为{actual}个非空白字符，需压缩至不超过{limit}个。"
+                        "保留计划要求的事实、场景节拍和唯一收束，删除重复和无推进段落。"
+                    )
+            if invalid_review_evidence:
+                rewrite_scope = "review"
+                recommendation = "重新核对当前正文的审核引文；保留真实问题，禁止据此直接改写正文。"
+            elif reason.startswith("scene:"):
                 parts = reason.split(":", 2)
                 if len(parts) >= 2:
                     scene_id = parts[1] or None
@@ -452,7 +457,7 @@ class ReviewCommittee:
                     category=f"{critic}_critic",
                     issue=f"{critic.title()} Critic detected deterministic gate: {reason}",
                     evidence=reason,
-                    recommendation=cls._critic_recommendations[critic],
+                    recommendation=recommendation,
                     confidence=1.0,
                     scene_id=scene_id,
                     blocking=True,
@@ -580,38 +585,44 @@ class ReviewCommittee:
     ) -> tuple[list[CommitteeFinding], list[str]]:
         """Turn missed narrative windows into auditable hard gates.
 
-        A due window is guidance only. Once a window is overdue, the chapter
-        must either contain a matching proposal or remain blocked for a
-        targeted rewrite/review. The proposal is still validated again by
-        StoryStateService after Manuscript acceptance.
+        Early due windows remain advisory. On the last legal chapter,
+        grounding explicitly requires an evidenced transition so missing
+        extraction cannot silently turn into unrepairable historical debt.
+        StoryStateService still validates the proposal and its window.
         """
 
-        covered: dict[str, set[str]] = {
+        covered: dict[str, dict[str, str]] = {
             "thread": {
-                item.thread_id
+                item.thread_id: item.after
                 for item in report.story_state_proposal.thread_changes
             }
             if report.story_state_proposal
-            else set(),
+            else {},
             "foreshadow": {
-                item.foreshadow_id
+                item.foreshadow_id: item.after
                 for item in report.story_state_proposal.foreshadow_changes
             }
             if report.story_state_proposal
-            else set(),
+            else {},
             "question": {
-                item.question_id
+                item.question_id: item.after
                 for item in report.story_state_proposal.question_changes
             }
             if report.story_state_proposal
-            else set(),
+            else {},
         }
         findings: list[CommitteeFinding] = []
         failures: list[str] = []
         for raw in obligations:
             issue_type = str(raw.get("issue_type") or "").strip()
             registry_id = str(raw.get("registry_id") or "").strip()
-            if "overdue" not in issue_type or not registry_id:
+            if not registry_proposal_required(raw) or not registry_id:
+                continue
+            # Keep historical overdue debt visible in the report, but do not
+            # demand a transition outside the registry's authorized chapter
+            # window.  The authoritative Story State validator still rejects
+            # any attempted out-of-window proposal.
+            if raw.get("current_chapter_actionable", True) is False:
                 continue
             registry_type = issue_type.split("_", 1)[0]
             if registry_type not in covered:
@@ -619,7 +630,9 @@ class ReviewCommittee:
             # A proposal is an explicit author/model decision to address the
             # obligation in this chapter. Accepted projection still performs
             # the authoritative transition/window/evidence validation.
-            if registry_id in covered[registry_type]:
+            if registry_transition_satisfies(
+                raw, covered[registry_type].get(registry_id),
+            ):
                 continue
             code = f"story_state_obligation:{registry_id}:{issue_type}"
             failures.append(code)
@@ -639,12 +652,12 @@ class ReviewCommittee:
                     severity="critical" if blocking else "major",
                     category="story_state_obligation",
                     issue=(
-                        "Narrative obligation is overdue without a matching "
+                        "Narrative obligation is required without a matching "
                         f"state proposal: {registry_id}"
                     ),
                     evidence=str(raw.get("detail") or issue_type),
                     recommendation=(
-                        "Address the overdue setup/payoff/resolution in this "
+                        "Address the required setup/payoff/resolution in this "
                         "chapter or pause for author review; do not claim it "
                         "occurred without exact prose evidence."
                     ),
@@ -655,6 +668,52 @@ class ReviewCommittee:
                 )
             )
         return findings, list(dict.fromkeys(failures))
+
+    @classmethod
+    def quality_vector(cls, report: ReviewReport, critic_scores: list[CommitteeCriticScore]) -> CommitteeQualityVector:
+        """Use the same score calculation for live review and offline evidence replay."""
+        base = {name: float(getattr(report.scores, name)) for name in cls._score_names}
+        critic_score_map: dict[CriticName, float] = {}
+        for item in critic_scores:
+            critic_score_map[item.critic] = min(
+                critic_score_map.get(item.critic, 100.0),
+                item.score,
+            )
+        vector_values = dict(base)
+        dimension_critic_map = {
+            "continuity": "continuity",
+            "character_consistency": "character",
+            "world_consistency": "continuity",
+            "plot_logic": "plot",
+            "prose_quality": "prose",
+            "pacing": "pacing",
+        }
+        for dimension, critic in dimension_critic_map.items():
+            vector_values[dimension] = min(
+                vector_values[dimension],
+                critic_score_map.get(critic, 100.0),
+            )
+        return CommitteeQualityVector(
+            **vector_values,
+            emotion=min(
+                base["character_consistency"],
+                critic_score_map.get("emotion", 100.0),
+            ),
+            originality=min(
+                base["prose_quality"],
+                critic_score_map.get("originality", 100.0),
+            ),
+            overall=min(
+                float(report.scores.overall),
+                min(
+                    [
+                        *vector_values.values(),
+                        critic_score_map.get("emotion", 100.0),
+                        critic_score_map.get("originality", 100.0),
+                    ]
+                ),
+            ),
+        )
 
     @classmethod
     def evaluate(
@@ -749,48 +808,7 @@ class ReviewCommittee:
         else:
             state_change_projection = "not_declared"
 
-        base = {name: float(getattr(report.scores, name)) for name in cls._score_names}
-        critic_score_map: dict[CriticName, float] = {}
-        for item in critic_scores:
-            critic_score_map[item.critic] = min(
-                critic_score_map.get(item.critic, 100.0),
-                item.score,
-            )
-        vector_values = dict(base)
-        dimension_critic_map = {
-            "continuity": "continuity",
-            "character_consistency": "character",
-            "world_consistency": "continuity",
-            "plot_logic": "plot",
-            "prose_quality": "prose",
-            "pacing": "pacing",
-        }
-        for dimension, critic in dimension_critic_map.items():
-            vector_values[dimension] = min(
-                vector_values[dimension],
-                critic_score_map.get(critic, 100.0),
-            )
-        vector = CommitteeQualityVector(
-            **vector_values,
-            emotion=min(
-                base["character_consistency"],
-                critic_score_map.get("emotion", 100.0),
-            ),
-            originality=min(
-                base["prose_quality"],
-                critic_score_map.get("originality", 100.0),
-            ),
-            overall=min(
-                float(report.scores.overall),
-                min(
-                    [
-                        *vector_values.values(),
-                        critic_score_map.get("emotion", 100.0),
-                        critic_score_map.get("originality", 100.0),
-                    ]
-                ),
-            ),
-        )
+        vector = cls.quality_vector(report, critic_scores)
         quality_dimensions = (*cls._score_names, "emotion", "originality")
         low_score = vector.overall < minimum_overall_score or any(
             getattr(vector, name) < minimum_dimension_score

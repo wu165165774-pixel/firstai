@@ -5,13 +5,14 @@ import os
 import sqlite3
 import uuid
 
+from contextlib import contextmanager
 from datetime import (
     datetime,
     timedelta,
     timezone,
 )
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from app.workflows.schemas import (
     ChapterWorkflowRequest,
@@ -89,9 +90,10 @@ class WorkflowAsyncQueue:
 
         self._init_db()
 
+    @contextmanager
     def _connect(
         self,
-    ) -> sqlite3.Connection:
+    ):
 
         connection = sqlite3.connect(
             self.db_path,
@@ -106,7 +108,15 @@ class WorkflowAsyncQueue:
             "PRAGMA foreign_keys = ON"
         )
 
-        return connection
+        try:
+            yield connection
+        except BaseException:
+            connection.rollback()
+            raise
+        else:
+            connection.commit()
+        finally:
+            connection.close()
 
     def _init_db(
         self,
@@ -415,6 +425,10 @@ class WorkflowAsyncQueue:
         self,
         request: ChapterWorkflowRequest,
         *,
+        resume_from_run_id: str | None = None,
+        redraft_of: str | None = None,
+        replan_from_run_id: str | None = None,
+        bind_in_transaction: Callable[[sqlite3.Connection, str], None] | None = None,
         idempotency_key: str | None = None,
         priority: int = 0,
         max_attempts: int = 3,
@@ -478,6 +492,110 @@ class WorkflowAsyncQueue:
                 mode="json"
             )
         )
+        parent_run_id: str | None = None
+        root_run_id = run_id
+        from app.workflows.continuity_repair import SOURCE_EDIT
+        proof = request.metadata.get("reviewed_redraft")
+        if replan_from_run_id is not None:
+            if (redraft_of or resume_from_run_id or proof or not bind_in_transaction or not normalized_key
+                    or request.metadata.get("scene_checkpoint") or request.metadata.get("resumed_from_run_id")):
+                raise ValueError("A plan revision requires a separately bound empty draft.")
+            previous = self.run_storage.get_run(replan_from_run_id)
+            original = previous["request"]
+            if (previous["novel_id"] != request.novel_id or previous["user_id"] != request.user_id
+                    or previous["quality_gate_passed"] or original["chapter_plan_id"] != request.chapter_plan_id
+                    or original["chapter_plan_revision"] >= request.chapter_plan_revision
+                    or any(not request.metadata.get(key) or original["metadata"].get(key) != request.metadata[key]
+                           for key in ("orchestration_id", "orchestration_sequence_no"))):
+                raise ValueError("Cannot restart a draft from an unrelated plan.")
+            root_run_id = previous["root_run_id"]
+            parent_run_id = replan_from_run_id
+        if isinstance(proof, dict) and proof.get("action") == SOURCE_EDIT:
+            from app.orchestrator.redraft import SourceEditDecision
+            source_edit = SourceEditDecision.model_validate(proof)
+            if (redraft_of != source_edit.rejected_run_id or idempotency_key != source_edit.job_key
+                    or not bind_in_transaction or max_attempts != 1):
+                raise ValueError("An explicit one-shot orchestration binding is required for source correction.")
+            source_edit.load(self.run_storage.get_run(redraft_of), request)
+        if redraft_of is not None:
+            if resume_from_run_id or not bind_in_transaction or max_attempts != 1:
+                raise ValueError("A rejected draft requires one separately bound new generation.")
+            parent = self.run_storage.get_run(redraft_of)
+            decision = request.metadata.get("reviewed_redraft") or {}
+            replay = decision.get("action") == "replay_crashed_redraft_once"
+            empty = decision.get("action") == "recover_empty_completion_once"
+            if empty:
+                from app.orchestrator.redraft import EmptyDraftReplay, verify_empty_completion
+
+                verify_empty_completion(parent, EmptyDraftReplay.model_validate(decision), request_payload)
+            if replay and (decision.get("crashed_run_id") != redraft_of
+                           or parent["execution_status"] != "dead_letter"
+                           or parent["error"] != decision.get("crash_error")
+                           or parent["result"] or parent["latest_content"] or parent["resumable"]):
+                raise ValueError("Cannot replay a completed or retained draft.")
+            if (parent["novel_id"] != request.novel_id or parent["user_id"] != request.user_id
+                    or parent["quality_gate_passed"] or (not replay and not empty and not parent["resumable"])
+                    or parent["request"]["chapter_plan_id"] != request.chapter_plan_id
+                    or parent["request"]["chapter_plan_revision"] != request.chapter_plan_revision
+                    or request.metadata.get("resumed_from_run_id") or request.metadata.get("scene_checkpoint")):
+                raise ValueError("Cannot redraft this workflow source.")
+            parent_run_id = redraft_of
+            root_run_id = parent["root_run_id"]
+        if resume_from_run_id is not None:
+            from app.workflows.length_edit import reject_unbound_length_resume
+
+            parent = self.run_storage.get_run(resume_from_run_id)
+            if not parent["resumable"]:
+                raise ValueError("Workflow run is not resumable.")
+            reject_unbound_length_resume(parent)
+
+            parent_result = parent.get("result") or {}
+            parent_metadata = parent_result.get("metadata") or {}
+            scene_checkpoint: dict[str, Any] | None = None
+            if (
+                parent_metadata.get("segmented_draft_used")
+                and parent_metadata.get("failed_stage") == "draft"
+                and parent_metadata.get("failed_segment")
+            ):
+                scene_checkpoint = self.run_storage.select_scene_checkpoint(
+                    resume_from_run_id,
+                    source_digest=(
+                        str(parent_metadata.get("scene_plan_source_digest") or "")
+                        or None
+                    ),
+                )
+
+            checkpoint_content = str(
+                (
+                    scene_checkpoint.get("prefix_content")
+                    if scene_checkpoint is not None
+                    else parent.get("latest_content")
+                )
+                or ""
+            )
+            if not checkpoint_content.strip():
+                raise ValueError("Workflow run has no valid checkpoint content.")
+
+            metadata = dict(request_payload.get("metadata") or {})
+            metadata.update(
+                {
+                    "resumed_from_run_id": resume_from_run_id,
+                    "root_run_id": parent["root_run_id"],
+                    "checkpoint_content_length": len(checkpoint_content),
+                    "scene_checkpoint": (
+                        {
+                            key: value
+                            for key, value in scene_checkpoint.items()
+                            if key != "prefix_content"
+                        }
+                        if scene_checkpoint is not None
+                        else None
+                    ),
+                }
+            )
+            request_payload["metadata"] = metadata
+            parent_run_id = resume_from_run_id
+            root_run_id = parent["root_run_id"]
 
         with self._connect() as conn:
 
@@ -499,6 +617,8 @@ class WorkflowAsyncQueue:
                 ).fetchone()
 
                 if existing is not None:
+                    if replan_from_run_id is not None:
+                        raise ValueError("Replanned chapter job already exists.")
 
                     conn.commit()
 
@@ -593,7 +713,7 @@ class WorkflowAsyncQueue:
                 VALUES (
                     ?,
                     ?,
-                    NULL,
+                    ?,
                     ?,
                     ?,
                     'chapter_production',
@@ -613,7 +733,8 @@ class WorkflowAsyncQueue:
                 """,
                 (
                     run_id,
-                    run_id,
+                    root_run_id,
+                    parent_run_id,
                     request.user_id,
                     request.novel_id,
                     _json_dumps(
@@ -709,9 +830,14 @@ class WorkflowAsyncQueue:
                     "max_active_per_user": (
                         normalized_user_limit
                     ),
+                    "resumed_from_run_id": resume_from_run_id,
+                    **({"redraft_of": redraft_of} if redraft_of else {}),
+                    **({"replan_from_run_id": replan_from_run_id} if replan_from_run_id else {}),
                 },
             )
 
+            if bind_in_transaction is not None:
+                bind_in_transaction(conn, run_id)
             conn.commit()
 
         return (
@@ -807,6 +933,7 @@ class WorkflowAsyncQueue:
         *,
         worker_id: str,
         lease_seconds: float,
+        only_run_id: str | None = None,
     ) -> tuple[
         str,
         ChapterWorkflowRequest,
@@ -847,6 +974,7 @@ class WorkflowAsyncQueue:
                         'retry_wait'
                     )
                 AND jobs.available_at <= ?
+                AND (? IS NULL OR jobs.run_id = ?)
                 ORDER BY
                     jobs.priority DESC,
                     jobs.available_at ASC,
@@ -854,7 +982,7 @@ class WorkflowAsyncQueue:
                 LIMIT 1
                 """,
                 (
-                    now,
+                    now, only_run_id, only_run_id,
                 ),
             ).fetchone()
 
@@ -1411,6 +1539,7 @@ class WorkflowAsyncQueue:
         *,
         worker_id: str,
         error: str,
+        retryable: bool = True,
         max_retry_delay_seconds: float = 300.0,
     ) -> dict[str, Any]:
 
@@ -1497,7 +1626,7 @@ class WorkflowAsyncQueue:
                 )
             )
 
-            if attempt_count < max_attempts:
+            if retryable and attempt_count < max_attempts:
 
                 retry_base = float(
                     row[
@@ -1659,6 +1788,7 @@ class WorkflowAsyncQueue:
                         "max_attempts": (
                             max_attempts
                         ),
+                        "automatic_retry_suppressed": not retryable,
                         "error": error,
                     },
                 )
@@ -1680,6 +1810,7 @@ class WorkflowAsyncQueue:
         | None = None,
         timeout_seconds: float
         | None = None,
+        request: ChapterWorkflowRequest | None = None,
     ) -> dict[str, Any]:
 
         now = _utc_now()
@@ -1721,6 +1852,33 @@ class WorkflowAsyncQueue:
                     "Only failed or dead-letter "
                     "workflow runs can be retried."
                 )
+
+            original = conn.execute("SELECT request_json FROM workflow_runs WHERE run_id=?", (run_id,)).fetchone()
+            original_request = json.loads(original["request_json"])
+            metadata = original_request.get("metadata") or {}
+            if metadata.get("reviewed_redraft") or (
+                self._managed_run(metadata) and (
+                    request is None or reset_attempts
+                    or request.metadata.get("orchestration_id") != metadata.get("orchestration_id")
+                    or request.metadata.get("orchestration_sequence_no") != metadata.get("orchestration_sequence_no")
+                    or request.metadata.get("production_authorization") != metadata.get("production_authorization")
+                    or request.chapter_plan_id != original_request.get("chapter_plan_id")
+                    or request.chapter_plan_revision != original_request.get("chapter_plan_revision")
+                )
+            ):
+                raise ValueError("Use the owning orchestration to recover an authorized chapter.")
+            if self._managed_run(metadata):
+                # Serialize with plan rebind and reject a stale in-flight retry, even
+                # when it still carries the old request and valid authorization.
+                bound = conn.execute(
+                    """SELECT 1 FROM novel_orchestration_steps
+                       WHERE orchestration_id=? AND sequence_no=? AND workflow_run_id=?
+                         AND chapter_plan_id=? AND chapter_plan_revision=? AND status='failed'""",
+                    (metadata["orchestration_id"], metadata["orchestration_sequence_no"], run_id,
+                     request.chapter_plan_id, request.chapter_plan_revision),
+                ).fetchone()
+                if not bound:
+                    raise ValueError("Cannot overwrite a superseded chapter attempt.")
 
             normalized_priority = (
                 int(
@@ -1854,6 +2012,21 @@ class WorkflowAsyncQueue:
                 )
             )
 
+            if request is not None:
+                conn.execute(
+                    """
+                    UPDATE workflow_runs
+                    SET request_json = ?,
+                        updated_at = ?
+                    WHERE run_id = ?
+                    """,
+                    (
+                        _json_dumps(request.model_dump(mode="json")),
+                        now,
+                        run_id,
+                    ),
+                )
+
             WorkflowRunStorage._insert_event(
                 conn,
                 run_id=run_id,
@@ -1864,6 +2037,11 @@ class WorkflowAsyncQueue:
                 payload={
                     "reset_attempts": (
                         reset_attempts
+                    ),
+                    "request_review_max_tokens": (
+                        request.review_max_tokens
+                        if request is not None
+                        else None
                     ),
                     "priority": (
                         normalized_priority
@@ -2374,6 +2552,12 @@ class WorkflowAsyncQueue:
 
         return workers
 
+    @staticmethod
+    def _managed_run(metadata: dict) -> bool:
+        policy = metadata.get("production_authorization")
+        return bool(metadata.get("orchestration_id") and isinstance(policy, dict)
+                    and policy.get("production_mode") == "authorized_auto")
+
     def release_claim(
         self,
         run_id: str,
@@ -2395,7 +2579,9 @@ class WorkflowAsyncQueue:
                 SELECT
                     queue_status,
                     cancel_requested,
-                    lease_owner
+                    lease_owner,
+                    attempt_count,
+                    max_attempts
                 FROM workflow_run_jobs
                 WHERE run_id = ?
                 """,
@@ -2439,6 +2625,11 @@ class WorkflowAsyncQueue:
                 )
 
                 return True
+
+            if row["attempt_count"] >= row["max_attempts"]:
+                conn.rollback()
+                control = self.handle_failure(run_id, worker_id=worker_id, retryable=False, error=reason)
+                return control["queue_status"] == "dead_letter"
 
             conn.execute(
                 """
@@ -2500,6 +2691,8 @@ class WorkflowAsyncQueue:
 
     def recover_stale(
         self,
+        *,
+        only_run_id: str | None = None,
     ) -> list[str]:
 
         now = _utc_now()
@@ -2517,7 +2710,7 @@ class WorkflowAsyncQueue:
                 SELECT
                     run_id,
                     queue_status,
-                    cancel_requested
+                    cancel_requested, attempt_count, max_attempts
                 FROM workflow_run_jobs
                 WHERE queue_status IN (
                     'running',
@@ -2526,9 +2719,10 @@ class WorkflowAsyncQueue:
                 AND lease_expires_at
                     IS NOT NULL
                 AND lease_expires_at < ?
+                AND (? IS NULL OR run_id = ?)
                 """,
                 (
-                    now,
+                    now, only_run_id, only_run_id,
                 ),
             ).fetchall()
 
@@ -2601,6 +2795,21 @@ class WorkflowAsyncQueue:
                         "run_cancelled"
                     )
 
+                elif row["attempt_count"] >= row["max_attempts"]:
+                    # Losing the last lease must not grant another model call.
+                    error = "Workflow lease expired after the final allowed attempt."
+                    conn.execute(
+                        """UPDATE workflow_run_jobs SET queue_status='dead_letter',
+                           last_error=?, dead_lettered_at=?, lease_owner=NULL,
+                           lease_expires_at=NULL, heartbeat_at=NULL, updated_at=?
+                           WHERE run_id=?""", (error, now, now, run_id),
+                    )
+                    conn.execute(
+                        """UPDATE workflow_runs SET execution_status='dead_letter',
+                           error=?, updated_at=?, completed_at=? WHERE run_id=?""",
+                        (error, now, now, run_id),
+                    )
+                    event_type = "run_dead_lettered"
                 else:
 
                     conn.execute(
@@ -3339,7 +3548,7 @@ class WorkflowAsyncQueue:
                 row = conn.execute(
                     """
                     SELECT jobs.queue_status,
-                           runs.user_id
+                           runs.user_id, runs.request_json
                     FROM workflow_run_jobs AS jobs
                     JOIN workflow_runs AS runs
                       ON runs.run_id = jobs.run_id
@@ -3364,6 +3573,11 @@ class WorkflowAsyncQueue:
                             "reason": "not_dead_letter",
                         }
                     )
+                    continue
+
+                metadata = json.loads(row["request_json"]).get("metadata") or {}
+                if metadata.get("reviewed_redraft") or self._managed_run(metadata):
+                    skipped.append({"run_id": run_id, "reason": "orchestration_recovery_required"})
                     continue
 
                 if queue_limit > 0:

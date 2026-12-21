@@ -154,8 +154,8 @@ class ConsistencyCheckRequest(ConsistencyConstraintRequest):
 
 class ConsistencyAnalyzeRequest(ConsistencyConstraintRequest):
     content: str = Field(min_length=1, max_length=80_000)
-    provider: str = Field(default="qwen_local", min_length=1, max_length=128)
-    model: str | None = Field(default="qwen3:8b", max_length=256)
+    provider: str = Field(default="deepseek", min_length=1, max_length=128)
+    model: str | None = Field(default=None, max_length=256)
     reasoning_effort: ReasoningEffort = "medium"
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     max_tokens: int = Field(default=1600, gt=0, le=16_000)

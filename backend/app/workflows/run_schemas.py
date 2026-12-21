@@ -30,6 +30,22 @@ WorkflowExecutionStatus = Literal[
 ]
 
 
+class WorkflowStateReassessmentRequest(BaseModel):
+    """CAS-bound review of unchanged prose; never authorizes acceptance."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    manuscript_chapter_id: str = Field(min_length=1, max_length=128)
+    manuscript_revision: int = Field(ge=1)
+    expected_manuscript_revision: int = Field(ge=1)
+    content_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    state_plan_id: str = Field(min_length=1, max_length=128)
+    state_plan_revision: int = Field(ge=1)
+    state_plan_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    # The original production run consumes one of the three lineage runs.
+    attempt: int = Field(default=1, ge=1, le=2)
+
+
 class WorkflowRunSummary(BaseModel):
 
     model_config = ConfigDict(

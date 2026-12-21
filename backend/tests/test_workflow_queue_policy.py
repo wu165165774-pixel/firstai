@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+from sqlite_test_utils import sqlite_connection
 import tempfile
 import unittest
 
@@ -181,7 +182,7 @@ class WorkflowQueuePolicyTests(
             / "legacy_workflow_runs.db"
         )
 
-        with sqlite3.connect(
+        with sqlite_connection(
             legacy_path
         ) as conn:
 
@@ -223,7 +224,7 @@ class WorkflowQueuePolicyTests(
             legacy_path
         )
 
-        with sqlite3.connect(
+        with sqlite_connection(
             legacy_path
         ) as conn:
 
@@ -287,6 +288,30 @@ class WorkflowQueuePolicyTests(
         self.assertIsNone(
             migrated_row
         )
+
+    async def test_scoped_worker_leaves_other_jobs_and_leases_alone(self):
+        target, _ = self.queue.enqueue(self.request(), priority=-10, max_attempts=1)
+        other, _ = self.queue.enqueue(self.request(), priority=80)
+        options = dict(worker_id="scoped", lease_seconds=1, only_run_id=target)
+        self.assertEqual(self.queue.claim_next(**options)[0], target)
+        self.assertIsNone(self.queue.claim_next(**options))
+        self.assertEqual(self.queue.get_control(other)["queue_status"], "queued")
+        self.queue.claim_next(worker_id="other", lease_seconds=1)
+        with self.queue._connect() as conn:
+            conn.execute("UPDATE workflow_run_jobs SET lease_expires_at='2000-01-01'")
+        self.assertEqual(self.queue.recover_stale(only_run_id=target), [target])
+        self.assertEqual(self.queue.get_control(other)["queue_status"], "running")
+        self.assertEqual(self.queue.get_control(target)["queue_status"], "dead_letter")
+        self.assertEqual(self.queue.run_storage.get_run(target)["execution_status"], "dead_letter")
+        self.assertIsNone(self.queue.claim_next(**options))
+        self.assertEqual(self.queue.recover_stale(), [other])
+
+    async def test_shutdown_on_final_attempt_does_not_renew_the_budget(self):
+        run_id, _ = self.queue.enqueue(self.request(), max_attempts=1)
+        self.queue.claim_next(worker_id="test", lease_seconds=60)
+        self.assertTrue(self.queue.release_claim(run_id, worker_id="test", reason="shutdown"))
+        self.assertIsNone(self.queue.claim_next(worker_id="other", lease_seconds=60))
+        self.assertEqual(self.queue.get_control(run_id)["queue_status"], "dead_letter")
 
     async def test_priority_claims_highest_first(
         self,
@@ -517,6 +542,34 @@ class WorkflowQueuePolicyTests(
             "run_dead_lettered",
             event_types,
         )
+
+    async def test_non_retryable_failure_dead_letters_before_attempt_budget(self) -> None:
+        run_id, _ = self.queue.enqueue(
+            self.request(),
+            max_attempts=4,
+            retry_base_seconds=30.0,
+        )
+        self.queue.claim_next(worker_id="worker-a", lease_seconds=1.0)
+
+        control = self.queue.handle_failure(
+            run_id,
+            worker_id="worker-a",
+            error="HTTP 402 insufficient_balance_error",
+            retryable=False,
+        )
+
+        self.assertEqual(control["queue_status"], "dead_letter")
+        self.assertEqual(control["attempt_count"], 1)
+        run = self.queue.run_storage.get_run(run_id)
+        dead_letter_event = next(
+            event for event in run["events"]
+            if event["event_type"] == "run_dead_lettered"
+        )
+        self.assertTrue(dead_letter_event["payload"]["automatic_retry_suppressed"])
+
+        retried = self.queue.retry_run(run_id, reset_attempts=True)
+        self.assertEqual(retried["queue_status"], "queued")
+        self.assertEqual(retried["attempt_count"], 0)
 
     async def test_manual_retry_resets_dead_letter(
         self,

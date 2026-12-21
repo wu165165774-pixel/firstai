@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+from sqlite_test_utils import sqlite_connection
 import tempfile
 import unittest
 
@@ -140,7 +141,7 @@ class ChapterPlanStorageTests(unittest.TestCase):
         )
 
     def test_schema_contains_chapter_plan_tables(self) -> None:
-        with sqlite3.connect(self.db_path) as conn:
+        with sqlite_connection(self.db_path) as conn:
             tables = {
                 row[0]
                 for row in conn.execute(

@@ -1,0 +1,37 @@
+# Offline Backend regression harness. It intentionally has no project-data bind mount.
+services:
+  backend:
+    image: ${NOVELFORGE_BACKEND_TEST_IMAGE:-novelforge-backend-test:local}
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.test
+      args:
+        NOVELFORGE_BACKEND_BASE_IMAGE: ${NOVELFORGE_BACKEND_BASE_IMAGE:-novel-ai-backend:latest}
+    working_dir: /app
+    network_mode: none
+    read_only: true
+    environment:
+      DEEPSEEK_ONLY: "true"
+      QWEN_CHAT_ENABLED: "false"
+      DEEPSEEK_MODEL: deepseek-flash
+      DEEPSEEK_API_KEY: offline-test-placeholder
+      NOVELFORGE_NOVEL_DB_PATH: /app/data/novels.db
+      NOVELFORGE_WORKFLOW_DB_PATH: /app/data/workflow_runs.db
+      NOVELFORGE_BLUEPRINT_DB_PATH: /app/data/blueprint_runs.db
+      NOVELFORGE_TEMPORAL_GRAPH_DB_PATH: /app/data/temporal_graph.db
+      MEMORY_DB_PATH: /app/data/memory.db
+      FAISS_INDEX_DIR: /app/data/vector_db
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONPYCACHEPREFIX: /tmp/pycache
+      PYTHONUNBUFFERED: "1"
+      NOVELFORGE_TEST_GITHUB_WORKFLOWS: /test-workflows
+    # Replace the base service's writable source/data binds instead of merging
+    # a second mount over /app/data. Regression tests use disposable tmpfs data.
+    volumes: !override
+      - ./backend:/app:ro
+      - ./.github/workflows:/test-workflows:ro
+    tmpfs:
+      - /app/data
+      - /app/logs
+      - /tmp
+      - /root/.cache

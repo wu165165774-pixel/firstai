@@ -154,7 +154,12 @@ export function planningPayload(target, editor, { revision = null } = {}) {
   return payload;
 }
 
-export function plannerGeneratePayload(target, editor, instruction) {
+export function plannerGeneratePayload(
+  target,
+  editor,
+  instruction,
+  { provider = "deepseek", model = "" } = {},
+) {
   const maxTokensByTarget = {
     novel_plan: 4500,
     story_arc: 3200,
@@ -163,13 +168,13 @@ export function plannerGeneratePayload(target, editor, instruction) {
   const payload = {
     target,
     instruction: String(instruction || "").trim(),
-    provider: "qwen_local",
-    model: "qwen3:8b",
+    provider: provider || "deepseek",
     use_memory: true,
     reasoning_effort: "medium",
     temperature: 0.2,
     max_tokens: maxTokensByTarget[target] || 3000,
   };
+  if (model) payload.model = model;
   if (!payload.instruction) throw new Error("请填写 Planner 指令");
   if (target === "story_arc") {
     payload.volume_number = Number(editor.volume_number);

@@ -114,11 +114,17 @@ class ConsistencyEngine:
             "arrived",
             "left",
             "entered",
+            "reached",
             "前往",
             "抵达",
             "离开",
             "进入",
             "移动",
+            "下到",
+            "来到",
+            "到达",
+            "赶到",
+            "走到",
         },
         "identity": {
             "revealed",
@@ -140,11 +146,24 @@ class ConsistencyEngine:
         "knowledge": {
             "learned",
             "discovered",
+            "realized",
+            "realised",
+            "recognized",
+            "recognised",
+            "understood",
+            "noticed",
             "was told",
             "得知",
             "发现",
             "获悉",
             "被告知",
+            "看清",
+            "意识到",
+            "意识",
+            "明白",
+            "察觉",
+            "认出",
+            "了解",
         },
     }
 
@@ -1122,7 +1141,14 @@ class ConsistencyEngine:
             "text. Return exactly one JSON object without Markdown. Do not infer "
             "unstated facts. Names may be supplied when an entity ID is unknown. "
             "Use change_type=transition only when the text explicitly establishes "
-            "a change or movement. CHARACTER_BELIEF may contradict world truth; "
+            "a change or movement. For a character who leaves one named place and "
+            "travels to another, emit the resulting location fact with "
+            "change_type=transition, and use an exact evidence excerpt that "
+            "includes a completed movement verb and destination (for example, "
+            "'岚离开北塔，沿路抵达南门'). Intent alone (such as '想去' or '要去') "
+            "does not establish a location transition. Do not treat an earlier "
+            "location as current after an explicit departure. CHARACTER_BELIEF "
+            "may contradict world truth; "
             "CHARACTER_KNOWLEDGE means the character treats the fact as known.\n\n"
             "Schema: {\"candidate_facts\":[{\"fact_id\":\"FACT-001\","
             "\"fact_type\":\"relationship|life_state|location|identity|event\","
@@ -1185,10 +1211,13 @@ class ConsistencyEngine:
                 reasoning_effort=payload.reasoning_effort,
                 temperature=payload.temperature,
                 max_tokens=payload.max_tokens,
+                response_format="json_object",
                 metadata={
                     "user_id": payload.user_id,
                     "novel_id": novel_id,
                     "consistency_stage": "candidate_fact_extraction",
+                    "response_format": "json_object",
+                    "llm_role": "strategic",
                     "prompt_provenance": serialized_provenance,
                 },
             ),

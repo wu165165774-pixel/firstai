@@ -1,0 +1,329 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<title>全书盲读 · 离线阅读室</title>
+<style>
+:root{--ink:#242d2b;--muted:#566860;--line:#d9ddd4;--green:#125d50;--paper:#fffef9;--size:20px}
+*{box-sizing:border-box}body{margin:0;background:#f4f3eb;color:var(--ink);font:16px/1.7 system-ui,"Microsoft Yahei",sans-serif}
+main,header{max-width:920px;margin:auto;padding:18px clamp(14px,4vw,40px)}header,nav,.tools,.cols{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header{justify-content:space-between;border-bottom:1px solid var(--line)}header b{font:600 21px SimSun,serif;letter-spacing:.12em}
+small,.muted{color:var(--muted);font-size:14px}section,article{background:var(--paper);border:1px solid var(--line);padding:clamp(18px,4vw,42px);border-radius:12px}
+h1,h2,h3{font-family:SimSun,serif;line-height:1.4;margin:0 0 14px}h1{font-size:clamp(26px,4.2vw,36px)}
+p{margin:10px 0 18px}button,input,textarea,select,.pick{font:inherit;color:inherit;background:var(--paper);border:1px solid #abbab2;border-radius:7px;padding:8px 14px;max-width:100%}
+input,textarea{width:100%}textarea{resize:vertical;display:block}input[type=checkbox]{width:18px;height:18px;accent-color:var(--green);vertical-align:middle}
+button,.pick,select{cursor:pointer}button:hover,.pick:hover{border-color:var(--green);box-shadow:0 0 0 1px var(--green)}
+button:disabled{opacity:.42;cursor:default;box-shadow:none}button.primary,.pick{background:var(--green);border-color:var(--green);color:#fff}
+:focus-visible,.pick:focus-within{outline:3px solid #ce8828;outline-offset:4px}.pick{display:inline-block}.pick input{position:absolute;opacity:0;width:1px;height:1px}
+#intro{margin-top:clamp(12px,8vh,88px)}#intro small,.kicker{color:var(--green);letter-spacing:.14em;display:block;margin-bottom:16px}
+#status,#error{overflow-wrap:anywhere;color:#963d19}#status:empty,#error:empty,[hidden]{display:none!important}
+nav{justify-content:space-between;margin:0 0 16px}.tools{gap:7px}select{min-width:0;flex:1}
+article{font-family:"Songti SC",STSong,SimSun,serif}#text{font-size:var(--size);line-height:2.05;white-space:pre-wrap;overflow-wrap:anywhere;letter-spacing:.035em}
+#reading footer{margin:18px 0 32px;display:flex;justify-content:space-between;gap:12px}
+summary{cursor:pointer;color:var(--green)}
+#instructions{white-space:pre-wrap;overflow-wrap:anywhere;font-size:15px}details{margin:12px 0}
+label{display:block;margin-bottom:14px}.cols>*{flex:1;min-width:110px}fieldset{border:1px solid var(--line);border-radius:8px;margin:8px 0 18px;padding:18px}
+#scores{display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:0 18px}
+#form h3{margin-top:24px}#form input,#form textarea{margin-top:4px}#sample{overflow-wrap:anywhere}
+@media(max-width:560px){nav select{flex-basis:100%}button{padding:8px 12px}article{padding:16px}#text{line-height:1.9}}
+</style>
+</head>
+<body>
+<header><b>全书盲读</b><small id="sample">离线阅读室</small></header>
+<main>
+<section id="intro">
+<small>独立阅读　 /　 本地文件</small>
+<h1>打开一份盲读稿</h1>
+<p>解压读者包，选择包含 <code>packet_manifest.json</code> 和 <code>chapters</code> 的文件夹。请勿选择包含其他资料的上级目录。</p>
+<label class="pick" id="pick">选择读者文件夹<input id="files" type="file" webkitdirectory multiple></label>
+<p class="muted">浏览器可能显示“上传文件夹”。本页只在本机读取和校验文件，不会联网。请保留原始压缩包。</p>
+</section>
+<p id="status" role="alert"></p>
+<div id="desk" hidden>
+<details id="bookmarks"><summary>保存进度与笔记 · 继续阅读</summary>
+<p class="muted">仅保存当前章号、问题和其他感受。笔记可能含有原文，请另存到读者文件夹之外，自己保管。下次先打开同一份盲读稿，再载入自己的笔记。读者代号、评分和声明不会保存在笔记中。</p>
+<div class="tools"><button id="saveNotes">保存笔记</button>
+<label class="pick" style="margin:0">载入笔记<input id="notesFile" type="file" accept=".json,application/json"></label></div>
+<p id="noteStatus" role="status"></p>
+</details>
+<details id="guide"><summary>阅读说明</summary><div id="instructions"></div></details>
+<div id="reading">
+<nav aria-label="阅读工具">
+<select id="chapter" aria-label="跳到章节"></select>
+<div class="tools"><button id="smaller" aria-label="减小字号">字 −</button><button id="larger" aria-label="增大字号">字 ＋</button></div>
+<button id="notes">记录问题</button><button id="rate" class="primary">填写评分</button>
+</nav>
+<article><div class="kicker" id="position"></div><h1 id="title" tabindex="-1"></h1><div id="text"></div></article>
+<footer><button id="prev">← 上一章</button><button id="noteEnd">记录问题</button><button id="next" class="primary">下一章 →</button></footer>
+</div>
+<section id="rating" hidden>
+<nav><h2>全书阅读反馈</h2><button id="back">返回阅读</button></nav>
+<form id="form" autocomplete="off">
+<p>请完整阅读后独立给出 0 到 100 的分数。总分由你直接给出。所有分数均可如实导出。</p>
+<label>读者代号<input id="reader" maxlength="160" required placeholder="请使用不含真实姓名的代号"></label>
+<div id="scores"></div>
+<h3>可能影响全书成立的问题</h3>
+<p class="muted">可以在阅读时选中正文，点击“记录问题”带入原文。请写明冲突及原因。没有此类问题时留空。</p>
+<div id="findings"></div>
+<button type="button" id="add">＋ 添加一处问题</button>
+<h3>其他感受</h3>
+<label>选填<textarea id="comment" rows="4" maxlength="8000"></textarea></label>
+<label><input type="checkbox" required id="done"> 我已完整读完所有章节。</label>
+<label><input type="checkbox" required id="independent"> 我未参与本书的生成、规划批准或模型评审。</label>
+<p class="muted">分次阅读可在页首保存笔记。完整评阅后请在关闭前保存评分文件，自行交给组织者。页面不会发送文件。</p>
+<p id="error" role="alert"></p>
+<button class="primary">保存评分文件</button>
+</form>
+</section>
+</div>
+</main>
+<script id="protocol">
+"use strict";
+const labels = {overall_score:"全书总分", opening_appeal:"开篇吸引力", character_credibility:"人物可信度",
+  causality:"因果", pacing:"节奏", prose:"文笔", continuity:"连续性", reading_willingness:"阅读意愿"};
+function ensure(ok, message) { if (!ok) throw new Error(message); }
+const chapterPath = n => "chapters/" + String(n).padStart(6,"0") + ".txt";
+async function sha256(data) {
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256",data));
+  return Array.from(hash,b=>b.toString(16).padStart(2,"0")).join("");
+}
+async function loadPacket(files) {
+  const entries = new Map();
+  let folder, bytes = 0;
+  for (const file of files) {
+    const [root,...parts] = file.webkitRelativePath.split("/");
+    const path = parts.join("/");
+    folder ??= root;
+    ensure(folder === root && path && !entries.has(path), "请只选择一个解压后的读者文件夹。");
+    ensure((bytes += file.size) <= 64 * 1024 * 1024, "文件过大，请检查所选目录。");
+    entries.set(path,file);
+  }
+  const decoder = new TextDecoder("utf-8",{fatal:true});
+  const index = entries.get("packet_manifest.json");
+  ensure(index && index.size <= 2000000, "没有找到可用的读者清单。");
+  const rawIndex = await index.arrayBuffer();
+  const manifest = JSON.parse(decoder.decode(rawIndex));
+  const n = manifest.chapter_count, sample = manifest.sample_id;
+  ensure(manifest.packet_version === "r8_full_book_blind_packet_v1" &&
+    manifest.protocol_version === "r8_full_book_quality_acceptance_v1" &&
+    /^[a-f0-9]{32}$/.test(sample) && Number.isSafeInteger(n) && n >= 1 &&
+    n + 4 === entries.size && Object.keys(manifest.files).length === n + 3,
+    "版本、章数或文件清单不符，请使用原始读者包。");
+  async function read(name) {
+    const file = entries.get(name);
+    ensure(file, "缺少文件 " + name);
+    const data = await file.arrayBuffer();
+    ensure(await sha256(data) === manifest.files[name], "文件与清单不一致 " + name);
+    return decoder.decode(data);
+  }
+  const template = JSON.parse(await read("rating_template.json"));
+  ensure(template.sample_id === sample && template.protocol_version === manifest.protocol_version &&
+    template.schema_version === "r8_full_book_human_rating_v1" &&
+    template.read_complete === false && template.independent_reader_attested === false &&
+    template.overall_score === null && template.reviewer_id === "" && template.notes === "" &&
+    Array.isArray(template.blocking_findings) && template.blocking_findings.length === 0 &&
+    Object.keys(template.dimensions).length === 7 &&
+    Object.keys(labels).slice(1).every(k=>template.dimensions[k] === null),
+    "评分模板不匹配或已被填写。");
+  const instructions = await read("instructions.md");
+  const lines = (await read("chapter_index.md")).split("\n");
+  const chapters = [];
+  for (let number=1;number<=n;number++) {
+    const path = chapterPath(number);
+    const line = lines.find(s=>s.startsWith(number+". ") && s.endsWith("（文件："+path+"）"));
+    ensure(line, "章节目录不完整。");
+    const title = line.slice(line.indexOf(" ")+1,line.lastIndexOf("（文件：")).trim();
+    const text = await read(path);
+    ensure(text.trim(), "章节内容为空。");
+    chapters.push({title,text});
+  }
+  return {sample,instructions,chapters,manifestHash:await sha256(rawIndex)};
+}
+function checkNotes(book, draft) {
+  const exactKeys = (v,keys) => v && typeof v==="object" && !Array.isArray(v) &&
+    Object.keys(v).length===keys.length && keys.every(key=>Object.hasOwn(v,key));
+  const chapter = n => Number.isSafeInteger(n) && n>=1 && n<=book.chapters.length;
+  const text = (s,max) => typeof s==="string" && s.length<=max;
+  ensure(exactKeys(draft,["format","sample","manifestHash","chapter","findings","notes"]) &&
+    draft.format==="r8_reader_notes_v1" && draft.sample===book.sample && draft.manifestHash===book.manifestHash,
+    "请选择与本书匹配的笔记文件。");
+  ensure(chapter(draft.chapter) && text(draft.notes,8000) &&
+    Array.isArray(draft.findings) && draft.findings.length<=100 && draft.findings.every(f=>
+      exactKeys(f,["chapter_number","excerpt","reader_reason"]) && chapter(f.chapter_number) &&
+      text(f.excerpt,2000) && text(f.reader_reason,4000)),
+    "请检查笔记的章号、问题数量和文字长度。");
+  return draft;
+}
+function buildRating(book, input) {
+  ensure(input.read_complete === true && input.independent_reader_attested === true, "请在完整、独立阅读后再提交。");
+  const reviewer = input.reviewer_id.trim();
+  ensure(reviewer && reviewer.length <= 160, "请填写读者代号。");
+  const scores = {};
+  for (const key of Object.keys(labels)) {
+    const v = input.scores[key];
+    ensure(typeof v==="number" && Number.isFinite(v) && v>=0 && v<=100, "请检查全部八项分数。");
+    scores[key] = v;
+  }
+  const {overall_score,...dimensions} = scores;
+  ensure(input.findings.length<=100 && input.notes.length<=8000, "问题数量或备注字数超过限制。");
+  const findings = input.findings.map(({chapter_number,excerpt,reader_reason},i)=>{
+    const text = book.chapters[chapter_number-1]?.text;
+    ensure(Number.isSafeInteger(chapter_number) && text && excerpt.trim() && reader_reason.trim(),
+      "请补全第 "+(i+1)+" 条问题，或移除该条。");
+    const start = text.replace(/\r\n?/g,"\n").indexOf(excerpt);
+    ensure(start>=0, "第 "+(i+1)+" 条引文在所选章节中找不到，请逐字复制。");
+    const raw = text.match(/\r\n|[\s\S]/g).slice(start,start+excerpt.length).join("");
+    ensure(raw.length<=2000 && reader_reason.length<=4000,"引文或说明超过长度限制。");
+    return {chapter_number,excerpt:raw,reader_reason};
+  });
+  return {schema_version:"r8_full_book_human_rating_v1",protocol_version:"r8_full_book_quality_acceptance_v1",
+    sample_id:book.sample,reviewer_id:reviewer,read_complete:true,independent_reader_attested:true,
+    overall_score,dimensions,blocking_findings:findings,notes:input.notes};
+}
+</script>
+<script>
+"use strict";
+const el = id => document.getElementById(id);
+let book, current=0, size=20;
+function scores() {
+  for(const [key,label] of Object.entries(labels)){
+    const row = document.createElement("label");
+    row.textContent = label;
+    const field = document.createElement("input");
+    Object.assign(field,{type:"number",step:"any",min:"0",max:"100",required:true,id:key});
+    row.append(field);
+    el("scores").append(row);
+  }
+}
+function openChapter(i) {
+  current=i;
+  el("reading").hidden=false;
+  el("rating").hidden=true;
+  el("chapter").selectedIndex=i;
+  el("prev").disabled=i===0;
+  el("next").textContent=i===book.chapters.length-1?"填写评分":"下一章 →";
+  el("position").textContent="第 "+(i+1)+" 章　/　共 "+book.chapters.length+" 章";
+  el("title").textContent=book.chapters[i].title;
+  el("text").textContent=book.chapters[i].text;
+  window.scrollTo(0,0);
+}
+el("files").onchange=async event=>{
+  const input = event.target;
+  if(!input.files.length) return;
+  input.disabled=true;
+  el("status").textContent="正在逐章核对文件…";
+  try {
+    book=await loadPacket(input.files);
+    book.chapters.forEach((c,i)=>el("chapter").add(new Option((i+1)+". "+c.title,i)));
+    el("instructions").textContent=book.instructions;
+    el("sample").textContent=book.sample;
+    el("intro").hidden=true;
+    el("desk").hidden=false;
+    el("status").textContent="";
+    scores();
+    openChapter(0);
+  } catch(error) {
+    input.value="";
+    input.disabled=false;
+    el("status").textContent=error.message;
+  }
+};
+el("chapter").onchange=()=>openChapter(el("chapter").selectedIndex);
+el("prev").onclick=()=>openChapter(current-1);
+el("next").onclick=()=>current+1<book.chapters.length?openChapter(current+1):feedback();
+function changeSize(delta){
+  size=Math.min(32,Math.max(16,size+delta));
+  document.documentElement.style.setProperty("--size",size+"px");
+}
+el("smaller").onclick=()=>changeSize(-2);
+el("larger").onclick=()=>changeSize(2);
+let scrollPosition=0;
+function feedback(){
+  scrollPosition=window.scrollY;
+  el("reading").hidden=true;
+  el("rating").hidden=false;
+  window.scrollTo(0,0);
+}
+el("rate").onclick=feedback;
+el("back").onclick=()=>{
+  el("rating").hidden=true;
+  el("reading").hidden=false;
+  window.scrollTo(0,scrollPosition);
+};
+function addFinding(excerpt="",number=current+1,reason="",focus=true){
+  const group=document.createElement("fieldset");
+  group.innerHTML='<label>章节<select></select></label><label>原文<textarea required rows="3" maxlength="2000"></textarea></label>'+
+    '<label>问题说明<textarea required rows="2" maxlength="4000"></textarea></label><button type="button">移除这条问题</button>';
+  const select=group.querySelector("select");
+  book.chapters.forEach((c,i)=>select.add(new Option((i+1)+". "+c.title,i+1)));
+  select.selectedIndex=number-1;
+  const fields=group.querySelectorAll("textarea");
+  fields[0].value=excerpt;
+  fields[1].value=reason;
+  group.querySelector("button").onclick=()=>group.remove();
+  el("findings").append(group);
+  if(focus) group.scrollIntoView({block:"center"});
+}
+el("add").onclick=()=>addFinding();
+el("noteEnd").onclick=el("notes").onclick=()=>{
+  const selection=window.getSelection();
+  const excerpt=el("text").contains(selection.anchorNode) && el("text").contains(selection.focusNode)
+    ?selection.toString():"";
+  feedback();
+  addFinding(excerpt);
+};
+function findingsInput(){
+  return Array.from(el("findings").children,group=>{
+    const [quote,reason]=group.querySelectorAll("textarea");
+    return {chapter_number:Number(group.querySelector("select").value),excerpt:quote.value,reader_reason:reason.value};
+  });
+}
+function downloadJson(prefix,data){
+  const link=document.createElement("a");
+  link.href=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:"application/json"}));
+  link.download=prefix+"-"+book.sample+".json";
+  link.click();
+  setTimeout(()=>URL.revokeObjectURL(link.href),2000);
+}
+el("saveNotes").onclick=()=>{
+  try{
+    const draft=checkNotes(book,{format:"r8_reader_notes_v1",sample:book.sample,manifestHash:book.manifestHash,
+      chapter:current+1,findings:findingsInput(),notes:el("comment").value});
+    downloadJson("notes",draft);
+    el("noteStatus").textContent="已请求保存第 "+draft.chapter+" 章的笔记，请查看下载记录。";
+  }catch(error){el("noteStatus").textContent=error.message;}
+};
+el("notesFile").onchange=async event=>{
+  const input=event.target, file=input.files[0];
+  if(!file) return;
+  input.disabled=true;
+  try{
+    ensure(file.size<=4000000,"笔记文件过大，请检查所选文件。");
+    const draft=checkNotes(book,JSON.parse(new TextDecoder("utf-8",{fatal:true}).decode(await file.arrayBuffer())));
+    ensure(!el("reader").value && !el("done").checked && !el("independent").checked &&
+      Object.keys(labels).every(k=>!el(k).value) && !el("comment").value && !el("findings").childElementCount,
+      "当前有填写内容。请先保存，再在新页面载入笔记。");
+    el("comment").value=draft.notes;
+    for(const f of draft.findings) addFinding(f.excerpt,f.chapter_number,f.reader_reason,false);
+    el("noteStatus").textContent="已载入第 "+draft.chapter+" 章，共 "+draft.findings.length+" 条问题。";
+    openChapter(draft.chapter-1);
+  }catch(error){el("noteStatus").textContent=error instanceof SyntaxError?"无法解析笔记文件。":error.message;}
+  finally{input.value="";input.disabled=false;}
+};
+el("form").onsubmit=event=>{
+  event.preventDefault();
+  el("error").textContent="";
+  try {
+    const rating=buildRating(book,{
+      reviewer_id:el("reader").value,read_complete:el("done").checked,
+      independent_reader_attested:el("independent").checked,findings:findingsInput(),notes:el("comment").value,
+      scores:Object.fromEntries(Object.keys(labels).map(key=>[key,el(key).valueAsNumber])),
+    });
+    downloadJson("rating",rating);
+  }catch(error){el("error").textContent=error.message;}
+};
+</script>
+</body>
+</html>

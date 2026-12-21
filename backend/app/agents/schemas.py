@@ -47,7 +47,7 @@ class AgentContext(BaseModel):
         min_length=1
     )
 
-    provider: str = "qwen_local"
+    provider: str = "deepseek"
 
     model: str | None = None
 
@@ -78,6 +78,8 @@ class AgentContext(BaseModel):
         default=None,
         gt=0,
     )
+
+    response_format: Literal["json_object"] | None = None
 
     metadata: dict[str, Any] = Field(
         default_factory=dict

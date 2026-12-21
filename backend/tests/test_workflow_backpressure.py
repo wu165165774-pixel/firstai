@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+from sqlite_test_utils import sqlite_connection
 import tempfile
 import unittest
 
@@ -354,7 +355,7 @@ class WorkflowBackpressureTests(
             await executor.shutdown()
 
     async def test_legacy_schema_migrates_d8_columns(self) -> None:
-        with sqlite3.connect(self.db_path) as conn:
+        with sqlite_connection(self.db_path) as conn:
             conn.execute(
                 "ALTER TABLE workflow_run_jobs "
                 "RENAME TO workflow_run_jobs_old"
@@ -383,7 +384,7 @@ class WorkflowBackpressureTests(
 
         WorkflowAsyncQueue(self.db_path)
 
-        with sqlite3.connect(self.db_path) as conn:
+        with sqlite_connection(self.db_path) as conn:
             job_columns = {
                 row[1]
                 for row in conn.execute(

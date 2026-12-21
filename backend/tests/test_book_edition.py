@@ -4,9 +4,9 @@ import base64
 import hashlib
 import io
 import json
-import sqlite3
 import unittest
 import zipfile
+from unittest.mock import patch
 from xml.etree import ElementTree
 
 from app.api.v1 import book_editions as book_editions_api
@@ -19,12 +19,24 @@ from app.book_edition.schemas import (
     BookEditionPublicationMetadata,
 )
 from app.book_edition.service import BookEditionReviewRequiredError, BookEditionService
-from app.book_edition.storage import BookEditionConflictError
+from app.book_edition.storage import (
+    BookEditionConflictError,
+    book_edition_layout_v3_payload,
+    book_edition_layout_v4_payload,
+    book_edition_layout_v5_payload,
+    book_edition_layout_v6_payload,
+    book_edition_layout_v7_payload,
+    book_edition_layout_v8_payload,
+    book_edition_layout_v9_payload,
+    book_edition_layout_v10_payload,
+    book_edition_layout_v11_payload,
+)
 from app.manuscripts.schemas import ManuscriptAcceptRequest
 from app.novel_exports.service import (
     NovelExportIntegrityError,
     NovelExportService,
 )
+from sqlite_test_utils import sqlite_connection
 from test_manuscripts import ManuscriptFixture
 
 
@@ -259,6 +271,7 @@ class BookEditionTests(ManuscriptFixture, unittest.TestCase):
         self.assertFalse(deduplicated)
         self.assertEqual(edition.layout, layout)
         self.assertEqual(edition._payload_digest_version, 3)
+        expected_layout = book_edition_layout_v3_payload(layout)
         self.assertEqual(
             service.get(self.project.novel_id, edition.edition_id).layout,
             layout,
@@ -273,11 +286,11 @@ class BookEditionTests(ManuscriptFixture, unittest.TestCase):
         )
         with zipfile.ZipFile(io.BytesIO(zip_bundle.content)) as archive:
             book = json.loads(archive.read("book.json"))
-            self.assertEqual(book["layout"], layout.model_dump())
+            self.assertEqual(book["layout"], expected_layout)
             manifest = json.loads(archive.read("manifest.json"))
             self.assertEqual(
                 manifest["edition"]["formatting"],
-                layout.model_dump(),
+                expected_layout,
             )
 
         docx = exporter.export_edition_format(
@@ -298,7 +311,7 @@ class BookEditionTests(ManuscriptFixture, unittest.TestCase):
             manifest = json.loads(
                 archive.read("docProps/edition-manifest.json")
             )
-            self.assertEqual(manifest["formatting"], layout.model_dump())
+            self.assertEqual(manifest["formatting"], expected_layout)
 
         epub = exporter.export_edition_format(
             self.project.novel_id, edition.edition_id, "epub"
@@ -320,7 +333,7 @@ class BookEditionTests(ManuscriptFixture, unittest.TestCase):
             manifest = json.loads(
                 archive.read("OEBPS/edition-manifest.json")
             )
-            self.assertEqual(manifest["formatting"], layout.model_dump())
+            self.assertEqual(manifest["formatting"], expected_layout)
 
         with self.assertRaisesRegex(BookEditionConflictError, "different layout"):
             service.create(
@@ -331,6 +344,1213 @@ class BookEditionTests(ManuscriptFixture, unittest.TestCase):
                     layout=layout.model_copy(update={"font_size_pt": 13}),
                 ),
             )
+
+    def test_running_matter_is_v4_frozen_and_rendered(self) -> None:
+        self._accept(self.chapter_one, "第一章正文")
+        self._accept(self.chapter_two, "第二章正文")
+        service = self._service()
+        review = service.review_service.review(self.project.novel_id)
+        layout = BookEditionLayout(
+            page_size="a5",
+            running_header="book_title",
+            running_footer="book_title",
+            page_numbers=True,
+        )
+        request = BookEditionCreateRequest(
+            snapshot_token=review.snapshot_token,
+            expected_project_revision=review.project_revision,
+            title='潮汐"档案',
+            layout=layout,
+        )
+        edition, deduplicated = service.create(
+            self.project.novel_id,
+            request,
+        )
+        self.assertFalse(deduplicated)
+        self.assertEqual(edition._payload_digest_version, 4)
+        self.assertEqual(edition.layout, layout)
+        expected_layout = book_edition_layout_v4_payload(layout)
+        self.assertEqual(
+            service.get(self.project.novel_id, edition.edition_id).layout,
+            layout,
+        )
+        with sqlite_connection(self.novel_db) as conn:
+            stored_review = json.loads(
+                conn.execute(
+                    "SELECT review_json FROM book_editions WHERE edition_id = ?",
+                    (edition.edition_id,),
+                ).fetchone()[0]
+            )
+        self.assertIn("_edition_layout_v2", stored_review)
+        self.assertIn("_edition_payload_digest_v4", stored_review)
+        self.assertEqual(stored_review["_edition_layout_v2"], expected_layout)
+        self.assertNotIn("_edition_layout_v1", stored_review)
+        self.assertNotIn("_edition_payload_digest_v3", stored_review)
+
+        same, deduplicated = service.create(self.project.novel_id, request)
+        self.assertTrue(deduplicated)
+        self.assertEqual(same.edition_id, edition.edition_id)
+        with self.assertRaisesRegex(BookEditionConflictError, "different layout"):
+            service.create(
+                self.project.novel_id,
+                request.model_copy(
+                    update={
+                        "layout": layout.model_copy(
+                            update={"page_numbers": False}
+                        )
+                    }
+                ),
+            )
+
+        exporter = NovelExportService(
+            novel_service=self.novel_service,
+            manuscript_service=self.service,
+        )
+        zip_bundle = exporter.export_edition(
+            self.project.novel_id, edition.edition_id
+        )
+        with zipfile.ZipFile(io.BytesIO(zip_bundle.content)) as archive:
+            book = json.loads(archive.read("book.json"))
+            manifest = json.loads(archive.read("manifest.json"))
+            self.assertEqual(book["layout"], expected_layout)
+            self.assertEqual(
+                manifest["edition"]["formatting"], expected_layout
+            )
+
+        docx = exporter.export_edition_format(
+            self.project.novel_id, edition.edition_id, "docx"
+        )
+        self.assertEqual(
+            docx.content,
+            exporter.export_edition_format(
+                self.project.novel_id, edition.edition_id, "docx"
+            ).content,
+        )
+        with zipfile.ZipFile(io.BytesIO(docx.content)) as archive:
+            self.assertIn("word/header1.xml", archive.namelist())
+            self.assertIn("word/footer1.xml", archive.namelist())
+            document = archive.read("word/document.xml")
+            relationships = archive.read(
+                "word/_rels/document.xml.rels"
+            ).decode()
+            header = archive.read("word/header1.xml")
+            footer = archive.read("word/footer1.xml")
+            ElementTree.fromstring(document)
+            ElementTree.fromstring(header)
+            ElementTree.fromstring(footer)
+            self.assertIn(b'r:id="rIdHeader"', document)
+            self.assertIn(b'r:id="rIdFooter"', document)
+            self.assertIn("relationships/header", relationships)
+            self.assertIn("relationships/footer", relationships)
+            self.assertIn('潮汐"档案'.encode(), header)
+            self.assertIn('潮汐"档案'.encode(), footer)
+            self.assertIn(b'w:instr=" PAGE "', footer)
+
+        epub = exporter.export_edition_format(
+            self.project.novel_id, edition.edition_id, "epub"
+        )
+        self.assertEqual(
+            epub.content,
+            exporter.export_edition_format(
+                self.project.novel_id, edition.edition_id, "epub"
+            ).content,
+        )
+        with zipfile.ZipFile(io.BytesIO(epub.content)) as archive:
+            stylesheet = archive.read("OEBPS/styles/edition.css").decode()
+            self.assertNotIn("@top-center", stylesheet)
+            self.assertNotIn("@bottom-center", stylesheet)
+            self.assertNotIn("counter(page)", stylesheet)
+
+        with sqlite_connection(self.novel_db) as conn:
+            stored_review["_edition_layout_v2"]["page_numbers"] = False
+            conn.execute(
+                "UPDATE book_editions SET review_json = ? WHERE edition_id = ?",
+                (
+                    json.dumps(stored_review, ensure_ascii=False),
+                    edition.edition_id,
+                ),
+            )
+            conn.commit()
+        with self.assertRaisesRegex(
+            NovelExportIntegrityError,
+            "payload digest mismatch",
+        ):
+            exporter.export_edition(self.project.novel_id, edition.edition_id)
+
+    def test_advanced_pagination_is_v5_frozen_and_rendered(self) -> None:
+        self._accept(self.chapter_one, "第一章正文")
+        self._accept(self.chapter_two, "第二章正文")
+        service = self._service()
+        review = service.review_service.review(self.project.novel_id)
+        layout = BookEditionLayout(
+            running_header="book_title",
+            running_footer="book_title",
+            page_numbers=True,
+            suppress_first_page_running_matter=True,
+            page_number_start=7,
+        )
+        request = BookEditionCreateRequest(
+            snapshot_token=review.snapshot_token,
+            expected_project_revision=review.project_revision,
+            layout=layout,
+        )
+        edition, deduplicated = service.create(
+            self.project.novel_id,
+            request,
+        )
+        self.assertFalse(deduplicated)
+        self.assertEqual(edition._payload_digest_version, 5)
+        self.assertEqual(edition.layout, layout)
+        with sqlite_connection(self.novel_db) as conn:
+            stored_review = json.loads(
+                conn.execute(
+                    "SELECT review_json FROM book_editions WHERE edition_id = ?",
+                    (edition.edition_id,),
+                ).fetchone()[0]
+            )
+        self.assertEqual(
+            stored_review["_edition_layout_v3"],
+            book_edition_layout_v5_payload(layout),
+        )
+        self.assertNotIn(
+            "widow_orphan_control",
+            stored_review["_edition_layout_v3"],
+        )
+        self.assertIn("_edition_payload_digest_v5", stored_review)
+        self.assertNotIn("_edition_layout_v2", stored_review)
+        self.assertNotIn("_edition_payload_digest_v4", stored_review)
+
+        same, deduplicated = service.create(self.project.novel_id, request)
+        self.assertTrue(deduplicated)
+        self.assertEqual(same.edition_id, edition.edition_id)
+        exporter = NovelExportService(
+            novel_service=self.novel_service,
+            manuscript_service=self.service,
+        )
+        zip_bundle = exporter.export_edition(
+            self.project.novel_id,
+            edition.edition_id,
+        )
+        with zipfile.ZipFile(io.BytesIO(zip_bundle.content)) as archive:
+            book = json.loads(archive.read("book.json"))
+            manifest = json.loads(archive.read("manifest.json"))
+            self.assertEqual(
+                book["layout"],
+                book_edition_layout_v5_payload(layout),
+            )
+            self.assertEqual(
+                manifest["edition"]["formatting"],
+                book_edition_layout_v5_payload(layout),
+            )
+
+        docx = exporter.export_edition_format(
+            self.project.novel_id,
+            edition.edition_id,
+            "docx",
+        )
+        with zipfile.ZipFile(io.BytesIO(docx.content)) as archive:
+            document = archive.read("word/document.xml")
+            ElementTree.fromstring(document)
+            self.assertIn(b'<w:pgNumType w:start="7"/>', document)
+            self.assertIn(b"<w:titlePg/>", document)
+            self.assertIn("word/header1.xml", archive.namelist())
+            self.assertIn("word/footer1.xml", archive.namelist())
+
+        epub = exporter.export_edition_format(
+            self.project.novel_id,
+            edition.edition_id,
+            "epub",
+        )
+        with zipfile.ZipFile(io.BytesIO(epub.content)) as archive:
+            stylesheet = archive.read("OEBPS/styles/edition.css").decode()
+            self.assertNotIn("counter-reset", stylesheet)
+            self.assertNotIn("@page:first", stylesheet)
+
+        with sqlite_connection(self.novel_db) as conn:
+            stored_review["_edition_layout_v3"]["page_number_start"] = 8
+            conn.execute(
+                "UPDATE book_editions SET review_json = ? WHERE edition_id = ?",
+                (
+                    json.dumps(stored_review, ensure_ascii=False),
+                    edition.edition_id,
+                ),
+            )
+            conn.commit()
+        with self.assertRaisesRegex(
+            NovelExportIntegrityError,
+            "payload digest mismatch",
+        ):
+            exporter.export_edition(self.project.novel_id, edition.edition_id)
+
+    def test_widow_orphan_control_is_v6_frozen_and_rendered(self) -> None:
+        self._accept(self.chapter_one, "第一章正文")
+        self._accept(self.chapter_two, "第二章正文")
+        service = self._service()
+        review = service.review_service.review(self.project.novel_id)
+        layout = BookEditionLayout(widow_orphan_control=True)
+        request = BookEditionCreateRequest(
+            snapshot_token=review.snapshot_token,
+            expected_project_revision=review.project_revision,
+            layout=layout,
+        )
+        edition, deduplicated = service.create(
+            self.project.novel_id,
+            request,
+        )
+        self.assertFalse(deduplicated)
+        self.assertEqual(edition._payload_digest_version, 6)
+        expected_layout = book_edition_layout_v6_payload(layout)
+        with sqlite_connection(self.novel_db) as conn:
+            stored_review = json.loads(
+                conn.execute(
+                    "SELECT review_json FROM book_editions WHERE edition_id = ?",
+                    (edition.edition_id,),
+                ).fetchone()[0]
+            )
+        self.assertEqual(stored_review["_edition_layout_v4"], expected_layout)
+        self.assertNotIn("chapter_start_on_right_page", expected_layout)
+        self.assertIn("_edition_payload_digest_v6", stored_review)
+        self.assertNotIn("_edition_layout_v3", stored_review)
+        self.assertNotIn("_edition_payload_digest_v5", stored_review)
+
+        same, deduplicated = service.create(self.project.novel_id, request)
+        self.assertTrue(deduplicated)
+        self.assertEqual(same.edition_id, edition.edition_id)
+        exporter = NovelExportService(
+            novel_service=self.novel_service,
+            manuscript_service=self.service,
+        )
+        zip_bundle = exporter.export_edition(
+            self.project.novel_id,
+            edition.edition_id,
+        )
+        with zipfile.ZipFile(io.BytesIO(zip_bundle.content)) as archive:
+            book = json.loads(archive.read("book.json"))
+            manifest = json.loads(archive.read("manifest.json"))
+            self.assertEqual(book["layout"], expected_layout)
+            self.assertEqual(
+                manifest["edition"]["formatting"],
+                expected_layout,
+            )
+
+        docx = exporter.export_edition_format(
+            self.project.novel_id,
+            edition.edition_id,
+            "docx",
+        )
+        self.assertEqual(
+            docx.content,
+            exporter.export_edition_format(
+                self.project.novel_id,
+                edition.edition_id,
+                "docx",
+            ).content,
+        )
+        with zipfile.ZipFile(io.BytesIO(docx.content)) as archive:
+            document = archive.read("word/document.xml")
+            ElementTree.fromstring(document)
+            self.assertEqual(document.count(b"<w:widowControl/>"), 2)
+            self.assertEqual(document.count(b"<w:keepNext/>"), 2)
+
+        epub = exporter.export_edition_format(
+            self.project.novel_id,
+            edition.edition_id,
+            "epub",
+        )
+        with zipfile.ZipFile(io.BytesIO(epub.content)) as archive:
+            stylesheet = archive.read("OEBPS/styles/edition.css").decode()
+            chapter = archive.read("OEBPS/chapter-000001.xhtml").decode()
+            self.assertIn(
+                ".chapter p { widows: 2; orphans: 2; }",
+                stylesheet,
+            )
+            self.assertIn(
+                ".chapter h1 { break-after: avoid; page-break-after: avoid; }",
+                stylesheet,
+            )
+            self.assertIn('<body class="chapter">', chapter)
+
+        with sqlite_connection(self.novel_db) as conn:
+            stored_review["_edition_layout_v4"]["widow_orphan_control"] = False
+            conn.execute(
+                "UPDATE book_editions SET review_json = ? WHERE edition_id = ?",
+                (
+                    json.dumps(stored_review, ensure_ascii=False),
+                    edition.edition_id,
+                ),
+            )
+            conn.commit()
+        with self.assertRaisesRegex(
+            NovelExportIntegrityError,
+            "payload digest mismatch",
+        ):
+            exporter.export_edition(self.project.novel_id, edition.edition_id)
+
+    def test_chapter_right_page_is_v7_frozen_and_rendered(self) -> None:
+        self._accept(self.chapter_one, "第一章正文")
+        self._accept(self.chapter_two, "第二章正文")
+        service = self._service()
+        review = service.review_service.review(self.project.novel_id)
+        layout = BookEditionLayout(
+            chapter_page_break=True,
+            running_header="book_title",
+            running_footer="book_title",
+            page_numbers=True,
+            suppress_first_page_running_matter=True,
+            page_number_start=7,
+            widow_orphan_control=True,
+            chapter_start_on_right_page=True,
+        )
+        request = BookEditionCreateRequest(
+            snapshot_token=review.snapshot_token,
+            expected_project_revision=review.project_revision,
+            layout=layout,
+        )
+        edition, deduplicated = service.create(
+            self.project.novel_id,
+            request,
+        )
+        self.assertFalse(deduplicated)
+        self.assertEqual(edition._payload_digest_version, 7)
+        expected_layout = book_edition_layout_v7_payload(layout)
+        self.assertNotIn("mirrored_running_headers", expected_layout)
+        with sqlite_connection(self.novel_db) as conn:
+            stored_review = json.loads(
+                conn.execute(
+                    "SELECT review_json FROM book_editions WHERE edition_id = ?",
+                    (edition.edition_id,),
+                ).fetchone()[0]
+            )
+        self.assertEqual(stored_review["_edition_layout_v5"], expected_layout)
+        self.assertIn("_edition_payload_digest_v7", stored_review)
+        self.assertNotIn("_edition_layout_v4", stored_review)
+        self.assertNotIn("_edition_payload_digest_v6", stored_review)
+
+        same, deduplicated = service.create(self.project.novel_id, request)
+        self.assertTrue(deduplicated)
+        self.assertEqual(same.edition_id, edition.edition_id)
+        exporter = NovelExportService(
+            novel_service=self.novel_service,
+            manuscript_service=self.service,
+        )
+        zip_bundle = exporter.export_edition(
+            self.project.novel_id,
+            edition.edition_id,
+        )
+        with zipfile.ZipFile(io.BytesIO(zip_bundle.content)) as archive:
+            book = json.loads(archive.read("book.json"))
+            manifest = json.loads(archive.read("manifest.json"))
+            self.assertEqual(book["layout"], expected_layout)
+            self.assertEqual(
+                manifest["edition"]["formatting"],
+                expected_layout,
+            )
+
+        docx = exporter.export_edition_format(
+            self.project.novel_id,
+            edition.edition_id,
+            "docx",
+        )
+        self.assertEqual(
+            docx.content,
+            exporter.export_edition_format(
+                self.project.novel_id,
+                edition.edition_id,
+                "docx",
+            ).content,
+        )
+        with zipfile.ZipFile(io.BytesIO(docx.content)) as archive:
+            document = archive.read("word/document.xml")
+            core_manifest = json.loads(
+                archive.read("docProps/edition-manifest.json")
+            )
+            ElementTree.fromstring(document)
+            self.assertEqual(document.count(b"<w:sectPr>"), 3)
+            self.assertEqual(
+                document.count(b'<w:type w:val="oddPage"/>'),
+                2,
+            )
+            self.assertEqual(
+                document.count(b'r:id="rIdHeader"'),
+                3,
+            )
+            self.assertEqual(
+                document.count(b'r:id="rIdFooter"'),
+                3,
+            )
+            self.assertEqual(
+                document.count(b'<w:pgNumType w:start="7"/>'),
+                1,
+            )
+            self.assertEqual(document.count(b"<w:titlePg/>"), 1)
+            self.assertEqual(document.count(b'<w:br w:type="page"/>'), 0)
+            self.assertEqual(document.count(b"<w:widowControl/>"), 2)
+            self.assertEqual(document.count(b"<w:keepNext/>"), 2)
+            self.assertEqual(core_manifest["formatting"], expected_layout)
+
+        epub = exporter.export_edition_format(
+            self.project.novel_id,
+            edition.edition_id,
+            "epub",
+        )
+        self.assertEqual(
+            epub.content,
+            exporter.export_edition_format(
+                self.project.novel_id,
+                edition.edition_id,
+                "epub",
+            ).content,
+        )
+        with zipfile.ZipFile(io.BytesIO(epub.content)) as archive:
+            stylesheet = archive.read("OEBPS/styles/edition.css").decode()
+            chapter = archive.read("OEBPS/chapter-000001.xhtml").decode()
+            core_manifest = json.loads(
+                archive.read("OEBPS/edition-manifest.json")
+            )
+            self.assertIn(
+                "break-before: right; page-break-before: right;",
+                stylesheet,
+            )
+            self.assertIn('<body class="chapter">', chapter)
+            self.assertEqual(core_manifest["formatting"], expected_layout)
+
+        with sqlite_connection(self.novel_db) as conn:
+            stored_review["_edition_layout_v5"][
+                "chapter_start_on_right_page"
+            ] = False
+            conn.execute(
+                "UPDATE book_editions SET review_json = ? WHERE edition_id = ?",
+                (
+                    json.dumps(stored_review, ensure_ascii=False),
+                    edition.edition_id,
+                ),
+            )
+            conn.commit()
+        with self.assertRaisesRegex(
+            NovelExportIntegrityError,
+            "payload digest mismatch",
+        ):
+            exporter.export_edition(self.project.novel_id, edition.edition_id)
+
+    def test_mirrored_running_headers_are_v8_frozen_and_rendered(self) -> None:
+        with self.assertRaisesRegex(
+            ValueError,
+            "mirrored_running_headers requires chapter_start_on_right_page",
+        ):
+            BookEditionLayout(mirrored_running_headers=True)
+
+        self._accept(self.chapter_one, "第一章正文")
+        self._accept(self.chapter_two, "第二章正文")
+        service = self._service()
+        review = service.review_service.review(self.project.novel_id)
+        layout = BookEditionLayout(
+            chapter_page_break=True,
+            running_footer="book_title",
+            page_numbers=True,
+            suppress_first_page_running_matter=True,
+            page_number_start=9,
+            widow_orphan_control=True,
+            chapter_start_on_right_page=True,
+            mirrored_running_headers=True,
+        )
+        request = BookEditionCreateRequest(
+            snapshot_token=review.snapshot_token,
+            expected_project_revision=review.project_revision,
+            layout=layout,
+        )
+        edition, deduplicated = service.create(
+            self.project.novel_id,
+            request,
+        )
+        self.assertFalse(deduplicated)
+        self.assertEqual(edition._payload_digest_version, 8)
+        expected_layout = book_edition_layout_v8_payload(layout)
+        self.assertNotIn("binding_gutter_mm", expected_layout)
+        with sqlite_connection(self.novel_db) as conn:
+            stored_review = json.loads(
+                conn.execute(
+                    "SELECT review_json FROM book_editions WHERE edition_id = ?",
+                    (edition.edition_id,),
+                ).fetchone()[0]
+            )
+        self.assertEqual(stored_review["_edition_layout_v6"], expected_layout)
+        self.assertIn("_edition_payload_digest_v8", stored_review)
+        self.assertNotIn("_edition_layout_v5", stored_review)
+        self.assertNotIn("_edition_payload_digest_v7", stored_review)
+
+        same, deduplicated = service.create(self.project.novel_id, request)
+        self.assertTrue(deduplicated)
+        self.assertEqual(same.edition_id, edition.edition_id)
+        exporter = NovelExportService(
+            novel_service=self.novel_service,
+            manuscript_service=self.service,
+        )
+        zip_bundle = exporter.export_edition(
+            self.project.novel_id,
+            edition.edition_id,
+        )
+        with zipfile.ZipFile(io.BytesIO(zip_bundle.content)) as archive:
+            book = json.loads(archive.read("book.json"))
+            manifest = json.loads(archive.read("manifest.json"))
+            self.assertEqual(book["layout"], expected_layout)
+            self.assertEqual(
+                manifest["edition"]["formatting"],
+                expected_layout,
+            )
+
+        docx = exporter.export_edition_format(
+            self.project.novel_id,
+            edition.edition_id,
+            "docx",
+        )
+        self.assertEqual(
+            docx.content,
+            exporter.export_edition_format(
+                self.project.novel_id,
+                edition.edition_id,
+                "docx",
+            ).content,
+        )
+        with zipfile.ZipFile(io.BytesIO(docx.content)) as archive:
+            document = archive.read("word/document.xml")
+            relationships = archive.read(
+                "word/_rels/document.xml.rels"
+            )
+            content_types = archive.read("[Content_Types].xml")
+            settings = archive.read("word/settings.xml")
+            book_header = archive.read("word/header1.xml")
+            first_header = archive.read("word/header-chapter-000001.xml")
+            second_header = archive.read("word/header-chapter-000002.xml")
+            core_manifest = json.loads(
+                archive.read("docProps/edition-manifest.json")
+            )
+            for xml_payload in (
+                document,
+                relationships,
+                content_types,
+                settings,
+                book_header,
+                first_header,
+                second_header,
+            ):
+                ElementTree.fromstring(xml_payload)
+            self.assertEqual(document.count(b"<w:sectPr>"), 3)
+            self.assertEqual(
+                document.count(b'<w:type w:val="oddPage"/>'),
+                2,
+            )
+            self.assertEqual(
+                document.count(b'<w:headerReference w:type="default"'),
+                3,
+            )
+            self.assertEqual(
+                document.count(b'<w:headerReference w:type="even"'),
+                3,
+            )
+            self.assertEqual(document.count(b'r:id="rIdHeader"'), 4)
+            self.assertEqual(
+                document.count(b'<w:footerReference w:type="default"'),
+                3,
+            )
+            self.assertEqual(
+                document.count(b'<w:footerReference w:type="even"'),
+                3,
+            )
+            self.assertEqual(
+                relationships.count(b"2006/relationships/header\""),
+                3,
+            )
+            self.assertIn(b"2006/relationships/settings\"", relationships)
+            self.assertEqual(
+                content_types.count(b"wordprocessingml.header+xml"),
+                3,
+            )
+            self.assertIn(b"wordprocessingml.settings+xml", content_types)
+            self.assertIn(b"<w:evenAndOddHeaders/>", settings)
+            self.assertNotIn(b"<w:mirrorMargins/>", settings)
+            self.assertIn(edition.title.encode(), book_header)
+            self.assertIn(b'<w:jc w:val="left"/>', book_header)
+            self.assertIn("第 1 章".encode(), first_header)
+            self.assertIn(edition.chapters[0].title.encode(), first_header)
+            self.assertIn("第 2 章".encode(), second_header)
+            self.assertIn(edition.chapters[1].title.encode(), second_header)
+            self.assertIn(b'<w:jc w:val="right"/>', first_header)
+            self.assertEqual(core_manifest["formatting"], expected_layout)
+
+        epub = exporter.export_edition_format(
+            self.project.novel_id,
+            edition.edition_id,
+            "epub",
+        )
+        self.assertEqual(
+            epub.content,
+            exporter.export_edition_format(
+                self.project.novel_id,
+                edition.edition_id,
+                "epub",
+            ).content,
+        )
+        with zipfile.ZipFile(io.BytesIO(epub.content)) as archive:
+            stylesheet = archive.read("OEBPS/styles/edition.css").decode()
+            core_manifest = json.loads(
+                archive.read("OEBPS/edition-manifest.json")
+            )
+            self.assertNotIn("@top-left", stylesheet)
+            self.assertNotIn("@top-right", stylesheet)
+            self.assertNotIn("string-set", stylesheet)
+            self.assertIn(
+                "break-before: right; page-break-before: right;",
+                stylesheet,
+            )
+            self.assertEqual(core_manifest["formatting"], expected_layout)
+
+        with sqlite_connection(self.novel_db) as conn:
+            stored_review["_edition_layout_v6"][
+                "mirrored_running_headers"
+            ] = False
+            conn.execute(
+                "UPDATE book_editions SET review_json = ? WHERE edition_id = ?",
+                (
+                    json.dumps(stored_review, ensure_ascii=False),
+                    edition.edition_id,
+                ),
+            )
+            conn.commit()
+        with self.assertRaisesRegex(
+            NovelExportIntegrityError,
+            "payload digest mismatch",
+        ):
+            exporter.export_edition(self.project.novel_id, edition.edition_id)
+
+    def test_binding_gutter_is_v9_frozen_and_rendered(self) -> None:
+        standalone_layout = BookEditionLayout(binding_gutter_mm=8)
+        self.assertFalse(standalone_layout.chapter_start_on_right_page)
+        self.assertFalse(standalone_layout.mirrored_running_headers)
+
+        self._accept(self.chapter_one, "第一章正文")
+        self._accept(self.chapter_two, "第二章正文")
+        service = self._service()
+        review = service.review_service.review(self.project.novel_id)
+        layout = BookEditionLayout(
+            margin_mm=18,
+            chapter_page_break=True,
+            chapter_start_on_right_page=True,
+            mirrored_running_headers=True,
+            binding_gutter_mm=8,
+        )
+        request = BookEditionCreateRequest(
+            snapshot_token=review.snapshot_token,
+            expected_project_revision=review.project_revision,
+            layout=layout,
+        )
+        edition, deduplicated = service.create(
+            self.project.novel_id,
+            request,
+        )
+        self.assertFalse(deduplicated)
+        self.assertEqual(edition._payload_digest_version, 9)
+        expected_layout = book_edition_layout_v9_payload(layout)
+        self.assertEqual(expected_layout["binding_gutter_mm"], 8)
+        self.assertNotIn("outside_page_numbers", expected_layout)
+        with sqlite_connection(self.novel_db) as conn:
+            stored_review = json.loads(
+                conn.execute(
+                    "SELECT review_json FROM book_editions WHERE edition_id = ?",
+                    (edition.edition_id,),
+                ).fetchone()[0]
+            )
+        self.assertEqual(stored_review["_edition_layout_v7"], expected_layout)
+        self.assertIn("_edition_payload_digest_v9", stored_review)
+        self.assertNotIn("_edition_layout_v6", stored_review)
+        self.assertNotIn("_edition_payload_digest_v8", stored_review)
+
+        same, deduplicated = service.create(self.project.novel_id, request)
+        self.assertTrue(deduplicated)
+        self.assertEqual(same.edition_id, edition.edition_id)
+        exporter = NovelExportService(
+            novel_service=self.novel_service,
+            manuscript_service=self.service,
+        )
+        zip_bundle = exporter.export_edition(
+            self.project.novel_id,
+            edition.edition_id,
+        )
+        with zipfile.ZipFile(io.BytesIO(zip_bundle.content)) as archive:
+            book = json.loads(archive.read("book.json"))
+            manifest = json.loads(archive.read("manifest.json"))
+            self.assertEqual(book["layout"], expected_layout)
+            self.assertEqual(
+                manifest["edition"]["formatting"],
+                expected_layout,
+            )
+
+        docx = exporter.export_edition_format(
+            self.project.novel_id,
+            edition.edition_id,
+            "docx",
+        )
+        self.assertEqual(
+            docx.content,
+            exporter.export_edition_format(
+                self.project.novel_id,
+                edition.edition_id,
+                "docx",
+            ).content,
+        )
+        with zipfile.ZipFile(io.BytesIO(docx.content)) as archive:
+            document = archive.read("word/document.xml")
+            relationships = archive.read(
+                "word/_rels/document.xml.rels"
+            )
+            content_types = archive.read("[Content_Types].xml")
+            settings = archive.read("word/settings.xml")
+            core_manifest = json.loads(
+                archive.read("docProps/edition-manifest.json")
+            )
+            for xml_payload in (
+                document,
+                relationships,
+                content_types,
+                settings,
+            ):
+                ElementTree.fromstring(xml_payload)
+            self.assertEqual(document.count(b'<w:pgMar '), 3)
+            self.assertEqual(document.count(b'w:gutter="454"'), 3)
+            self.assertEqual(settings.count(b"<w:mirrorMargins/>"), 1)
+            self.assertEqual(settings.count(b"<w:evenAndOddHeaders/>"), 1)
+            self.assertIn(b"2006/relationships/settings\"", relationships)
+            self.assertIn(b"wordprocessingml.settings+xml", content_types)
+            self.assertEqual(core_manifest["formatting"], expected_layout)
+
+        epub = exporter.export_edition_format(
+            self.project.novel_id,
+            edition.edition_id,
+            "epub",
+        )
+        self.assertEqual(
+            epub.content,
+            exporter.export_edition_format(
+                self.project.novel_id,
+                edition.edition_id,
+                "epub",
+            ).content,
+        )
+        with zipfile.ZipFile(io.BytesIO(epub.content)) as archive:
+            stylesheet = archive.read("OEBPS/styles/edition.css").decode()
+            core_manifest = json.loads(
+                archive.read("OEBPS/edition-manifest.json")
+            )
+            self.assertIn(
+                "@page:left { margin-left: 18mm; margin-right: 26mm; }",
+                stylesheet,
+            )
+            self.assertIn(
+                "@page:right { margin-left: 26mm; margin-right: 18mm; }",
+                stylesheet,
+            )
+            self.assertNotIn("@top-left", stylesheet)
+            self.assertNotIn("@top-right", stylesheet)
+            self.assertNotIn("string-set", stylesheet)
+            self.assertEqual(core_manifest["formatting"], expected_layout)
+
+        with sqlite_connection(self.novel_db) as conn:
+            stored_review["_edition_layout_v7"]["binding_gutter_mm"] = 7
+            conn.execute(
+                "UPDATE book_editions SET review_json = ? WHERE edition_id = ?",
+                (
+                    json.dumps(stored_review, ensure_ascii=False),
+                    edition.edition_id,
+                ),
+            )
+            conn.commit()
+        with self.assertRaisesRegex(
+            NovelExportIntegrityError,
+            "payload digest mismatch",
+        ):
+            exporter.export_edition(self.project.novel_id, edition.edition_id)
+
+    def test_outside_page_numbers_are_v10_frozen_and_rendered(self) -> None:
+        with self.assertRaisesRegex(
+            ValueError,
+            "outside_page_numbers requires page_numbers",
+        ):
+            BookEditionLayout(outside_page_numbers=True)
+
+        self._accept(self.chapter_one, "第一章正文")
+        self._accept(self.chapter_two, "第二章正文")
+        service = self._service()
+        review = service.review_service.review(self.project.novel_id)
+        layout = BookEditionLayout(
+            margin_mm=17,
+            running_footer="book_title",
+            page_numbers=True,
+            page_number_start=5,
+            suppress_first_page_running_matter=True,
+            binding_gutter_mm=5,
+            outside_page_numbers=True,
+        )
+        request = BookEditionCreateRequest(
+            snapshot_token=review.snapshot_token,
+            expected_project_revision=review.project_revision,
+            layout=layout,
+        )
+        edition, deduplicated = service.create(
+            self.project.novel_id,
+            request,
+        )
+        self.assertFalse(deduplicated)
+        self.assertEqual(edition._payload_digest_version, 10)
+        expected_layout = book_edition_layout_v10_payload(layout)
+        self.assertTrue(expected_layout["outside_page_numbers"])
+        self.assertNotIn("suppress_chapter_opening_headers", expected_layout)
+        with sqlite_connection(self.novel_db) as conn:
+            stored_review = json.loads(
+                conn.execute(
+                    "SELECT review_json FROM book_editions WHERE edition_id = ?",
+                    (edition.edition_id,),
+                ).fetchone()[0]
+            )
+        self.assertEqual(stored_review["_edition_layout_v8"], expected_layout)
+        self.assertIn("_edition_payload_digest_v10", stored_review)
+        self.assertNotIn("_edition_layout_v7", stored_review)
+        self.assertNotIn("_edition_payload_digest_v9", stored_review)
+
+        same, deduplicated = service.create(self.project.novel_id, request)
+        self.assertTrue(deduplicated)
+        self.assertEqual(same.edition_id, edition.edition_id)
+        exporter = NovelExportService(
+            novel_service=self.novel_service,
+            manuscript_service=self.service,
+        )
+        zip_bundle = exporter.export_edition(
+            self.project.novel_id,
+            edition.edition_id,
+        )
+        with zipfile.ZipFile(io.BytesIO(zip_bundle.content)) as archive:
+            book = json.loads(archive.read("book.json"))
+            manifest = json.loads(archive.read("manifest.json"))
+            self.assertEqual(book["layout"], expected_layout)
+            self.assertEqual(
+                manifest["edition"]["formatting"],
+                expected_layout,
+            )
+
+        docx = exporter.export_edition_format(
+            self.project.novel_id,
+            edition.edition_id,
+            "docx",
+        )
+        self.assertEqual(
+            docx.content,
+            exporter.export_edition_format(
+                self.project.novel_id,
+                edition.edition_id,
+                "docx",
+            ).content,
+        )
+        with zipfile.ZipFile(io.BytesIO(docx.content)) as archive:
+            document = archive.read("word/document.xml")
+            relationships = archive.read(
+                "word/_rels/document.xml.rels"
+            )
+            content_types = archive.read("[Content_Types].xml")
+            settings = archive.read("word/settings.xml")
+            odd_footer = archive.read("word/footer1.xml")
+            even_footer = archive.read("word/footer-even.xml")
+            core_manifest = json.loads(
+                archive.read("docProps/edition-manifest.json")
+            )
+            for xml_payload in (
+                document,
+                relationships,
+                content_types,
+                settings,
+                odd_footer,
+                even_footer,
+            ):
+                ElementTree.fromstring(xml_payload)
+            self.assertEqual(
+                document.count(b'<w:footerReference w:type="default"'),
+                1,
+            )
+            self.assertEqual(
+                document.count(b'<w:footerReference w:type="even"'),
+                1,
+            )
+            self.assertIn(b'r:id="rIdFooterEven"', document)
+            self.assertEqual(
+                relationships.count(b"2006/relationships/footer\""),
+                2,
+            )
+            self.assertEqual(
+                content_types.count(b"wordprocessingml.footer+xml"),
+                2,
+            )
+            self.assertEqual(settings.count(b"<w:evenAndOddHeaders/>"), 1)
+            self.assertEqual(settings.count(b"<w:mirrorMargins/>"), 1)
+            self.assertIn(edition.title.encode(), odd_footer)
+            self.assertIn(edition.title.encode(), even_footer)
+            self.assertIn(b'<w:jc w:val="right"/>', odd_footer)
+            self.assertIn(b'<w:jc w:val="left"/>', even_footer)
+            self.assertIn(b'<w:jc w:val="center"/>', odd_footer)
+            self.assertIn(b'<w:fldSimple w:instr=" PAGE ">', odd_footer)
+            self.assertEqual(core_manifest["formatting"], expected_layout)
+
+        epub = exporter.export_edition_format(
+            self.project.novel_id,
+            edition.edition_id,
+            "epub",
+        )
+        self.assertEqual(
+            epub.content,
+            exporter.export_edition_format(
+                self.project.novel_id,
+                edition.edition_id,
+                "epub",
+            ).content,
+        )
+        with zipfile.ZipFile(io.BytesIO(epub.content)) as archive:
+            stylesheet = archive.read("OEBPS/styles/edition.css").decode()
+            core_manifest = json.loads(
+                archive.read("OEBPS/edition-manifest.json")
+            )
+            self.assertNotIn("counter-reset", stylesheet)
+            self.assertIn(
+                "@page:left { margin-left: 17mm; margin-right: 22mm; }",
+                stylesheet,
+            )
+            self.assertIn(
+                "@page:right { margin-left: 22mm; margin-right: 17mm; }",
+                stylesheet,
+            )
+            self.assertNotIn("@bottom-left", stylesheet)
+            self.assertNotIn("@bottom-right", stylesheet)
+            self.assertNotIn("counter(page)", stylesheet)
+            self.assertNotIn(
+                f'{exporter._css_string(edition.title)} " · " counter(page)',
+                stylesheet,
+            )
+            self.assertEqual(core_manifest["formatting"], expected_layout)
+
+        with sqlite_connection(self.novel_db) as conn:
+            stored_review["_edition_layout_v8"]["outside_page_numbers"] = False
+            conn.execute(
+                "UPDATE book_editions SET review_json = ? WHERE edition_id = ?",
+                (
+                    json.dumps(stored_review, ensure_ascii=False),
+                    edition.edition_id,
+                ),
+            )
+            conn.commit()
+        with self.assertRaisesRegex(
+            NovelExportIntegrityError,
+            "payload digest mismatch",
+        ):
+            exporter.export_edition(self.project.novel_id, edition.edition_id)
+
+    def test_chapter_opening_headers_are_v11_frozen_and_rendered(self) -> None:
+        with self.assertRaisesRegex(
+            ValueError,
+            "suppress_chapter_opening_headers requires "
+            "chapter_start_on_right_page",
+        ):
+            BookEditionLayout(suppress_chapter_opening_headers=True)
+        with self.assertRaisesRegex(
+            ValueError,
+            "suppress_chapter_opening_headers requires a running header",
+        ):
+            BookEditionLayout(
+                chapter_start_on_right_page=True,
+                suppress_chapter_opening_headers=True,
+            )
+
+        self._accept(self.chapter_one, "第一章正文")
+        self._accept(self.chapter_two, "第二章正文")
+        service = self._service()
+        review = service.review_service.review(self.project.novel_id)
+        layout = BookEditionLayout(
+            margin_mm=16,
+            running_header="book_title",
+            running_footer="book_title",
+            page_numbers=True,
+            chapter_start_on_right_page=True,
+            mirrored_running_headers=True,
+            binding_gutter_mm=4,
+            outside_page_numbers=True,
+            suppress_chapter_opening_headers=True,
+        )
+        request = BookEditionCreateRequest(
+            snapshot_token=review.snapshot_token,
+            expected_project_revision=review.project_revision,
+            layout=layout,
+        )
+        edition, deduplicated = service.create(
+            self.project.novel_id,
+            request,
+        )
+        self.assertFalse(deduplicated)
+        self.assertEqual(edition._payload_digest_version, 11)
+        expected_layout = book_edition_layout_v11_payload(layout)
+        self.assertTrue(expected_layout["suppress_chapter_opening_headers"])
+        self.assertEqual(len(expected_layout), 20)
+        with sqlite_connection(self.novel_db) as conn:
+            stored_review = json.loads(
+                conn.execute(
+                    "SELECT review_json FROM book_editions WHERE edition_id = ?",
+                    (edition.edition_id,),
+                ).fetchone()[0]
+            )
+        self.assertEqual(stored_review["_edition_layout_v9"], expected_layout)
+        self.assertIn("_edition_payload_digest_v11", stored_review)
+        self.assertNotIn("_edition_layout_v8", stored_review)
+        self.assertNotIn("_edition_payload_digest_v10", stored_review)
+
+        same, deduplicated = service.create(self.project.novel_id, request)
+        self.assertTrue(deduplicated)
+        self.assertEqual(same.edition_id, edition.edition_id)
+        exporter = NovelExportService(
+            novel_service=self.novel_service,
+            manuscript_service=self.service,
+        )
+        zip_bundle = exporter.export_edition(
+            self.project.novel_id,
+            edition.edition_id,
+        )
+        with zipfile.ZipFile(io.BytesIO(zip_bundle.content)) as archive:
+            book = json.loads(archive.read("book.json"))
+            manifest = json.loads(archive.read("manifest.json"))
+            self.assertEqual(book["layout"], expected_layout)
+            self.assertEqual(
+                manifest["edition"]["formatting"],
+                expected_layout,
+            )
+
+        docx = exporter.export_edition_format(
+            self.project.novel_id,
+            edition.edition_id,
+            "docx",
+        )
+        self.assertEqual(
+            docx.content,
+            exporter.export_edition_format(
+                self.project.novel_id,
+                edition.edition_id,
+                "docx",
+            ).content,
+        )
+        with zipfile.ZipFile(io.BytesIO(docx.content)) as archive:
+            document = archive.read("word/document.xml")
+            relationships = archive.read(
+                "word/_rels/document.xml.rels"
+            )
+            content_types = archive.read("[Content_Types].xml")
+            settings = archive.read("word/settings.xml")
+            blank_first_header = archive.read(
+                "word/header-chapter-first.xml"
+            )
+            odd_footer = archive.read("word/footer1.xml")
+            even_footer = archive.read("word/footer-even.xml")
+            core_manifest = json.loads(
+                archive.read("docProps/edition-manifest.json")
+            )
+            for xml_payload in (
+                document,
+                relationships,
+                content_types,
+                settings,
+                blank_first_header,
+                odd_footer,
+                even_footer,
+            ):
+                ElementTree.fromstring(xml_payload)
+            self.assertEqual(document.count(b"<w:titlePg/>"), 2)
+            self.assertEqual(
+                document.count(b'<w:headerReference w:type="first"'),
+                2,
+            )
+            self.assertEqual(
+                document.count(b'<w:footerReference w:type="first"'),
+                2,
+            )
+            self.assertEqual(
+                document.count(b'r:id="rIdHeaderChapterFirst"'),
+                2,
+            )
+            self.assertEqual(
+                document.count(
+                    b'<w:footerReference w:type="first" r:id="rIdFooter"/>'
+                ),
+                2,
+            )
+            self.assertEqual(
+                relationships.count(b'2006/relationships/header"'),
+                4,
+            )
+            self.assertIn(b'Target="header-chapter-first.xml"', relationships)
+            self.assertEqual(
+                content_types.count(b"wordprocessingml.header+xml"),
+                4,
+            )
+            self.assertNotIn(edition.title.encode(), blank_first_header)
+            self.assertIn(edition.title.encode(), odd_footer)
+            self.assertIn(b'<w:fldSimple w:instr=" PAGE ">', odd_footer)
+            self.assertIn(b'<w:fldSimple w:instr=" PAGE ">', even_footer)
+            self.assertEqual(settings.count(b"<w:evenAndOddHeaders/>"), 1)
+            self.assertEqual(settings.count(b"<w:mirrorMargins/>"), 1)
+            self.assertEqual(core_manifest["formatting"], expected_layout)
+
+        epub = exporter.export_edition_format(
+            self.project.novel_id,
+            edition.edition_id,
+            "epub",
+        )
+        self.assertEqual(
+            epub.content,
+            exporter.export_edition_format(
+                self.project.novel_id,
+                edition.edition_id,
+                "epub",
+            ).content,
+        )
+        with zipfile.ZipFile(io.BytesIO(epub.content)) as archive:
+            stylesheet = archive.read("OEBPS/styles/edition.css").decode()
+            core_manifest = json.loads(
+                archive.read("OEBPS/edition-manifest.json")
+            )
+            self.assertIn(
+                ".chapter { break-before: right; "
+                "page-break-before: right; }",
+                stylesheet,
+            )
+            self.assertNotIn("chapter-opening", stylesheet)
+            self.assertNotIn("@top-", stylesheet)
+            self.assertNotIn("@bottom-", stylesheet)
+            self.assertNotIn("counter(page)", stylesheet)
+            for chapter_number in (1, 2):
+                chapter = archive.read(
+                    f"OEBPS/chapter-{chapter_number:06d}.xhtml"
+                )
+                ElementTree.fromstring(chapter)
+                self.assertIn(b'<body class="chapter">', chapter)
+            self.assertEqual(core_manifest["formatting"], expected_layout)
+
+        with sqlite_connection(self.novel_db) as conn:
+            stored_review["_edition_layout_v9"][
+                "suppress_chapter_opening_headers"
+            ] = False
+            conn.execute(
+                "UPDATE book_editions SET review_json = ? WHERE edition_id = ?",
+                (
+                    json.dumps(stored_review, ensure_ascii=False),
+                    edition.edition_id,
+                ),
+            )
+            conn.commit()
+        with self.assertRaisesRegex(
+            NovelExportIntegrityError,
+            "payload digest mismatch",
+        ):
+            exporter.export_edition(self.project.novel_id, edition.edition_id)
 
     def test_cover_is_frozen_private_and_exported_in_all_formats(self) -> None:
         self._accept(self.chapter_one, "第一章正文")
@@ -487,7 +1707,7 @@ class BookEditionTests(ManuscriptFixture, unittest.TestCase):
                 ),
             ),
         )
-        with sqlite3.connect(self.novel_db) as conn:
+        with sqlite_connection(self.novel_db) as conn:
             stored_review = json.loads(
                 conn.execute(
                     "SELECT review_json FROM book_editions WHERE edition_id = ?",
@@ -526,7 +1746,7 @@ class BookEditionTests(ManuscriptFixture, unittest.TestCase):
                             export_format,
                         )
 
-        with sqlite3.connect(self.novel_db) as conn:
+        with sqlite_connection(self.novel_db) as conn:
             stored_review["_edition_cover_asset_v1"]["data_base64"] = (
                 base64.b64encode(self.COVER_PNG).decode("ascii")
             )
@@ -653,7 +1873,7 @@ class BookEditionTests(ManuscriptFixture, unittest.TestCase):
                 expected_project_revision=review.project_revision,
             ),
         )
-        with sqlite3.connect(self.novel_db) as conn:
+        with sqlite_connection(self.novel_db) as conn:
             conn.execute(
                 "UPDATE book_editions SET chapters_json = ? WHERE edition_id = ?",
                 (
@@ -705,7 +1925,7 @@ class BookEditionTests(ManuscriptFixture, unittest.TestCase):
         # Existing Edition rows predate the hidden payload seal.  They must
         # remain exportable, while their frozen Book Review still detects a
         # removed chapter without requiring a schema migration.
-        with sqlite3.connect(self.novel_db) as conn:
+        with sqlite_connection(self.novel_db) as conn:
             stored_review = json.loads(
                 conn.execute(
                     "SELECT review_json FROM book_editions WHERE edition_id = ?",
@@ -730,7 +1950,7 @@ class BookEditionTests(ManuscriptFixture, unittest.TestCase):
             2,
         )
 
-        with sqlite3.connect(self.novel_db) as conn:
+        with sqlite_connection(self.novel_db) as conn:
             conn.execute(
                 "UPDATE book_editions SET chapters_json = ? WHERE edition_id = ?",
                 (
@@ -759,7 +1979,7 @@ class BookEditionTests(ManuscriptFixture, unittest.TestCase):
                             export_format,
                         )
 
-        with sqlite3.connect(self.novel_db) as conn:
+        with sqlite_connection(self.novel_db) as conn:
             conn.execute(
                 "UPDATE book_editions SET chapters_json = ? WHERE edition_id = ?",
                 ("{malformed", edition.edition_id),
@@ -1140,6 +2360,130 @@ class BookEditionTests(ManuscriptFixture, unittest.TestCase):
             self.assertIn(chapter.content, docx_text)
             self.assertIn(chapter.title, epub_text)
             self.assertIn(chapter.content, epub_text)
+
+    def test_reader_package_validation_fails_closed_on_tampering(self) -> None:
+        self._accept(self.chapter_one, "第一章正文")
+        self._accept(self.chapter_two, "第二章正文")
+        service = self._service()
+        review = service.review_service.review(self.project.novel_id)
+        edition, _ = service.create(
+            self.project.novel_id,
+            BookEditionCreateRequest(
+                snapshot_token=review.snapshot_token,
+                expected_project_revision=review.project_revision,
+            ),
+        )
+        exporter = NovelExportService(
+            novel_service=self.novel_service,
+            manuscript_service=self.service,
+        )
+        docx = exporter.export_edition_format(
+            self.project.novel_id,
+            edition.edition_id,
+            "docx",
+        )
+        epub = exporter.export_edition_format(
+            self.project.novel_id,
+            edition.edition_id,
+            "epub",
+        )
+
+        def repack(
+            content: bytes,
+            *,
+            omit: set[str] | None = None,
+            replacements: dict[str, bytes] | None = None,
+            compress_mimetype: bool = False,
+        ) -> bytes:
+            output = io.BytesIO()
+            with zipfile.ZipFile(io.BytesIO(content)) as source:
+                members = [
+                    (info, source.read(info.filename))
+                    for info in source.infolist()
+                    if info.filename not in (omit or set())
+                ]
+            with zipfile.ZipFile(output, "w") as target:
+                for original, payload in members:
+                    info = zipfile.ZipInfo(
+                        original.filename,
+                        date_time=original.date_time,
+                    )
+                    info.compress_type = (
+                        zipfile.ZIP_DEFLATED
+                        if compress_mimetype
+                        and original.filename == "mimetype"
+                        else original.compress_type
+                    )
+                    info.external_attr = original.external_attr
+                    target.writestr(
+                        info,
+                        (replacements or {}).get(
+                            original.filename,
+                            payload,
+                        ),
+                    )
+            return output.getvalue()
+
+        missing_styles = repack(
+            docx.content,
+            omit={"word/styles.xml"},
+        )
+        with patch.object(exporter, "_zip", return_value=missing_styles):
+            with self.assertRaisesRegex(
+                NovelExportIntegrityError,
+                "Book Edition DOCX package validation failed",
+            ):
+                exporter.export_edition_format(
+                    self.project.novel_id,
+                    edition.edition_id,
+                    "docx",
+                )
+
+        with zipfile.ZipFile(io.BytesIO(epub.content)) as archive:
+            original_opf = archive.read("OEBPS/package.opf")
+        broken_opf = original_opf.replace(
+            b'href="chapter-000001.xhtml"',
+            b'href="missing.xhtml"',
+            1,
+        )
+        self.assertNotEqual(broken_opf, original_opf)
+        missing_epub_resource = repack(
+            epub.content,
+            replacements={"OEBPS/package.opf": broken_opf},
+        )
+        with patch.object(
+            exporter,
+            "_zip_epub",
+            return_value=missing_epub_resource,
+        ):
+            with self.assertRaisesRegex(
+                NovelExportIntegrityError,
+                "Book Edition EPUB package validation failed",
+            ):
+                exporter.export_edition_format(
+                    self.project.novel_id,
+                    edition.edition_id,
+                    "epub",
+                )
+
+        compressed_mimetype = repack(
+            epub.content,
+            compress_mimetype=True,
+        )
+        with patch.object(
+            exporter,
+            "_zip_epub",
+            return_value=compressed_mimetype,
+        ):
+            with self.assertRaisesRegex(
+                NovelExportIntegrityError,
+                "Book Edition EPUB package validation failed",
+            ):
+                exporter.export_edition_format(
+                    self.project.novel_id,
+                    edition.edition_id,
+                    "epub",
+                )
 
 
 if __name__ == "__main__":

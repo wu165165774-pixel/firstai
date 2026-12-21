@@ -14,6 +14,7 @@ class SchemaAuthority:
     default_path: str
     required_columns: dict[str, frozenset[str]]
     required_indexes: frozenset[str]
+    required_triggers: frozenset[str] = frozenset()
 
     def resolve_path(self, data_root: Path | None = None) -> Path:
         if data_root is not None:
@@ -34,6 +35,13 @@ AUTHORITIES = (
         environment_variable="NOVELFORGE_NOVEL_DB_PATH",
         default_path="/app/data/novels.db",
         required_columns={
+            "book_brief_revisions": _columns(
+                "novel_id", "revision", "source_project_revision", "content_hash",
+                "snapshot_hash", "snapshot_json", "origin", "created_at"
+            ),
+            "book_brief_project_sources": _columns(
+                "novel_id", "project_revision", "brief_revision", "captured_at"
+            ),
             "novel_projects": _columns(
                 "novel_id", "user_id", "title", "genre", "premise",
                 "language", "target_word_count", "status",
@@ -198,6 +206,7 @@ AUTHORITIES = (
             ),
         },
         required_indexes=_columns(
+            "idx_book_brief_revisions_time", "idx_book_brief_sources_revision",
             "idx_chapter_plan_revisions_time", "idx_chapter_plans_arc",
             "idx_chapter_plans_order", "idx_entity_alias_resolution",
             "idx_book_editions_novel",
@@ -207,6 +216,7 @@ AUTHORITIES = (
             "idx_book_revision_assessment_actions",
             "idx_book_revision_action_authorizations",
             "idx_book_revision_action_coordinators",
+            "idx_book_revision_action_coordinators_worker",
             "idx_fact_projections_replacement",
             "idx_fact_projections_revision", "idx_fact_projections_status",
             "idx_manuscript_chapters_order", "idx_manuscript_revisions_run",
@@ -218,6 +228,12 @@ AUTHORITIES = (
             "idx_story_snapshot_current", "idx_story_state_delta_replay",
             "idx_story_state_plan_current",
             "idx_story_state_projection_status",
+        ),
+        required_triggers=_columns(
+            "trg_book_brief_revisions_immutable_update",
+            "trg_book_brief_revisions_immutable_delete",
+            "trg_book_brief_sources_immutable_update",
+            "trg_book_brief_sources_immutable_delete",
         ),
     ),
     SchemaAuthority(

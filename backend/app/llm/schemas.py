@@ -23,7 +23,7 @@ class ChatRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-    provider: str = "qwen_local"
+    provider: str = "deepseek"
 
 
     messages: list[ChatMessage] = Field(
@@ -48,6 +48,8 @@ class ChatRequest(BaseModel):
 
 
     reasoning_effort: ReasoningEffort = "none"
+
+    response_format: Literal["json_object"] | None = None
 
     stream: bool = False
 

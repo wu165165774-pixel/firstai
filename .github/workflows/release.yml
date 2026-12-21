@@ -22,7 +22,11 @@ jobs:
     timeout-minutes: 45
     env:
       COMPOSE_PROJECT_NAME: novel-ai
-      PYTHONPATH: backend
+      PYTHONPATH: backend:backend/tests
+      DEEPSEEK_ONLY: "true"
+      QWEN_CHAT_ENABLED: "false"
+      DEEPSEEK_API_KEY: offline-test-placeholder
+      NOVELFORGE_BLUEPRINT_DB_PATH: /tmp/novelforge-release-blueprints.db
       NOVELFORGE_NOVEL_DB_PATH: /tmp/novelforge-release-novels.db
       NOVELFORGE_WORKFLOW_DB_PATH: /tmp/novelforge-release-workflow-runs.db
       MEMORY_DB_PATH: /tmp/novelforge-release-memory.db
@@ -38,7 +42,9 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: backend/requirements.lock
+          cache-dependency-path: |
+            backend/requirements.lock
+            backend/requirements-test.lock
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
@@ -53,18 +59,18 @@ jobs:
           echo "RELEASE_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
       - name: Install dependencies
         run: |
-          python -m pip install --disable-pip-version-check -r backend/requirements.lock
+          python -m pip install --disable-pip-version-check -r backend/requirements.lock -r backend/requirements-test.lock
           python -m pip check
           npm ci --prefix frontend --no-audit --no-fund
       - name: Test and validate release identity
         run: |
-          python -m compileall -q backend/app backend/tests
-          python -m unittest discover -s backend/tests -v
+          python -m compileall -q backend/app backend/scripts backend/tests
+          python -m pytest -q -rs -p no:cacheprovider backend/tests
           npm test --prefix frontend
           npm run build --prefix frontend
           npm run verify:bundle --prefix frontend
-          python -m app.release_engineering.cli validate --repo-root . --expected-version "$RELEASE_VERSION" --tag "$RELEASE_TAG"
-          python -m app.release_engineering.cli go-no-go --repo-root . --expected-version "$RELEASE_VERSION"
+          python -m app.release_engineering.cli validate --repo-root . --expected-version "$RELEASE_VERSION" --tag "$RELEASE_TAG" --commit "$RELEASE_COMMIT"
+          python -m app.release_engineering.cli go-no-go --repo-root . --expected-version "$RELEASE_VERSION" --tag "$RELEASE_TAG" --commit "$RELEASE_COMMIT"
       - name: Build production images
         run: |
           printf '#!/usr/bin/env bash\nexec docker compose "$@"\n' | sudo tee /usr/local/bin/docker-compose >/dev/null

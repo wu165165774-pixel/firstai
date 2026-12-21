@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from json import JSONDecoder
+from typing import Any
 
 from pydantic import ValidationError
 
@@ -9,7 +10,16 @@ from .schemas import StoryBibleCandidate
 
 
 class StoryBibleOutputError(ValueError):
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        rejected_candidates: list[dict[str, Any]] | None = None,
+        allow_final_retry: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.rejected_candidates = list(rejected_candidates or [])
+        self.allow_final_retry = allow_final_retry
 
 
 def extract_json_object(content: str) -> dict:

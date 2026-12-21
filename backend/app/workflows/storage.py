@@ -14,6 +14,7 @@ from datetime import (
 from pathlib import Path
 from typing import Any
 
+from app.workflows.attempts import DEFAULT_CHAPTER_ATTEMPTS, lineage_attempts
 from app.workflows.schemas import (
     ChapterWorkflowRequest,
     ChapterWorkflowResult,
@@ -395,6 +396,60 @@ class WorkflowRunStorage:
             run_id
         )
 
+    def claim_state_reassessment(
+        self,
+        request: ChapterWorkflowRequest,
+        *,
+        parent_run_id: str,
+        root_run_id: str,
+        attempt: int,
+    ) -> tuple[dict[str, Any], bool]:
+        """Atomically reserve one bounded attempt in the existing run ledger."""
+        run_id = str(uuid.uuid5(
+            uuid.NAMESPACE_URL,
+            f"novelforge:state-reassessment:{root_run_id}:{attempt}",
+        ))
+        payload = request.model_dump(mode="json")
+        now = _utc_now()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT * FROM workflow_runs WHERE run_id = ?", (run_id,),
+            ).fetchone()
+            if existing is not None:
+                if (existing["parent_run_id"] != parent_run_id
+                    or json.loads(existing["request_json"]) != payload
+                    or existing["workflow_type"] != "state_reassessment"):
+                    raise ValueError("State reassessment attempt is already bound to different sources.")
+                created = False
+            else:
+                attempts = lineage_attempts(conn, {root_run_id})
+                # Reassessment retains its independent three-run ceiling even
+                # when the chapter has a larger generation allowance.
+                limit = request.metadata.get("max_chapter_attempts", DEFAULT_CHAPTER_ATTEMPTS)
+                if attempts.total >= DEFAULT_CHAPTER_ATTEMPTS:
+                    raise ValueError("State reassessment exhausted the cumulative three-run lineage budget.")
+                if attempts.charged >= limit:
+                    raise ValueError("State reassessment exhausted the chapter attempt budget.")
+                if attempts.active:
+                    raise ValueError("A workflow in this lineage is already active.")
+                conn.execute(
+                    """INSERT INTO workflow_runs (
+                        run_id, root_run_id, parent_run_id, user_id, novel_id,
+                        workflow_type, execution_status, request_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, 'state_reassessment', 'running', ?, ?, ?)""",
+                    (run_id, root_run_id, parent_run_id, request.user_id,
+                     request.novel_id, _json_dumps(payload), now, now),
+                )
+                self._insert_event(
+                    conn, run_id=run_id, sequence_no=0, event_type="state_reassessment_started",
+                    payload={"parent_run_id": parent_run_id, "root_run_id": root_run_id,
+                             "attempt": attempt, "source": payload["metadata"]["state_reassessment"]},
+                )
+                created = True
+            conn.commit()
+        return self.get_run(run_id), created
+
     @staticmethod
     def _insert_event(
         conn: sqlite3.Connection,
@@ -673,6 +728,34 @@ class WorkflowRunStorage:
                 )
 
                 version_index += 1
+
+            final_content = result.final_content
+            if final_content.strip():
+                final_hash = hashlib.sha256(
+                    final_content.encode("utf-8")
+                ).hexdigest()
+                final_version = conn.execute(
+                    """
+                    SELECT 1
+                    FROM workflow_chapter_versions
+                    WHERE run_id = ? AND content_hash = ?
+                    LIMIT 1
+                    """,
+                    (run_id, final_hash),
+                ).fetchone()
+                if final_version is None:
+                    # Segmented drafting records each scene separately; retain
+                    # the exact assembled chapter that downstream import validates.
+                    self._insert_version(
+                        conn,
+                        run_id=run_id,
+                        version_index=version_index,
+                        source_stage=(
+                            "rewrite" if result.revision_applied else "draft"
+                        ),
+                        round_index=result.revision_rounds,
+                        content=final_content,
+                    )
 
             self._insert_event(
                 conn,

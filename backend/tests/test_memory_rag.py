@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+from sqlite_test_utils import sqlite_connection
 import tempfile
 import unittest
 
@@ -27,7 +28,7 @@ def create_memory_database(
     避免自动化测试污染开发数据。
     """
 
-    with sqlite3.connect(db_path) as conn:
+    with sqlite_connection(db_path) as conn:
 
         conn.execute(
             """

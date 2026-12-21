@@ -10,5 +10,8 @@ class ProviderAlreadyRegisteredError(LLMError):
 class ProviderConfigurationError(LLMError):
     pass
 
+class TextModelPolicyError(ProviderConfigurationError):
+    pass
+
 class ProviderRequestError(LLMError):
     pass

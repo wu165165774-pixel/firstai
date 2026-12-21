@@ -112,11 +112,15 @@ class PluginCatalogTests(unittest.TestCase):
         self.assertFalse(item.loaded)
 
     def test_incompatible_plugins_are_never_activation_ready(self) -> None:
+        current = parse_semantic_version(APP_VERSION)
+        next_patch = (
+            f"{current.major}.{current.minor}.{current.patch + 1}"
+        )
         cases = (
             ("wrong-api", manifest("wrong.api", plugin_api=2), "plugin_api_incompatible"),
             (
                 "too-new",
-                manifest("too.new", minimum="1.0.1", maximum="2.0.0"),
+                manifest("too.new", minimum=next_patch, maximum="2.0.0"),
                 "core_version_too_old",
             ),
             (

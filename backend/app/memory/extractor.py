@@ -201,8 +201,8 @@ class MemoryExtractor:
         novel_id: str,
         query: str,
         answer: str = "",
-        provider: str = "qwen_local",
-        model: str = "qwen3:8b"
+        provider: str = "deepseek",
+        model: str | None = None
     ):
 
         query = (
@@ -264,6 +264,7 @@ class MemoryExtractor:
                 "user_id": user_id,
                 "novel_id": novel_id,
                 "task": "memory_extraction",
+                "llm_role": "fast",
                 "prompt_provenance": serialized_provenance,
             },
 

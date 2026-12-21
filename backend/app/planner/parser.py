@@ -14,7 +14,16 @@ from .schemas import (
 
 
 class PlannerOutputError(ValueError):
-    pass
+    def __init__(
+        self, message: str, *, rejected_candidates: list[dict] | None = None,
+        repair_fields: tuple[str, ...] = (), failure_class: str | None = None,
+    ):
+        super().__init__(message)
+        self.rejected_candidates = list(rejected_candidates or [])
+        self.repair_fields = repair_fields
+        self.failure_class = failure_class or (
+            "candidate_validation" if self.rejected_candidates else "structured_output"
+        )
 
 
 _CANDIDATE_MODELS = {

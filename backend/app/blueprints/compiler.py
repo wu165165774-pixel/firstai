@@ -1,7 +1,10 @@
 from __future__ import annotations
 
-from typing import Any
+import re
 
+from app.planner.schemas import NovelPlanCandidate
+
+from .chronology import volume_event_violations
 from .schemas import (
     BlueprintArcAllocation,
     BlueprintChapterAllocation,
@@ -23,7 +26,48 @@ from .schemas import (
 class FullBookBlueprintCompiler:
     """Deterministic candidate-only whole-book coordinate compiler."""
 
-    VERSION = "full_book_budget_v1"
+    VERSION = "full_book_budget_v4"
+
+    @staticmethod
+    def is_per_chapter_progression_requirement(requirement: str) -> bool:
+        """Identify explicit Brief requirements that demand chapter-by-chapter movement."""
+
+        compact = re.sub(r"[\s，,。；;：:！!？?、]", "", requirement)
+        if "每章" not in compact or re.search(
+            r"(?:不得|禁止|不要|避免|不应|不可|不必|无需|不用|不需要)每章"
+            r"|每章(?:不应|不可|不必|无需|不用|不需要)(?:推进|进展|改变|变化|状态变化)",
+            compact,
+        ):
+            return False
+        return any(
+            marker in compact
+            for marker in ("推进", "状态变化", "进展", "改变", "变化")
+        )
+
+    @classmethod
+    def has_per_chapter_progression_requirement(cls, brief) -> bool:
+        return any(
+            cls.is_per_chapter_progression_requirement(requirement)
+            for requirement in (
+                *getattr(brief, "constraints", []),
+                *getattr(brief, "additional_requirements", []),
+            )
+        )
+
+    @staticmethod
+    def arc_objective(
+        allocation: BlueprintArcAllocation,
+        director: BlueprintGlobalStoryDirectorPlan,
+    ) -> str:
+        """A volume's final outcome is not the objective of each of its arcs."""
+        owned = [
+            f"第{beat.target_chapter}章《{beat.title}》"
+            for beat in director.plot_milestones
+            if allocation.target_chapter_start <= beat.target_chapter <= allocation.target_chapter_end
+        ]
+        if owned:
+            return "本弧按章完成：" + "、".join(owned)
+        return "推进本弧内的铺垫或已有选择的后果，留下具体变化，不提前执行后续节拍。"
     _STAGE_FOCUS = {
         "setup": "建立世界、人物常态、主线目标与核心冲突入口。",
         "rise": "扩大行动范围与代价，让第一次上升形成可追踪因果。",
@@ -86,6 +130,108 @@ class FullBookBlueprintCompiler:
         return result
 
     @staticmethod
+    def _chapter_count(target: int, preferred: int) -> int:
+        return max(1, (target + preferred // 2) // preferred)
+
+    @classmethod
+    def _volume_ranges(cls, count: int, weights: list[int]) -> list[tuple[int, int]]:
+        ranges = []
+        start = 1
+        for size in cls._allocate_positive(count, weights):
+            ranges.append((start, start + size - 1))
+            start += size
+        return ranges
+
+    @classmethod
+    def volume_guidance(cls, run: BlueprintRun, *, fallback_chapter_word_count: int | None = None) -> str:
+        """Give the planner the compiler's inclusive boundaries, including on retries."""
+        brief = run.book_brief
+        total = brief.target_word_count
+        preferred = brief.chapter_target_word_count or fallback_chapter_word_count
+        if not total or not preferred:
+            return ""
+        count = cls._chapter_count(total, preferred)
+        if count < 2:
+            return ""
+
+        def describe(weights: list[int], beats: list[int]) -> str:
+            parts = []
+            for n, (start, end) in enumerate(cls._volume_ranges(count, weights), 1):
+                section = f"第{n}卷{weights[n - 1]}字，第{start}至{end}章"
+                if beats:
+                    section += "，对应节拍章号" + str([b for b in beats if start <= b <= end])
+                parts.append(section)
+            return "；".join(parts)
+
+        chapter_progression_required = cls.has_per_chapter_progression_requirement(
+            brief
+        )
+        if chapter_progression_required:
+            chapter_rule = (
+                f"作者有逐章推进要求，main_plot 必须覆盖第1章至第{count}章，"
+                "每章至少有一个目标章号准确、内容不同的主线节拍。"
+                "允许同一章安排多个不同节拍，不能漏章或用元数据说明代替节拍。"
+            )
+        else:
+            chapter_rule = (
+                f"节拍少于{count}个时，按剧情进度在全书范围安排，"
+                "不能直接把序号抄成章号。"
+            )
+        rule = (
+            f"\n按全书字数与章长计算共{count}章。卷的首尾章都归本卷，下一卷从尾章加一开始。"
+            "每卷先分一章，余章按各卷字数比例分配，零头大的优先，同余按卷序。"
+            "main_plot 的 order 是节拍序号，target_chapter 是全书章号。"
+        ) + chapter_rule + (
+            "先选定每卷的转折和结尾位置，再在各卷章号范围内安排节拍，给铺垫和后果留出章节。"
+            "按 target_chapter 将节拍标题逐个放入所属卷的 major_events，逐卷核对卷末与下卷开头。"
+        )
+        for event in reversed(run.events):
+            if event.event_type != "blueprint_stage_failed" or event.payload.get("stage") != "novel_plan":
+                continue
+            candidate = event.payload.get("rejected_candidate")
+            if not isinstance(candidate, dict) or not str(event.payload.get("error")).startswith(
+                "Novel Plan volume allocation mismatch:"
+            ):
+                break
+            volumes = candidate.get("volume_plans") or []
+            weights = [v.get("target_word_count") for v in volumes if isinstance(v, dict)]
+            if (not 2 <= len(volumes) == len(weights) <= count
+                    or not all(type(w) is int and w > 0 for w in weights) or sum(weights) != total):
+                break
+            beats = [b["target_chapter"] for b in candidate.get("main_plot") or []
+                     if isinstance(b, dict) and type(b.get("target_chapter")) is int]
+            return rule + "上次未通过的候选若沿用原字数和节拍章号，准确归属如下（仅供修正，非正史）。" + describe(weights, beats)
+        # Examples only. The author and the model still choose how many volumes to use.
+        examples = []
+        for n in range(2, min(3, count) + 1):
+            base, remainder = divmod(total, n)
+            examples.append(describe([base + int(i < remainder) for i in range(n)], []))
+        return rule + "以下仅为可选的等分示例，卷数与比例以作者要求和情节为准。改变字数须重算范围。\n" + "\n".join(examples)
+
+    @classmethod
+    def volume_alignment_failure(
+        cls, run: BlueprintRun, *, plan: NovelPlanCandidate | None = None,
+        fallback_chapter_word_count: int | None = None,
+    ) -> str:
+        errors = cls.volume_alignment_errors(run, plan=plan, fallback_chapter_word_count=fallback_chapter_word_count)
+        return "Novel Plan volume allocation mismatch: " + " | ".join(errors[:5]) if errors else ""
+
+    @classmethod
+    def volume_alignment_errors(
+        cls, run: BlueprintRun, *, plan: NovelPlanCandidate | None = None,
+        fallback_chapter_word_count: int | None = None,
+    ) -> list[str]:
+        """Check unambiguous event references in a new multi-volume proposal."""
+        if plan is None and run.novel_plan_result:
+            plan = run.novel_plan_result.candidate
+        if not run.story_bible_result:
+            return []
+        return volume_event_violations(
+            run.book_brief, run.story_bible_result.candidate, plan,
+            fallback_chapter_word_count=fallback_chapter_word_count,
+        )
+
+    @staticmethod
     def _stage(chapter_number: int, chapter_count: int) -> BlueprintStoryStageName:
         progress = chapter_number / chapter_count
         if progress <= 0.10:
@@ -127,6 +273,21 @@ class FullBookBlueprintCompiler:
         pattern = cls._RHYTHM_PATTERNS[stage]
         return pattern[(chapter_number - 1) % len(pattern)]
 
+    @staticmethod
+    def _character_midpoint(shift: str, *, default: int, chapter_count: int) -> int:
+        """Honor a single leading chapter assignment. Leave relative dates and ranges alone."""
+        match = re.match(r"^\s*第\s*([0-9]+)\s*章\s*", shift)
+        if not match:
+            return default
+        rest = shift[match.end():]
+        if (re.search(r"第\s*[0-9零〇一二三四五六七八九十百千两]+\s*章", rest)
+                or re.match(r"(?:以前|以后|之前|之后|前后|左右|上下|前|后|起|至|到|或|[~～—–-])", rest)):
+            return default
+        chapter = int(match[1])
+        if not 1 <= chapter <= chapter_count:
+            raise ValueError(f"Novel Plan midpoint_shift chapter {chapter} outside 1..{chapter_count}.")
+        return chapter
+
     @classmethod
     def _global_director(
         cls,
@@ -164,15 +325,43 @@ class FullBookBlueprintCompiler:
             key=lambda item: (item.order, item.beat_id),
         )
         plot_milestones: list[BlueprintDirectorPlotMilestone] = []
-        for index, beat in enumerate(beats):
-            if len(beats) == 1:
-                progress = 0.2
-            else:
-                progress = 0.1 + 0.82 * index / (len(beats) - 1)
-            target_chapter = min(
-                chapter_count,
-                max(1, round(chapter_count * progress)),
+        explicit_targets = [beat.target_chapter for beat in beats]
+        has_explicit_targets = any(value is not None for value in explicit_targets)
+        if has_explicit_targets and any(value is None for value in explicit_targets):
+            raise ValueError(
+                "Novel Plan plot milestone target_chapter values must be "
+                "provided for every beat or for none."
             )
+        resolved_targets = (
+            [int(value) for value in explicit_targets]
+            if has_explicit_targets
+            else []
+        )
+        if resolved_targets:
+            if any(value > chapter_count for value in resolved_targets):
+                raise ValueError(
+                    "Novel Plan plot milestone target_chapter exceeds the "
+                    "compiled chapter count."
+                )
+            if resolved_targets != sorted(resolved_targets):
+                raise ValueError(
+                    "Novel Plan plot milestone target_chapter values must "
+                    "follow plot beat order."
+                )
+        for index, beat in enumerate(beats):
+            if resolved_targets:
+                target_chapter = resolved_targets[index]
+            elif len(beats) == 1:
+                target_chapter = min(
+                    chapter_count,
+                    max(1, round(chapter_count * 0.2)),
+                )
+            else:
+                progress = index / (len(beats) - 1)
+                target_chapter = min(
+                    chapter_count,
+                    max(1, round(1 + (chapter_count - 1) * progress)),
+                )
             plot_milestones.append(
                 BlueprintDirectorPlotMilestone(
                     beat_id=beat.beat_id,
@@ -206,7 +395,9 @@ class FullBookBlueprintCompiler:
                 midpoint_shift=(
                     arc.midpoint_shift or arc.internal_conflict
                 ),
-                midpoint_chapter=midpoint_chapter,
+                midpoint_chapter=cls._character_midpoint(
+                    arc.midpoint_shift, default=midpoint_chapter, chapter_count=chapter_count,
+                ),
                 end_state=arc.end_state,
                 resolution_chapter_start=climax_chapter_start,
                 resolution_chapter_end=climax_stage.target_chapter_end,
@@ -240,6 +431,9 @@ class FullBookBlueprintCompiler:
                 continue
             setup_start = max(1, milestone.target_chapter - setup_lead)
             setup_end = max(setup_start, milestone.target_chapter - 2)
+            cutoff = (chapter_count * 9 + 9) // 10
+            setup_start = min(setup_start, cutoff)
+            setup_end = min(setup_end, cutoff)
             reinforce = milestone.target_chapter - 1
             foreshadow_windows.append(
                 BlueprintDirectorForeshadowWindow(
@@ -355,11 +549,7 @@ class FullBookBlueprintCompiler:
             run.book_brief.chapter_target_word_count
             or fallback_chapter_word_count
         )
-        chapter_count = max(
-            1,
-            (target_word_count + preferred_chapter_word_count // 2)
-            // preferred_chapter_word_count,
-        )
+        chapter_count = cls._chapter_count(target_word_count, preferred_chapter_word_count)
         chapter_words = [target_word_count // chapter_count] * chapter_count
         for index in range(target_word_count % chapter_count):
             chapter_words[index] += 1
@@ -426,18 +616,6 @@ class FullBookBlueprintCompiler:
                             ),
                         )
                     )
-                volume_plan: Any = (
-                    volume_plans[volume_index]
-                    if volume_index < len(volume_plans)
-                    else None
-                )
-                objective_hint = (
-                    volume_plan.purpose
-                    or volume_plan.core_conflict
-                    or plan.core_conflict
-                    if volume_plan is not None
-                    else plan.core_conflict
-                )
                 arcs.append(
                     BlueprintArcAllocation(
                         volume_number=volume_number,
@@ -450,7 +628,6 @@ class FullBookBlueprintCompiler:
                         ),
                         stage_start=cls._stage(arc_start, chapter_count),
                         stage_end=cls._stage(arc_end, chapter_count),
-                        objective_hint=objective_hint,
                     )
                 )
                 arc_cursor = arc_end + 1
@@ -519,6 +696,10 @@ class FullBookBlueprintCompiler:
             chapters=chapters,
             story_stages=story_stages,
         )
+        arcs = [
+            arc.model_copy(update={"objective_hint": cls.arc_objective(arc, global_director)})
+            for arc in arcs
+        ]
         validation_messages.append("global_director_contract_compiled")
         return BlueprintFullBookCompilation(
             run_id=run.run_id,

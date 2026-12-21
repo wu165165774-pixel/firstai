@@ -59,6 +59,54 @@ class SceneContractValidator:
                 return marker
         return None
 
+    @staticmethod
+    def prose_requirements(contract: SceneContract) -> list[tuple[str, tuple[str, ...]]]:
+        """Explicit positive checks that survive a complete chapter rewrite.
+
+        Each evidence target is required independently. Alternative state or
+        closing markers form an any-of group, never a substitute for a target.
+        These are lexical checks, not proof that a discovery actually occurred.
+        """
+        checks = [
+            ("missing_required_term", (marker,))
+            for marker in _markers(contract.required_terms)
+        ]
+        checks.extend(
+            ("required_state_change_missing", (marker,))
+            for marker in _markers(item.evidence_target for item in contract.required_changes)
+        )
+        for code, values in (
+            ("required_state_change_missing", contract.state_change_markers),
+            ("closing_state_missing", contract.closing_state_markers),
+        ):
+            markers = _markers(values)
+            if markers:
+                checks.append((code, markers))
+        return list(dict.fromkeys(checks))
+
+    def validate_requirements(
+        self, contract: SceneContract, content: str,
+    ) -> SceneValidationResult:
+        """Recheck retained requirements without guessing final scene boundaries.
+
+        A full rewrite no longer has reliable segment offsets. Scene-local
+        prohibitions, participants and future leakage remain segment checks.
+        """
+        compact = _normalise(content)
+        issues = [
+            self._issue(
+                contract, code,
+                "Required prose evidence is missing: " + " | ".join(markers),
+                " | ".join(markers),
+            )
+            for code, markers in self.prose_requirements(contract)
+            if self._contains_any(compact, markers) is None
+        ]
+        return SceneValidationResult(
+            scene_id=contract.scene_id, valid=not issues,
+            content_hash=_content_hash(content), issues=issues,
+        )
+
     def validate(
         self,
         contract: SceneContract,
@@ -79,16 +127,8 @@ class SceneContractValidator:
                 self._issue(contract, "empty_content", "Scene prose is empty.")
             )
 
-        for marker in _markers(contract.required_terms):
-            if marker not in compact_content:
-                issues.append(
-                    self._issue(
-                        contract,
-                        "missing_required_term",
-                        f"Required scene term is missing: {marker}",
-                        marker,
-                    )
-                )
+        requirement_issues = self.validate_requirements(contract, raw_content).issues
+        issues.extend(item for item in requirement_issues if item.code == "missing_required_term")
         for marker in _markers(contract.forbidden_terms):
             if marker in compact_content:
                 issues.append(
@@ -162,40 +202,7 @@ class SceneContractValidator:
                     )
                 )
 
-        # A required state change must have explicit evidence when planning
-        # supplies state-change markers. Without markers, the contract's
-        # opening/exit inequality remains the structural guarantee and this
-        # validator does not pretend to infer psychology from prose.
-        state_markers = _markers(
-            [
-                *contract.state_change_markers,
-                *(
-                    item.evidence_target
-                    for item in contract.required_changes
-                    if item.evidence_target
-                ),
-            ]
-        )
-        if state_markers and self._contains_any(compact_content, state_markers) is None:
-            issues.append(
-                self._issue(
-                    contract,
-                    "required_state_change_missing",
-                    "No configured evidence for the required scene state change was found.",
-                    ", ".join(state_markers),
-                )
-            )
-
-        closing_markers = _markers(contract.closing_state_markers)
-        if closing_markers and self._contains_any(compact_content, closing_markers) is None:
-            issues.append(
-                self._issue(
-                    contract,
-                    "closing_state_missing",
-                    "The scene does not realize the required closing state.",
-                    ", ".join(closing_markers),
-                )
-            )
+        issues.extend(item for item in requirement_issues if item.code != "missing_required_term")
 
         # Preserve order while deduplicating repeated checks from overlapping
         # marker lists. A stable result is important for idempotent retries.

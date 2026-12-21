@@ -275,7 +275,7 @@ class WorkflowRunPersistenceTests(
             side_effect=[
                 make_result(
                     agent="chapter",
-                    content="Draft.",
+                    content="A phrase repeats.",
                 ),
                 make_result(
                     agent="review",
@@ -292,7 +292,8 @@ class WorkflowRunPersistenceTests(
             self._storage(),
         ).start(
             self._request(
-                max_revision_rounds=0
+                max_revision_rounds=0,
+                review_retry_attempts=0,
             )
         )
 
@@ -309,7 +310,7 @@ class WorkflowRunPersistenceTests(
         )
         self.assertEqual(
             detail.latest_content,
-            "Draft.",
+            "A phrase repeats.",
         )
 
     async def test_resume_uses_exact_checkpoint_and_lineage(
@@ -397,6 +398,122 @@ class WorkflowRunPersistenceTests(
             child.execution_status,
             "succeeded",
         )
+
+    async def _rejected_auto_chapter(self, storage):
+        review = make_result(agent="review", content=review_json(approved=False, severity="moderate"))
+        review.provider = "deepseek"
+        manager = SimpleNamespace(execute=AsyncMock(side_effect=[
+            make_result(agent="chapter", content="A phrase repeats."), review,
+        ]))
+        return await WorkflowRunService(manager, storage).start(self._request(
+            metadata={"production_authorization": {"production_mode": "authorized_auto"}},
+        ))
+
+    async def test_automatic_resume_must_repair_rejected_checkpoint_before_approval(self):
+        storage = self._storage()
+        parent = await self._rejected_auto_chapter(storage)
+        manager = SimpleNamespace(execute=AsyncMock(side_effect=[
+            make_result(agent="review", content=review_json(approved=True)),
+            make_result(agent="rewrite", content="He closed the door."),
+            make_result(agent="review", content=review_json(approved=True)),
+        ]))
+        child = await WorkflowRunService(manager, storage).resume(parent.run_id, {"max_revision_rounds": 1})
+        self.assertTrue(child.result.quality_gate_passed, child.result.quality_gate_reasons)
+        self.assertEqual(child.result.final_content, "He closed the door.")
+        self.assertEqual(child.result.revision_rounds, 1)
+        self.assertEqual([call.kwargs["agent_name"] for call in manager.execute.await_args_list],
+                         ["review", "rewrite", "review"])
+        first, rewrite, last = [c.kwargs["context"].instruction for c in manager.execute.await_args_list]
+        self.assertIn("Repeated wording.", first)
+        self.assertIn("Remove repetition.", rewrite)
+        self.assertIn("unchanged_rejected_checkpoint", rewrite)
+        self.assertNotIn("A phrase repeats.", last)
+        self.assertNotIn("Remove repetition.", last)
+        audits = [s.metadata["checkpoint_rejection"] for s in child.result.workflow_steps if s.stage == "review"]
+        self.assertEqual([a["unchanged"] for a in audits], [True, False])
+        self.assertTrue(all(a["source_run_id"] == parent.run_id for a in audits))
+        self.assertEqual(storage.get_run(parent.run_id)["latest_content"], "A phrase repeats.")
+
+    async def test_retry_budget_and_repeat_reviews_cannot_erase_a_rejection(self):
+        storage = self._storage()
+        parent = await self._rejected_auto_chapter(storage)
+        manager = SimpleNamespace(execute=AsyncMock(side_effect=[
+            make_result(agent="review", content=review_json(approved=True)),
+            make_result(agent="review", content=review_json(approved=True)),
+            make_result(agent="rewrite", content="A  phrase repeats."),
+        ]))
+        service = WorkflowRunService(manager, storage)
+        blocked = await service.resume(parent.run_id, {})
+        self.assertFalse(blocked.result.quality_gate_passed)
+        self.assertIn("unchanged_rejected_checkpoint", blocked.result.quality_gate_reasons)
+        self.assertEqual(manager.execute.await_count, 1)
+        again = await service.resume(blocked.run_id, {"max_revision_rounds": 1})
+        self.assertFalse(again.result.quality_gate_passed)
+        self.assertEqual(again.result.status, "stagnation_detected")
+        self.assertIn("Remove repetition.", manager.execute.await_args_list[-1].kwargs["context"].instruction)
+
+    async def test_rejection_requires_real_parent_and_matching_prose(self):
+        from app.workflows.rejected_review import checkpoint_rejection
+
+        storage = self._storage()
+        parent = await self._rejected_auto_chapter(storage)
+        saved = storage.get_run(parent.run_id)
+        request = ChapterWorkflowRequest.model_validate(saved["request"])
+        with self.assertRaisesRegex(ValueError, "this chapter"):
+            checkpoint_rejection(dict(saved, user_id="someone-else"), request, storage.get_run)
+        with self.assertRaisesRegex(ValueError, "final review"):
+            checkpoint_rejection(dict(saved, latest_content="different"), request, storage.get_run)
+        rejection = checkpoint_rejection(saved, request, storage.get_run)
+        self.assertTrue(rejection.unchanged("Aphraserepeats."))
+        self.assertIsNone(checkpoint_rejection(dict(saved, workflow_type="state_reassessment"),
+                                               request, storage.get_run))
+        for failure in ("review_parse_failed", "review_failed", "draft_failed"):
+            self.assertIsNone(checkpoint_rejection(dict(saved, workflow_status=failure), request, storage.get_run))
+
+    async def test_resume_completed_segmented_draft_reviews_exact_whole_chapter(self) -> None:
+        grounding = self._scene_grounding_service()
+        content = self._unique_segment(0) + "\n\n" + self._unique_segment(2000)
+        for failed_review in (review_json(approved=False), "not a review"):
+            with self.subTest(failed_review=failed_review):
+                storage = self._storage()
+                parent_manager = SimpleNamespace(
+                    execute=AsyncMock(side_effect=[
+                        make_result(agent="chapter", content=self._unique_segment(0)),
+                        make_result(agent="chapter", content=self._unique_segment(2000)),
+                        make_result(agent="review", content=failed_review),
+                    ])
+                )
+                parent = await WorkflowRunService(
+                    parent_manager,
+                    storage,
+                    grounding_service=grounding,
+                    consistency_service=self._empty_consistency_service(),
+                ).start(self._request(
+                    chapter_plan_id="chapter-plan-1",
+                    chapter_plan_revision=3,
+                    auto_rewrite=False,
+                    review_retry_attempts=0,
+                ))
+                self.assertTrue(parent.resumable)
+                self.assertTrue(parent.result.metadata["segmented_draft_used"])
+                self.assertEqual(parent.latest_content, content)
+
+                reviewer = SimpleNamespace(execute=AsyncMock(return_value=make_result(
+                    agent="review", content=review_json(approved=True),
+                )))
+                child = await WorkflowRunService(
+                    reviewer,
+                    storage,
+                    grounding_service=grounding,
+                    consistency_service=self._empty_consistency_service(),
+                ).resume(parent.run_id, {})
+
+                self.assertEqual(child.execution_status, "succeeded")
+                self.assertEqual(child.parent_run_id, parent.run_id)
+                self.assertEqual(child.latest_content, content)
+                self.assertFalse(child.result.metadata["segmented_draft_used"])
+                reviewer.execute.assert_awaited_once()
+                self.assertEqual(reviewer.execute.await_args.kwargs["agent_name"], "review")
 
     async def test_resume_uses_scene_prefix_and_skips_completed_scenes(self) -> None:
         grounding = self._scene_grounding_service()

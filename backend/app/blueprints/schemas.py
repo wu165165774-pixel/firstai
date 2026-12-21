@@ -101,6 +101,8 @@ RequirementIntent = Literal[
 RequirementValidationMethod = Literal[
     "exact_text",
     "intent_phrase",
+    "deepseek_grounded",
+    "chapter_progression_contract",
     "cross_requirement",
     "none",
 ]
@@ -119,15 +121,21 @@ class BlueprintGenerateRequest(BaseModel):
 
     user_id: str = Field(min_length=1, max_length=128)
     instruction: str = Field(default="", max_length=16000)
-    provider: str = Field(default="qwen_local", min_length=1, max_length=128)
-    model: str | None = Field(default="qwen3:8b", max_length=256)
+    provider: str = Field(default="deepseek", min_length=1, max_length=128)
+    model: str | None = Field(default=None, max_length=256)
     use_memory: bool = False
     reasoning_effort: PlannerReasoningEffort = "medium"
     story_bible_temperature: float = Field(default=0.25, ge=0.0, le=2.0)
     novel_plan_temperature: float = Field(default=0.2, ge=0.0, le=2.0)
     story_bible_max_tokens: int = Field(default=6000, gt=0, le=32000)
     novel_plan_max_tokens: int = Field(default=5000, gt=0, le=32000)
+    chapter_plan_max_tokens: int | None = Field(default=None, ge=7500, le=32000)
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @property
+    def chapter_token_budget(self) -> int:
+        # Runs created before chapter budgets inherited the outline limit.
+        return self.chapter_plan_max_tokens or max(self.novel_plan_max_tokens, 7500)
 
 
 class BlueprintRunControlRequest(BaseModel):
@@ -145,6 +153,7 @@ class BlueprintCandidateUpdateRequest(BlueprintRunControlRequest):
     story_bible: StoryBibleCandidate | None = None
     novel_plan: NovelPlanCandidate | None = None
     edit_summary: str = Field(default="", max_length=1000)
+    revision_origin: Literal["author_edit", "model_revision"] = "author_edit"
 
     @model_validator(mode="after")
     def require_candidate(self) -> "BlueprintCandidateUpdateRequest":
@@ -182,6 +191,7 @@ class BlueprintArcBatchGenerateRequest(BlueprintRunControlRequest):
     max_items: int = Field(default=3, ge=1, le=10)
     retry_failed: bool = True
     instruction: str = Field(default="", max_length=4000)
+    reasoning_effort: PlannerReasoningEffort | None = None
     lease_seconds: int = Field(default=900, ge=30, le=3600)
 
 
@@ -189,17 +199,20 @@ class BlueprintChapterBatchGenerateRequest(BlueprintRunControlRequest):
     max_items: int = Field(default=5, ge=1, le=20)
     retry_failed: bool = True
     instruction: str = Field(default="", max_length=4000)
+    reasoning_effort: PlannerReasoningEffort | None = None
     lease_seconds: int = Field(default=900, ge=30, le=3600)
 
 
 class BlueprintArcCandidateUpdateRequest(BlueprintRunControlRequest):
     candidate: StoryArcCandidate
     edit_summary: str = Field(default="", max_length=1000)
+    revision_origin: Literal["author_edit", "model_revision"] = "author_edit"
 
 
 class BlueprintChapterCandidateUpdateRequest(BlueprintRunControlRequest):
     candidate: ChapterPlanCandidate
     edit_summary: str = Field(default="", max_length=1000)
+    revision_origin: Literal["author_edit", "model_revision"] = "author_edit"
 
 
 class BlueprintFullBookAcceptRequest(BlueprintAcceptRequest):
@@ -777,6 +790,7 @@ class BlueprintRunCreateResult(BaseModel):
 class BlueprintArcBatchGenerateResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    provider_insufficient_balance: bool = False
     run: BlueprintRun
     items: list[BlueprintArcCandidateItem] = Field(default_factory=list)
     claimed_count: int = Field(ge=0)
@@ -789,11 +803,13 @@ class BlueprintArcBatchGenerateResult(BaseModel):
 class BlueprintChapterBatchGenerateResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    provider_insufficient_balance: bool = False
     run: BlueprintRun
     items: list[BlueprintChapterCandidateItem] = Field(
         default_factory=list
     )
     claimed_count: int = Field(ge=0)
+    claimed_chapter_numbers: list[int] = Field(default_factory=list)
     ready_count: int = Field(ge=0)
     failed_count: int = Field(ge=0)
     remaining_count: int = Field(ge=0)
@@ -859,8 +875,8 @@ class BlueprintFullBookValidationReport(BaseModel):
     run_id: str
     candidate_revision: int = Field(ge=1)
     compilation_revision: int = Field(ge=1)
-    validator_version: Literal["full_book_blueprint_v1"] = (
-        "full_book_blueprint_v1"
+    validator_version: Literal["full_book_blueprint_v2"] = (
+        "full_book_blueprint_v2"
     )
     expected_arc_count: int = Field(ge=1)
     ready_arc_count: int = Field(ge=0)

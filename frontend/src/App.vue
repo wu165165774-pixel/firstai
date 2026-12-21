@@ -1,8 +1,9 @@
 <script setup>
-import { computed, onMounted, reactive, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 
 import AutoPlanningWizard from "./components/AutoPlanningWizard.vue";
 import BlueprintStudio from "./components/BlueprintStudio.vue";
+import BookBriefHistory from "./components/BookBriefHistory.vue";
 import PlanningStudio from "./components/PlanningStudio.vue";
 import { ApiError, api, getAccessToken, setAccessToken } from "./lib/api.js";
 import {
@@ -12,6 +13,7 @@ import {
 import {
   buildOrchestrationPayload,
   canRetryOrchestration,
+  orchestrationRecoveryHint,
 } from "./lib/orchestration.js";
 import { plannerAcceptPayload } from "./lib/planning.js";
 import { promptRevisionSummary } from "./lib/prompts.js";
@@ -99,9 +101,9 @@ const providerTestBusy = ref(false);
 const providerTestResult = ref(null);
 const providerTestForm = reactive({
   protocol: "openai_compatible",
-  base_url: "http://ollama:11434",
+  base_url: "https://api.deepseek.com",
   api_key: "",
-  model: "qwen3:8b",
+  model: "deepseek-v4.1-flash",
   timeout_ms: 8000,
 });
 const editionPublicationForm = reactive({
@@ -123,6 +125,17 @@ const DEFAULT_EDITION_LAYOUT = Object.freeze({
   text_align: "left",
   chapter_page_break: false,
   include_toc: false,
+  running_header: "none",
+  running_footer: "none",
+  page_numbers: false,
+  suppress_first_page_running_matter: false,
+  page_number_start: 1,
+  widow_orphan_control: false,
+  chapter_start_on_right_page: false,
+  mirrored_running_headers: false,
+  binding_gutter_mm: 0,
+  outside_page_numbers: false,
+  suppress_chapter_opening_headers: false,
 });
 const editionLayoutForm = reactive({ ...DEFAULT_EDITION_LAYOUT });
 const editionCoverInput = ref(null);
@@ -134,6 +147,7 @@ let quickCreateAbortController = null;
 let quickCreateTimer = null;
 let quickCreateTimeout = null;
 let quickCreateTimedOut = false;
+let productionRefreshTimer = null;
 const workflowOpen = ref(false);
 const authorizationTarget = ref(null);
 const authorizationForm = reactive({
@@ -145,10 +159,11 @@ const authorizationForm = reactive({
 const workflowForm = reactive({
   chapter_plan_id: "",
   instruction: "",
-  provider: "qwen_local",
-  model: "qwen3:8b",
+  provider: "deepseek",
+  model: "",
   auto_rewrite: true,
   max_revision_rounds: 2,
+  review_max_tokens: 3600,
   minimum_overall_score: 80,
   critic_mode: "deterministic",
   critic_names: [
@@ -233,6 +248,18 @@ function revisionTaskLabel(task) {
   if (status === "ready") return "可生成候选";
   if (status === "blocked") return "已阻断";
   return statusLabel(status);
+}
+
+function orchestrationDisplayStatus(item) {
+  const recovery = workspace.orchestrationRecovery[item?.orchestration_id];
+  if (
+    item?.status === "waiting_for_workflow" &&
+    recovery?.status &&
+    recovery.status !== "in_progress"
+  ) {
+    return recovery.status;
+  }
+  return item?.status || "unknown";
 }
 
 const selectedProject = computed(() =>
@@ -336,6 +363,11 @@ const selectedRunStatus = computed(() => {
 const selectedRunHasOrchestration = computed(() =>
   Boolean(selectedRun.value?.request?.metadata?.orchestration_id),
 );
+const selectedRunCanCancel = computed(() =>
+  ["queued", "running", "retrying"].includes(
+    selectedRun.value?.execution_status,
+  ),
+);
 const selectedRunCriticUsage = computed(
   () => selectedRun.value?.result?.metadata?.critic_usage || {},
 );
@@ -374,19 +406,21 @@ async function probeEngine() {
   }
 }
 
-async function loadProviderCatalog({ probe = true } = {}) {
+async function loadProviderCatalog({ probe = false } = {}) {
   try {
     const result = await api.listProviders({ probe, timeoutMs: 3000 });
-    providerCatalog.value = result.catalog || [];
-    const current = providerCatalog.value.find(
-      (item) => item.name === workflowForm.provider && item.configured,
+    // Novel-generation tasks are DeepSeek-only in the workbench. Other
+    // registered providers remain available to legacy/API integrations, but
+    // are not offered as project-writing choices or probed implicitly.
+    providerCatalog.value = (result.catalog || []).filter(
+      (item) => item.name === "deepseek",
     );
-    const fallback =
-      current || providerCatalog.value.find((item) => item.configured);
-    if (fallback) {
-      workflowForm.provider = fallback.name;
-      if (!fallback.supported_models.includes(workflowForm.model)) {
-        workflowForm.model = fallback.default_model || fallback.supported_models[0] || "";
+    const selected = providerCatalog.value.find(
+      (item) => item.name === workflowForm.provider,
+    );
+    if (selected) {
+      if (!workflowForm.model || !selected.supported_models.includes(workflowForm.model)) {
+        workflowForm.model = selected.default_model || selected.supported_models[0] || "";
       }
     }
   } catch {
@@ -629,6 +663,71 @@ async function loadWorkspace() {
   } finally {
     loadingWorkspace.value = false;
   }
+}
+
+async function refreshProductionState() {
+  if (!selectedNovelId.value || loadingWorkspace.value) return;
+  try {
+    const novelId = selectedNovelId.value;
+    const [workflows, orchestrations] = await Promise.all([
+      api.listWorkflows(novelId),
+      api.listOrchestrations(novelId),
+    ]);
+    workspace.workflows = workflows;
+    workspace.orchestrations = orchestrations;
+
+    const selectedRunId = selectedRun.value?.run_id;
+    if (selectedRunId) {
+      try {
+        selectedRun.value = await api.getWorkflow(selectedRunId);
+      } catch (error) {
+        // A deleted/expired run should not leave an inspector showing stale data.
+        if (error instanceof ApiError && error.status === 404) {
+          selectedRun.value = null;
+        }
+      }
+    }
+
+    const recoveryEntries = await Promise.all(
+      orchestrations.map(async (item) => {
+        try {
+          return [
+            item.orchestration_id,
+            await api.getOrchestrationRecovery(
+              novelId,
+              item.orchestration_id,
+              item.revision,
+            ),
+          ];
+        } catch (error) {
+          return [
+            item.orchestration_id,
+            {
+              status: "arc_review_required",
+              reasons: ["recovery_assessment_unavailable"],
+              findings: [{ message: error?.message || "恢复评估暂不可用" }],
+            },
+          ];
+        }
+      }),
+    );
+    workspace.orchestrationRecovery = Object.fromEntries(recoveryEntries);
+  } catch (error) {
+    // Background refresh must not replace a usable workspace with a toast storm.
+    if (!(error instanceof ApiError && error.status >= 500)) explainError(error);
+  }
+}
+
+function startProductionRefresh() {
+  if (productionRefreshTimer) clearInterval(productionRefreshTimer);
+  productionRefreshTimer = setInterval(() => {
+    void refreshProductionState();
+  }, 10000);
+}
+
+function stopProductionRefresh() {
+  if (productionRefreshTimer) clearInterval(productionRefreshTimer);
+  productionRefreshTimer = null;
 }
 
 async function freezeBookEdition() {
@@ -1342,8 +1441,9 @@ async function enqueueBookRevisionTask(branch, task) {
         instruction: task.instruction,
         chapter_plan_id: task.chapter_plan_id,
         chapter_plan_revision: task.chapter_plan_revision,
-        provider: workflowForm.provider || "qwen_local",
-        model: workflowForm.model || "qwen3:8b",
+        provider: workflowForm.provider || "deepseek",
+        ...(workflowForm.model ? { model: workflowForm.model } : {}),
+        review_max_tokens: Number(workflowForm.review_max_tokens),
         auto_rewrite: true,
         metadata: {},
       },
@@ -1650,7 +1750,7 @@ async function generateQuickOutline() {
         userId: userId.value,
         instruction: quickCreateInstruction(theme, features),
         provider: workflowForm.provider,
-        model: workflowForm.model,
+        ...(workflowForm.model ? { model: workflowForm.model } : {}),
         source: "quick_create",
       }),
       {
@@ -1667,7 +1767,7 @@ async function generateQuickOutline() {
   } catch (error) {
     if (error?.name === "AbortError") {
       quickCreateError.value = quickCreateTimedOut
-        ? "生成超过 180 秒，已自动取消。请确认 Ollama 可用后重试。"
+        ? "生成超过 180 秒，已自动取消。请检查 DeepSeek 配置与服务后重试。"
         : "已取消本次大纲生成，可以修改输入后重试。";
     } else {
       quickCreateError.value = error instanceof ApiError ? error.message : error?.message || "大纲生成失败";
@@ -1718,7 +1818,7 @@ async function generateQuickNovelPlan() {
   if (quickCreateBusy.value && quickCreateBusy.value !== "accept-bible") return;
   if (!quickCreateBibleAccepted.value || !quickCreateNovelId.value) return;
   quickCreateError.value = "";
-  startQuickCreateProgress("Qwen 正在生成 Novel Plan 大纲，通常需要 30-120 秒");
+  startQuickCreateProgress("AI 正在生成 Novel Plan 大纲，通常需要 30-120 秒");
   try {
     const theme = quickCreateForm.theme.trim();
     const features = quickCreateFeatures();
@@ -1728,8 +1828,8 @@ async function generateQuickNovelPlan() {
         target: "novel_plan",
         instruction: quickCreateInstruction(theme, features) +
           "\nStory Bible 已由作者确认。请据此生成可供作者确认的完整长篇 Novel Plan，包含核心冲突、人物弧、分卷规划、主线节拍和结局方向。保持设定具体、因果闭合，并为后续逐章写作留下可验证的伏笔与回收点。",
-        provider: workflowForm.provider || "qwen_local",
-        model: workflowForm.model || "qwen3:8b",
+        provider: workflowForm.provider || "deepseek",
+        ...(workflowForm.model ? { model: workflowForm.model } : {}),
         use_memory: false,
         reasoning_effort: "medium",
         temperature: 0.25,
@@ -1743,7 +1843,7 @@ async function generateQuickNovelPlan() {
   } catch (error) {
     if (error?.name === "AbortError") {
       quickCreateError.value = quickCreateTimedOut
-        ? "生成超过 180 秒，已自动取消。请确认 Ollama 可用后重试。"
+        ? "生成超过 180 秒，已自动取消。请检查 DeepSeek 配置与服务后重试。"
         : "已取消本次生成，可以修改输入后重试。";
     } else {
       quickCreateError.value = error instanceof ApiError ? error.message : error?.message || "Novel Plan 生成失败";
@@ -1836,7 +1936,7 @@ async function resumeRun(run) {
         )
       : 0;
     const resumed = await api.resumeWorkflow(run.run_id, {
-      review_max_tokens: 3000,
+      review_max_tokens: 3600,
       review_retry_attempts: 1,
       ...(currentCriticBudget ? { critic_budget_tokens: nextCriticBudget } : {}),
     });
@@ -1847,6 +1947,54 @@ async function resumeRun(run) {
         ? "评审已恢复并通过质量门"
         : "已创建恢复运行，请查看新的运行状态",
       resumed.quality_gate_passed ? "success" : "info",
+    );
+  } catch (error) {
+    explainError(error);
+  } finally {
+    actionBusy.value = "";
+  }
+}
+
+async function cancelRun(run) {
+  if (!run?.run_id || !selectedRunCanCancel.value || actionBusy.value) return;
+  actionBusy.value = `cancel:${run.run_id}`;
+  let orchestrationPauseFailed = false;
+  try {
+    const orchestrationId = run.request?.metadata?.orchestration_id;
+    const orchestration = orchestrationId
+      ? workspace.orchestrations.find(
+          (item) => item.orchestration_id === orchestrationId,
+        )
+      : null;
+    if (
+      orchestration &&
+      !["paused", "completed", "failed"].includes(orchestration.status)
+    ) {
+      try {
+        await api.controlOrchestration(
+          selectedNovelId.value,
+          orchestration.orchestration_id,
+          "pause",
+          orchestration.revision,
+        );
+      } catch {
+        orchestrationPauseFailed = true;
+      }
+    }
+
+    const submission = await api.cancelWorkflow(run.run_id);
+    selectedRun.value = submission.run;
+    await refreshProductionState();
+    const cancelling = submission.job?.queue_status === "cancelling";
+    announce(
+      orchestrationPauseFailed
+        ? `${cancelling ? "取消请求已提交" : "运行已取消"}，但全书任务未能同步暂停`
+        : selectedRunHasOrchestration.value
+          ? `${cancelling ? "取消请求已提交" : "运行已取消"}，全书任务已暂停`
+          : cancelling
+            ? "取消请求已提交"
+            : "运行已取消",
+      orchestrationPauseFailed ? "warning" : "success",
     );
   } catch (error) {
     explainError(error);
@@ -2127,7 +2275,8 @@ async function enqueueChapterWorkflow() {
         chapter_plan_id: plan.chapter_plan_id,
         chapter_plan_revision: plan.revision,
         provider: workflowForm.provider,
-        model: workflowForm.model,
+        ...(workflowForm.model ? { model: workflowForm.model } : {}),
+        review_max_tokens: Number(workflowForm.review_max_tokens),
         use_memory: true,
         auto_rewrite: workflowForm.auto_rewrite,
         max_revision_rounds: Number(workflowForm.max_revision_rounds),
@@ -2275,6 +2424,32 @@ watch(selectedNovelId, () => {
 });
 watch(selectedRevisionNumber, () => loadProjection());
 watch(
+  () => editionLayoutForm.chapter_start_on_right_page,
+  (enabled) => {
+    if (!enabled) {
+      editionLayoutForm.mirrored_running_headers = false;
+      editionLayoutForm.suppress_chapter_opening_headers = false;
+    }
+  },
+);
+watch(
+  [
+    () => editionLayoutForm.running_header,
+    () => editionLayoutForm.mirrored_running_headers,
+  ],
+  ([runningHeader, mirroredHeaders]) => {
+    if (runningHeader === "none" && !mirroredHeaders) {
+      editionLayoutForm.suppress_chapter_opening_headers = false;
+    }
+  },
+);
+watch(
+  () => editionLayoutForm.page_numbers,
+  (enabled) => {
+    if (!enabled) editionLayoutForm.outside_page_numbers = false;
+  },
+);
+watch(
   () => workflowForm.provider,
   (name) => {
     const provider = providerCatalog.value.find((item) => item.name === name);
@@ -2292,7 +2467,10 @@ onMounted(async () => {
   await Promise.all([probeEngine(), loadProviderCatalog()]);
   await loadProjects();
   if (selectedNovelId.value) await loadWorkspace();
+  startProductionRefresh();
 });
+
+onBeforeUnmount(() => stopProductionRefresh());
 </script>
 
 <template>
@@ -2407,6 +2585,8 @@ onMounted(async () => {
         v-else-if="activeView === 'planning'"
         :novel-id="selectedNovelId"
         :workspace="workspace"
+        :provider="workflowForm.provider"
+        :model="workflowForm.model"
         @notice="relayNotice"
         @refresh="loadWorkspace"
       />
@@ -2453,12 +2633,23 @@ onMounted(async () => {
                 <label>页面尺寸<select v-model="editionLayoutForm.page_size"><option value="a4">A4</option><option value="a5">A5</option><option value="letter">Letter</option></select></label>
                 <label>字体<select v-model="editionLayoutForm.font_family"><option value="serif">衬线</option><option value="sans-serif">无衬线</option><option value="Noto Serif CJK SC">思源宋体</option><option value="Noto Sans CJK SC">思源黑体</option></select></label>
                 <label>版心边距（毫米）<input v-model.number="editionLayoutForm.margin_mm" type="number" min="8" max="40" step="1" /></label>
+                <label>装订线（毫米）<input v-model.number="editionLayoutForm.binding_gutter_mm" type="number" min="0" max="20" step="1" /></label>
                 <label>字号（磅）<input v-model.number="editionLayoutForm.font_size_pt" type="number" min="9" max="18" step="1" /></label>
                 <label>行距<select v-model.number="editionLayoutForm.line_spacing"><option :value="1">单倍</option><option :value="1.15">1.15 倍</option><option :value="1.5">1.5 倍</option><option :value="2">双倍</option><option :value="2.5">2.5 倍</option></select></label>
                 <label>首行缩进（字符）<input v-model.number="editionLayoutForm.paragraph_indent_em" type="number" min="0" max="4" step="0.5" /></label>
                 <label>正文对齐<select v-model="editionLayoutForm.text_align"><option value="left">左对齐</option><option value="justify">两端对齐</option></select></label>
+                <label>页眉<select v-model="editionLayoutForm.running_header"><option value="none">无</option><option value="book_title">书名</option></select></label>
+                <label>页脚<select v-model="editionLayoutForm.running_footer"><option value="none">无</option><option value="book_title">书名</option></select></label>
+                <label>起始页码<input v-model.number="editionLayoutForm.page_number_start" type="number" min="1" max="9999" step="1" :disabled="!editionLayoutForm.page_numbers" /></label>
                 <label class="edition-layout-toggle"><input v-model="editionLayoutForm.chapter_page_break" type="checkbox" />章节单独换页</label>
+                <label class="edition-layout-toggle"><input v-model="editionLayoutForm.chapter_start_on_right_page" type="checkbox" />章节从右页（奇数页）开始</label>
+                <label class="edition-layout-toggle"><input v-model="editionLayoutForm.mirrored_running_headers" type="checkbox" :disabled="!editionLayoutForm.chapter_start_on_right_page" />左右页差异页眉（左：书名，右：章名）</label>
+                <label class="edition-layout-toggle"><input v-model="editionLayoutForm.suppress_chapter_opening_headers" type="checkbox" :disabled="!editionLayoutForm.chapter_start_on_right_page || (editionLayoutForm.running_header === 'none' && !editionLayoutForm.mirrored_running_headers)" />章节起始页隐藏页眉</label>
                 <label class="edition-layout-toggle"><input v-model="editionLayoutForm.include_toc" type="checkbox" />生成目录页</label>
+                <label class="edition-layout-toggle"><input v-model="editionLayoutForm.page_numbers" type="checkbox" />显示页码</label>
+                <label class="edition-layout-toggle"><input v-model="editionLayoutForm.outside_page_numbers" type="checkbox" :disabled="!editionLayoutForm.page_numbers" />页码置于装订外侧</label>
+                <label class="edition-layout-toggle"><input v-model="editionLayoutForm.suppress_first_page_running_matter" type="checkbox" />首页隐藏页眉页脚</label>
+                <label class="edition-layout-toggle"><input v-model="editionLayoutForm.widow_orphan_control" type="checkbox" />防止段落孤行寡行</label>
               </div>
              <button type="button" class="primary-button" :disabled="actionBusy !== '' || workspace.bookReview.status !== 'pass'" @click="freezeBookEdition">{{ actionBusy === 'edition' ? '冻结中…' : '冻结当前 Edition' }}</button>
             </template>
@@ -2581,6 +2772,7 @@ onMounted(async () => {
       </template>
 
       <template v-else-if="activeView === 'overview'">
+        <BookBriefHistory :novel-id="selectedNovelId" :project-revision="workspace.project?.revision || 0" />
         <section class="hero-grid">
           <article class="story-hero">
             <p class="eyebrow">当前创作意图</p>
@@ -2720,7 +2912,7 @@ onMounted(async () => {
             <article class="panel orchestrator-card">
               <div class="panel-heading"><div><p class="eyebrow">BOOK RUNS</p><h2>全书任务</h2></div></div>
               <div v-for="item in workspace.orchestrations" :key="item.orchestration_id" class="orchestration-item">
-                <div><b :class="['status-chip', item.status]">{{ statusLabel(item.status) }}</b><small>r{{ item.revision }}</small></div>
+                <div><b :class="['status-chip', orchestrationDisplayStatus(item)]">{{ statusLabel(orchestrationDisplayStatus(item)) }}</b><small>r{{ item.revision }}</small></div>
                 <strong>{{ item.accepted_chapters }} / {{ item.total_chapters }} 章</strong>
                 <div class="mini-progress"><i :style="{ width: `${progressPercent(item.accepted_chapters, item.total_chapters)}%` }"></i></div>
                 <small v-if="item.quality_metrics?.critic_total_tokens">评审 {{ item.quality_metrics.critic_total_tokens }} tokens · {{ item.quality_metrics.critic_estimated_cost || 0 }} {{ item.quality_metrics.currency || 'USD' }}</small>
@@ -2731,9 +2923,15 @@ onMounted(async () => {
                       {{ statusLabel(workspace.orchestrationRecovery[item.orchestration_id].status) }}
                     </b>
                   </div>
-                  <small v-if="workspace.orchestrationRecovery[item.orchestration_id].current_chapter_number">
+                  <small
+                    v-if="workspace.orchestrationRecovery[item.orchestration_id].current_chapter_number"
+                    :class="{
+                      'recovery-blocked': workspace.orchestrationRecovery[item.orchestration_id].status === 'blocked_by_review'
+                        || workspace.orchestrationRecovery[item.orchestration_id].reasons?.includes('provider_insufficient_balance'),
+                    }"
+                  >
                     当前第 {{ workspace.orchestrationRecovery[item.orchestration_id].current_chapter_number }} 章 ·
-                    {{ workspace.orchestrationRecovery[item.orchestration_id].recommended_action === 'accept_candidate' ? '等待作者接受候选' : workspace.orchestrationRecovery[item.orchestration_id].recommended_action === 'refresh_plan' ? '请刷新规划链' : workspace.orchestrationRecovery[item.orchestration_id].recommended_action === 'review_arc' ? '请先处理 Arc Review' : workspace.orchestrationRecovery[item.orchestration_id].recommended_action === 'wait_for_workflow' ? 'Workflow 运行中' : '可继续处理' }}
+                    {{ orchestrationRecoveryHint(workspace.orchestrationRecovery[item.orchestration_id]) }}
                   </small>
                   <small v-if="workspace.orchestrationRecovery[item.orchestration_id].reusable_checkpoint">
                     安全 checkpoint：第 {{ workspace.orchestrationRecovery[item.orchestration_id].reusable_checkpoint.chapter_number }} 章已接受
@@ -2742,7 +2940,7 @@ onMounted(async () => {
                 <div class="button-row">
                   <button v-if="item.status === 'paused'" type="button" :disabled="actionBusy !== ''" @click="controlOrchestration(item, 'resume')">恢复</button>
                   <button v-else-if="!['completed', 'failed'].includes(item.status)" type="button" :disabled="actionBusy !== ''" @click="controlOrchestration(item, 'pause')">暂停</button>
-                  <button v-if="canRetryOrchestration(item.status)" type="button" :disabled="actionBusy !== ''" @click="controlOrchestration(item, 'retry')">{{ item.status === 'waiting_for_acceptance' ? '拒绝并重新生成' : '重试' }}</button>
+                  <button v-if="canRetryOrchestration(item.status, workspace.orchestrationRecovery[item.orchestration_id])" type="button" :disabled="actionBusy !== ''" @click="controlOrchestration(item, 'retry')">{{ item.status === 'waiting_for_acceptance' ? '拒绝并重新生成' : '重试' }}</button>
                   <button v-if="item.production_mode === 'authorized_auto' && !['completed', 'failed'].includes(item.status)" type="button" :disabled="actionBusy !== ''" @click="controlOrchestration(item, 'revoke-authorization')">撤销自动授权</button>
                   <button v-if="!['completed', 'failed'].includes(item.status)" type="button" :disabled="actionBusy !== ''" @click="openAuthorizationEditor(item)">{{ item.production_mode === 'authorized_auto' ? '更新授权' : '授权自动' }}</button>
                   <button v-if="['ready', 'waiting_for_workflow', 'waiting_for_acceptance'].includes(item.status)" type="button" :disabled="actionBusy !== ''" @click="controlOrchestration(item, 'advance')">{{ item.status === 'waiting_for_workflow' ? '同步进度' : '推进' }}</button>
@@ -2771,6 +2969,15 @@ onMounted(async () => {
               <p v-if="selectedRunFailure" class="run-failure">{{ selectedRunFailure }}</p>
               <dl><div><dt>状态</dt><dd>{{ selectedRunStatus }}</dd></div><div><dt>质量分</dt><dd>{{ selectedRun.result?.quality_scores?.overall ?? "—" }}</dd></div><div><dt>事实候选</dt><dd>{{ selectedRun.result?.review_report?.candidate_facts?.length || 0 }}</dd></div><div><dt>总 tokens</dt><dd>{{ selectedRun.result?.usage?.total_tokens || 0 }}</dd></div><div v-if="selectedRun.result?.committee_report"><dt>评审 tokens</dt><dd>{{ selectedRunCriticUsage.total_tokens || 0 }}{{ selectedRunCriticBudget ? ` / ${selectedRunCriticBudget}` : "" }}</dd></div><div v-if="selectedRun.result?.committee_report"><dt>评审决定</dt><dd>{{ selectedRun.result.committee_report.decision }}</dd></div><div v-if="selectedRunRewriteScope"><dt>改写范围</dt><dd>{{ selectedRunRewriteScope.scope }}{{ selectedRunRewriteScope.affected_scene_ids?.length ? ` · ${selectedRunRewriteScope.affected_scene_ids.length} 场` : "" }}</dd></div><div v-if="selectedRunSceneCheckpoint"><dt>场景断点</dt><dd>第 {{ selectedRunSceneCheckpoint.scene_order || 0 }} 场后</dd></div></dl>
               <small v-if="selectedRunPromptRevisions">Prompt {{ selectedRunPromptRevisions }}</small>
+              <button
+                v-if="selectedRunCanCancel"
+                type="button"
+                class="wide-button"
+                :disabled="actionBusy !== ''"
+                @click="cancelRun(selectedRun)"
+              >
+                {{ selectedRunHasOrchestration ? "暂停全书并取消当前运行" : "取消运行" }}
+              </button>
               <button
                 v-if="selectedRun.resumable && !selectedRunHasOrchestration"
                 type="button"
@@ -2917,14 +3124,14 @@ onMounted(async () => {
     <div v-if="providerConfigOpen" class="modal-backdrop" @click.self="providerConfigOpen = false">
       <form class="modal-card provider-modal" @submit.prevent="testProviderConnection">
         <p class="eyebrow">MODEL CONNECTION</p>
-        <h2>模型接口配置测试</h2>
+        <h2>DeepSeek 接口测试</h2>
         <p>本次测试只在请求期间使用密钥，不会写入项目数据库、日志或导出文件。</p>
         <div class="modal-grid">
-          <label>协议<select v-model="providerTestForm.protocol"><option value="ollama">Ollama</option><option value="openai_compatible">OpenAI 兼容</option><option value="anthropic">Anthropic</option></select></label>
-          <label>模型<input v-model="providerTestForm.model" required maxlength="256" placeholder="qwen3:8b" /></label>
+          <label>协议<select v-model="providerTestForm.protocol"><option value="openai_compatible">DeepSeek / OpenAI 兼容</option></select></label>
+          <label>模型<input v-model="providerTestForm.model" required maxlength="256" placeholder="deepseek-v4.1-flash" /></label>
         </div>
-        <label>Base URL<input v-model="providerTestForm.base_url" required maxlength="2048" placeholder="Compose 内 Ollama 用 http://ollama:11434；云接口填写 https://…/v1" /></label>
-        <label>API Key（Ollama 可留空）<input v-model="providerTestForm.api_key" type="password" autocomplete="off" maxlength="4096" /></label>
+        <label>Base URL<input v-model="providerTestForm.base_url" required maxlength="2048" placeholder="https://api.deepseek.com" /></label>
+        <label>API Key<input v-model="providerTestForm.api_key" type="password" autocomplete="off" maxlength="4096" /></label>
         <label>超时（毫秒）<input v-model.number="providerTestForm.timeout_ms" type="number" min="500" max="30000" /></label>
         <div v-if="providerTestResult" :class="['provider-test-result', providerTestResult.ok ? 'success' : 'danger']">
           <strong>{{ providerTestResult.ok ? '连接成功' : '连接失败' }}</strong>
@@ -2956,19 +3163,14 @@ onMounted(async () => {
         </label>
         <label>写作指令<textarea v-model="workflowForm.instruction" rows="5" required maxlength="8000"></textarea></label>
         <div class="modal-grid">
-          <label>Provider
-            <select v-if="providerCatalog.length" v-model="workflowForm.provider" required>
-              <option v-for="provider in providerCatalog" :key="provider.name" :value="provider.name" :disabled="!provider.configured">
-                {{ provider.name }} · {{ !provider.configured ? '未配置' : provider.available === true ? '可用' : provider.available === false ? '暂不可用' : '未探测' }}
-              </option>
-            </select>
-            <input v-else v-model="workflowForm.provider" required />
+          <label>小说生成 Provider
+            <input value="DeepSeek（固定）" readonly aria-label="小说生成 Provider" />
           </label>
           <label>Model
             <select v-if="selectedProvider?.supported_models?.length" v-model="workflowForm.model" required>
               <option v-for="model in selectedProvider.supported_models" :key="model" :value="model">{{ model }}</option>
             </select>
-            <input v-else v-model="workflowForm.model" required />
+            <input v-else value="由服务端配置的 DeepSeek 默认模型决定" readonly aria-label="DeepSeek 模型" />
           </label>
           <label>最低总分<input v-model.number="workflowForm.minimum_overall_score" type="number" min="0" max="100" /></label>
           <label>最大修订轮数<input v-model.number="workflowForm.max_revision_rounds" type="number" min="0" max="5" /></label>

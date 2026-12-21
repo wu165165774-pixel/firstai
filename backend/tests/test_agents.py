@@ -204,6 +204,7 @@ class NovelAgentTests(
             )
 
         request = llm_manager.chat.await_args.args[1]
+        self.assertIsNone(request.response_format)
         self.assertEqual(
             request.metadata["memory_retrieval_mode"],
             "vector_only",
@@ -213,6 +214,31 @@ class NovelAgentTests(
             result.metadata["memory_retrieval_lanes"][1]["status"],
             "unavailable",
         )
+
+    async def test_novel_agent_forwards_opt_in_json_response_format(
+        self,
+    ) -> None:
+        llm_manager = SimpleNamespace(
+            chat=AsyncMock(return_value=ChatResponse(
+                content='{"ok":true}',
+                model="deepseek-test",
+                provider="deepseek",
+            ))
+        )
+
+        await NovelAgent(llm_manager).run(
+            AgentContext(
+                user_id="user001",
+                novel_id="novel001",
+                instruction='Return {"ok":true}.',
+                use_memory=False,
+                use_canon=False,
+                response_format="json_object",
+            )
+        )
+
+        request = llm_manager.chat.await_args.args[1]
+        self.assertEqual(request.response_format, "json_object")
 
     async def test_novel_agent_injects_memory(
         self,

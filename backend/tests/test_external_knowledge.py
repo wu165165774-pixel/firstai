@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+from sqlite_test_utils import sqlite_connection
 import tempfile
 import unittest
 from pathlib import Path
@@ -144,7 +145,7 @@ class ExternalKnowledgeStorageTests(unittest.IsolatedAsyncioTestCase):
         SQLiteMemoryStorage(self.memory_db_path)
 
         def tables(path: str) -> set[str]:
-            with sqlite3.connect(path) as conn:
+            with sqlite_connection(path) as conn:
                 return {
                     str(row[0])
                     for row in conn.execute(

@@ -63,5 +63,12 @@ class PlannerAgent(LLMSpecializedAgent):
                beats over vague planning language.
             8. Respond in the language requested by the author and
                preserve the language of established novel content.
+            9. Obey foreshadow_planning_contract when supplied. Its
+               chapter cutoff overrides conflicting author_instruction
+               and local plans: after the cutoff, resolve or advance
+               previously seeded foreshadows without first introducing
+               new unresolved promises. In a full-book candidate, plan
+               the first seed before the cutoff and later payoff;
+               a planned registry entry alone is not a prior seed.
             """
         ).strip()

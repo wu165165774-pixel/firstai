@@ -3,6 +3,7 @@ import os
 import sqlite3
 import uuid
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,7 @@ class SQLiteMemoryStorage(BaseMemoryStorage):
 
         self._init_db()
 
+    @contextmanager
     def _get_connection(self):
 
         conn = sqlite3.connect(
@@ -54,7 +56,15 @@ class SQLiteMemoryStorage(BaseMemoryStorage):
 
         conn.row_factory = sqlite3.Row
 
-        return conn
+        try:
+            yield conn
+        except BaseException:
+            conn.rollback()
+            raise
+        else:
+            conn.commit()
+        finally:
+            conn.close()
 
     def _column_exists(
         self,

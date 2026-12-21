@@ -19,6 +19,7 @@ from app.book_review.schemas import (
     BookReviewFindingUpdateResponse,
     BookReviewResponse,
     BookRevisionBranchCreateRequest,
+    BookEditorialRevisionRequest,
     BookRevisionBranchCreateResponse,
     BookRevisionBranchListResponse,
     BookRevisionBranchResponse,
@@ -153,7 +154,7 @@ async def update_book_review_finding(
 )
 async def create_book_revision_branch(
     novel_id: str,
-    payload: BookRevisionBranchCreateRequest,
+    payload: BookRevisionBranchCreateRequest | BookEditorialRevisionRequest,
 ) -> BookRevisionBranchCreateResponse:
     try:
         branch, deduplicated = _branch_service().create(novel_id, payload)

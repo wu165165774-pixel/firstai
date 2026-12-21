@@ -431,6 +431,49 @@ class ConsistencyCheckTests(ConsistencyFixture):
             {"life_state_conflict", "location_conflict"},
         )
 
+    def test_explicit_location_movement_is_a_transition(self) -> None:
+        evidence = "岚离开北塔，沿路下到南门。"
+        result = self.engine.check(
+            self.novel_id,
+            self.request(
+                evidence,
+                [
+                    {
+                        "fact_id": "FACT-LOC-MOVE",
+                        "fact_type": "location",
+                        "subject_entity_id": "char_lan",
+                        "object_entity_id": "loc_gate",
+                        "evidence": evidence,
+                        "change_type": "transition",
+                    }
+                ],
+            ),
+        )
+        self.assertEqual(result.conflicts, [])
+
+    def test_location_intent_alone_does_not_clear_graph_conflict(self) -> None:
+        evidence = "岚要去南门。"
+        result = self.engine.check(
+            self.novel_id,
+            self.request(
+                evidence,
+                [
+                    {
+                        "fact_id": "FACT-LOC-INTENT",
+                        "fact_type": "location",
+                        "subject_entity_id": "char_lan",
+                        "object_entity_id": "loc_gate",
+                        "evidence": evidence,
+                        "change_type": "transition",
+                    }
+                ],
+            ),
+        )
+        self.assertEqual(
+            [item.conflict_type for item in result.conflicts],
+            ["location_conflict"],
+        )
+
     def test_unknown_ambiguous_and_identity_mismatch_are_not_guessed(self) -> None:
         result = self.engine.check(
             self.novel_id,
@@ -492,6 +535,24 @@ class ConsistencyCheckTests(ConsistencyFixture):
             ["knowledge_scope_violation"],
         )
 
+    def test_character_knowledge_transition_accepts_realization_language(self) -> None:
+        result = self.engine.check(
+            self.novel_id,
+            self.request(
+                "祁终于看清北塔盟约的真相。",
+                [
+                    self.relationship_fact(
+                        predicate="realized",
+                        evidence="祁终于看清北塔盟约的真相。",
+                        change_type="transition",
+                        knowledge_scope="CHARACTER_KNOWLEDGE",
+                        knowledge_holder_entity_id="char_qi",
+                    )
+                ],
+            ),
+        )
+        self.assertEqual(result.conflicts, [])
+
     def test_character_knowledge_holder_must_be_canonical_character(self) -> None:
         result = self.engine.check(
             self.novel_id,
@@ -514,6 +575,42 @@ class ConsistencyCheckTests(ConsistencyFixture):
 
 
 class ConsistencyAnalyzeTests(ConsistencyFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_deepseek_structured_extraction_requests_json_mode(self) -> None:
+        candidate = self.relationship_fact()
+        self.llm.chat.return_value = ChatResponse(
+            content=json.dumps({"candidate_facts": [candidate]}),
+            provider="deepseek",
+            model="deepseek-flash",
+            finish_reason="stop",
+        )
+
+        await self.engine.analyze(
+            self.novel_id,
+            ConsistencyAnalyzeRequest(
+                user_id="consistency-user",
+                provider="deepseek",
+                model="deepseek-flash",
+                chapter_number=3,
+                active_entity_ids=["char_lan", "char_qi"],
+                content="岚和祁是敌人。",
+            ),
+        )
+
+        request = self.llm.chat.await_args.args[1]
+        self.assertEqual(request.response_format, "json_object")
+
+    def test_extraction_prompt_requires_movement_evidence_for_location_transition(
+        self,
+    ) -> None:
+        instruction = self.engine._extraction_instruction(
+            "岚离开北塔，沿路抵达南门。",
+            3,
+        )
+        self.assertIn("change_type=transition", instruction)
+        self.assertIn("movement verb and destination", instruction)
+        self.assertIn("岚离开北塔", instruction)
+        self.assertIn("Intent alone", instruction)
+
     async def test_qwen_candidate_is_checked_without_persistence(self) -> None:
         candidate = self.relationship_fact()
         self.llm.chat.return_value = ChatResponse(
@@ -710,8 +807,17 @@ class ConsistencyWorkflowTests(ConsistencyFixture, unittest.IsolatedAsyncioTestC
                 chapter_plan_revision=1,
             )
         )
-        self.assertTrue(result.quality_gate_passed)
+        self.assertTrue(
+            result.quality_gate_passed,
+            (result.quality_gate_reasons, result.review_history),
+        )
         self.assertEqual(result.revision_rounds, 1)
+        conflict_issue = next(
+            issue
+            for issue in result.review_history[0].issues
+            if issue.category == "consistency"
+        )
+        self.assertEqual(conflict_issue.evidence, "岚和祁是敌人。")
         self.assertEqual(
             result.consistency_conflict_history[0][0].conflict_type,
             "relationship_conflict",

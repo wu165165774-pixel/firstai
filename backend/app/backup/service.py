@@ -7,6 +7,7 @@ import shutil
 import sqlite3
 import uuid
 
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -47,6 +48,9 @@ class BackupService:
         "external_knowledge.db",
         "temporal_graph.db",
     )
+    # Candidate checkpoints are not domain authorities, but they must survive
+    # an operational restore when present. Older backups can omit this file.
+    CANDIDATE_SQLITE_FILES = ("blueprint_runs.db",)
     FAISS_PAIRS = {
         "memory_vector": (
             "vector_db/memory.index",
@@ -92,10 +96,10 @@ class BackupService:
     @staticmethod
     def _sqlite_metadata(path: Path) -> tuple[int, int]:
         try:
-            with sqlite3.connect(
+            with closing(sqlite3.connect(
                 f"file:{path.as_posix()}?mode=ro",
                 uri=True,
-            ) as conn:
+            )) as conn:
                 integrity = [
                     str(row[0])
                     for row in conn.execute("PRAGMA integrity_check")
@@ -175,11 +179,11 @@ class BackupService:
         self._ensure_regular_file(source, label="SQLite source")
         target.parent.mkdir(parents=True, exist_ok=True)
         try:
-            with sqlite3.connect(
+            with closing(sqlite3.connect(
                 f"file:{source.as_posix()}?mode=ro",
                 uri=True,
                 timeout=30.0,
-            ) as source_conn, sqlite3.connect(target) as target_conn:
+            )) as source_conn, closing(sqlite3.connect(target)) as target_conn:
                 source_conn.backup(target_conn)
         except sqlite3.DatabaseError as exc:
             raise BackupError(
@@ -220,6 +224,7 @@ class BackupService:
         output_root: str | Path,
         backup_id: str | None = None,
         offline_confirmed: bool = False,
+        blueprint_db_path: str | Path | None = None,
     ) -> BackupCreateResult:
         if not offline_confirmed:
             raise BackupError(
@@ -232,6 +237,28 @@ class BackupService:
         data = raw_data.resolve()
         if not data.is_dir():
             raise BackupError("Data root must be an existing regular directory.")
+
+        blueprint_source = (
+            Path(blueprint_db_path).expanduser()
+            if blueprint_db_path is not None else data / "blueprint_runs.db"
+        )
+        if not blueprint_source.is_absolute():
+            blueprint_source = data / blueprint_source
+        try:
+            blueprint_source.resolve().relative_to(data)
+        except ValueError as exc:
+            raise BackupError("Blueprint database must stay inside the data root.") from exc
+        try:
+            blueprint_relative = blueprint_source.relative_to(data).as_posix()
+        except ValueError as exc:
+            raise BackupError("Blueprint database must stay inside the data root.") from exc
+        # Check every component, including broken symlinks, before deciding
+        # that an optional candidate database is absent.
+        blueprint_source = self._safe_child(data, blueprint_relative)
+        if blueprint_db_path is not None or blueprint_source.exists():
+            self._ensure_regular_file(blueprint_source, label="Blueprint database")
+        if blueprint_source.resolve() in {data / name for name in self.SQLITE_FILES}:
+            raise BackupError("Blueprint database must not be a domain authority.")
 
         raw_output = Path(output_root).expanduser()
         if raw_output.is_symlink():
@@ -254,8 +281,12 @@ class BackupService:
 
         try:
             files_root.mkdir(parents=True)
-            for relative_path in self.SQLITE_FILES:
-                source = self._safe_child(data, relative_path)
+            sqlite_sources = [
+                (name, self._safe_child(data, name)) for name in self.SQLITE_FILES
+            ]
+            if blueprint_source.exists():
+                sqlite_sources.append(("blueprint_runs.db", blueprint_source))
+            for relative_path, source in sqlite_sources:
                 if not source.exists():
                     raise BackupError(
                         f"Required SQLite authority is missing: {relative_path}"
@@ -363,7 +394,7 @@ class BackupService:
 
     def _validate_manifest_layout(self, manifest: BackupManifest) -> None:
         listed = {item.relative_path for item in manifest.files}
-        allowed = set(self.SQLITE_FILES) | set(self.FAISS_FILES)
+        allowed = set(self.SQLITE_FILES) | set(self.CANDIDATE_SQLITE_FILES) | set(self.FAISS_FILES)
         unknown = sorted(listed - allowed)
         if unknown:
             raise BackupError(

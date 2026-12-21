@@ -31,6 +31,8 @@ class OpenAICompatibleProvider(BaseChatProvider):
             "max_completion_tokens",
         ] = "max_tokens",
         reasoning_mode: ReasoningMode = "none",
+        request_timeout_seconds: float = 600.0,
+        max_retries: int = 2,
         client: Any | None = None,
     ) -> None:
         self.model = model
@@ -39,6 +41,8 @@ class OpenAICompatibleProvider(BaseChatProvider):
         self.client = client or AsyncOpenAI(
             api_key=api_key,
             base_url=base_url,
+            timeout=request_timeout_seconds,
+            max_retries=max_retries,
         )
 
     @staticmethod
@@ -76,6 +80,14 @@ class OpenAICompatibleProvider(BaseChatProvider):
                 kwargs["reasoning_effort"] = request.reasoning_effort
             elif request.temperature is not None:
                 kwargs["temperature"] = request.temperature
+            model_name = str(request.model or self.model).strip().lower().rsplit("/", 1)[-1]
+            if request.reasoning_effort == "none" and (
+                model_name == "deepseek" or model_name.startswith("deepseek-")
+            ):
+                # DeepSeek-compatible gateways may still run hidden reasoning
+                # when reasoning_effort is omitted. Disable it explicitly in
+                # the bounded structured-output lane so JSON is not starved.
+                kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
         elif request.temperature is not None:
             kwargs["temperature"] = request.temperature
 

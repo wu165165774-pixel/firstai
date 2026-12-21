@@ -44,6 +44,9 @@ data/*
 
 # Logs
 logs/
+!backend/logs/
+backend/logs/*
+!backend/logs/.gitkeep
 *.log
 
 

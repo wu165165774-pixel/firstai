@@ -228,7 +228,7 @@ async def chat(
             query,
             answer,
             request.provider,
-            request.model or "qwen3:8b"
+            request.model,
         )
 
 

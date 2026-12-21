@@ -1,11 +1,81 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from app.novels.schemas import BookBriefUpdate
 from app.scene_engine.schemas import SceneValidationResult
 from app.workflows.committee import CommitteeQualityVector, ReviewCommitteeReport
+
+
+FIXED_BOOK_BRIEF_FIXTURE_VERSION = "book_brief_fixture_v1"
+SUPPORTED_BOOK_BRIEF_PROFILES = (
+    "mystery",
+    "fantasy",
+    "realism",
+)
+BookBriefProfile = Literal["mystery", "fantasy", "realism"]
+
+
+def fixed_book_brief_digest(
+    profile: BookBriefProfile,
+    brief: BookBriefUpdate,
+) -> str:
+    """Hash author intent without binding it to a runtime project revision."""
+
+    payload = {
+        "fixture_version": FIXED_BOOK_BRIEF_FIXTURE_VERSION,
+        "profile": profile,
+        "brief": brief.model_dump(
+            mode="json",
+            exclude={"expected_project_revision"},
+        ),
+    }
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+class FixedBookBriefFixture(BaseModel):
+    """Versioned, replayable R8 input using the production Book Brief contract."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    fixture_version: Literal["book_brief_fixture_v1"] = (
+        FIXED_BOOK_BRIEF_FIXTURE_VERSION
+    )
+    profile: BookBriefProfile
+    fixture_digest: str = Field(min_length=64, max_length=64)
+    persisted: bool = False
+    writes_performed: bool = False
+    brief: BookBriefUpdate
+
+    @model_validator(mode="after")
+    def enforce_fixture_contract(self) -> "FixedBookBriefFixture":
+        if self.persisted or self.writes_performed:
+            raise ValueError("fixed Book Brief fixtures are read-only")
+        if self.brief.expected_project_revision != 1:
+            raise ValueError(
+                "fixed Book Brief template revision must remain 1"
+            )
+        expected = fixed_book_brief_digest(self.profile, self.brief)
+        if self.fixture_digest != expected:
+            raise ValueError("fixed Book Brief fixture digest mismatch")
+        return self
+
+    def to_update(self, expected_project_revision: int) -> BookBriefUpdate:
+        """Bind the immutable fixture intent to a caller-owned project revision."""
+
+        payload = self.brief.model_dump(mode="json")
+        payload["expected_project_revision"] = expected_project_revision
+        return BookBriefUpdate.model_validate(payload)
 
 
 BenchmarkStatus = Literal[
@@ -34,7 +104,10 @@ class BenchmarkStageMetrics(BaseModel):
 class HumanRating(BaseModel):
     """Optional human score; empty means no human judgement was supplied."""
 
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    model_config = ConfigDict(
+        extra="forbid", str_strip_whitespace=True, strict=True,
+        allow_inf_nan=False,
+    )
 
     reviewer_id: str = Field(min_length=1, max_length=160)
     overall: float = Field(ge=0.0, le=100.0)
@@ -142,6 +215,9 @@ class BenchmarkReport(BaseModel):
             raise ValueError("benchmark reports cannot be persisted as novel state")
         if any(item.persisted or item.writes_performed for item in self.samples):
             raise ValueError("benchmark samples must remain candidate-only")
+        sample_ids = [sample.sample_id for sample in self.samples]
+        if len(sample_ids) != len(set(sample_ids)):
+            raise ValueError("benchmark sample_id values must be unique")
         return self
 
     def with_human_ratings(
@@ -171,10 +247,13 @@ class BenchmarkReport(BaseModel):
         )
         for sample in updated.samples:
             rating = ratings.get(sample.sample_id)
-            if rating is None:
-                continue
-            sample.human_rating = rating
-            if sample.quality_vector is not None:
+            if rating is not None:
+                # Revalidate even model_copy/model_construct inputs before
+                # treating a value as supplied human evidence.
+                sample.human_rating = HumanRating.model_validate(rating.model_dump())
+            sample.calibration_delta = {}
+            rating = sample.human_rating
+            if rating is not None and sample.quality_vector is not None:
                 sample.calibration_delta = {
                     name: round(
                         float(getattr(sample.quality_vector, name))
@@ -231,7 +310,7 @@ def _aggregate(samples: list[BenchmarkSampleReport]) -> BenchmarkAggregate:
         name: round(sum(float(getattr(vector, name)) for vector in vectors) / len(vectors), 4)
         for name in vector_names
     } if vectors else {}
-    rated = [item for item in samples if item.human_rating and item.calibration_delta]
+    rated = [item for item in samples if item.human_rating is not None]
     average_delta = {
         name: round(
             sum(item.calibration_delta[name] for item in rated if name in item.calibration_delta)

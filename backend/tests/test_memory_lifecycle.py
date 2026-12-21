@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+from sqlite_test_utils import sqlite_connection
 import tempfile
 import unittest
 
@@ -69,7 +70,7 @@ class MemoryLifecycleMigrationTests(unittest.IsolatedAsyncioTestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             db_path = str(Path(directory) / "memory.db")
-            with sqlite3.connect(db_path) as conn:
+            with sqlite_connection(db_path) as conn:
                 conn.execute(
                     """
                     CREATE TABLE memories (
@@ -111,7 +112,7 @@ class MemoryLifecycleMigrationTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(memories[0].revision, 1)
 
-            with sqlite3.connect(db_path) as conn:
+            with sqlite_connection(db_path) as conn:
                 tables = {
                     row[0]
                     for row in conn.execute(

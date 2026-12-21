@@ -1,6 +1,7 @@
 import io
 import json
 import sqlite3
+from sqlite_test_utils import sqlite_connection
 import tempfile
 import unittest
 
@@ -35,7 +36,7 @@ class BackupRestoreTests(unittest.TestCase):
     def _create_authoritative_data(self) -> None:
         for index, name in enumerate(BackupService.SQLITE_FILES, start=1):
             path = self.data_root / name
-            with sqlite3.connect(path) as conn:
+            with sqlite_connection(path) as conn:
                 conn.execute(
                     "CREATE TABLE sample (id INTEGER PRIMARY KEY, value TEXT)"
                 )
@@ -88,6 +89,101 @@ class BackupRestoreTests(unittest.TestCase):
                 output_root=self.output_root,
                 backup_id="not-confirmed",
             )
+
+    def _create_blueprint_run(self, filename: str):
+        from app.blueprints.schemas import BlueprintGenerateRequest, BlueprintSourceRevisions
+        from app.blueprints.storage import BlueprintRunStorage
+        from app.novels.schemas import BookBrief
+
+        path = self.data_root / filename
+        storage = BlueprintRunStorage(db_path=str(path))
+        brief = BookBrief(
+            novel_id="novel-1", project_revision=2, title="恢复检查",
+            genre="悬疑", premise="调查一次事故", language="zh-CN",
+            target_word_count=80000, is_ready_for_outline=True,
+            updated_at="2026-11-28T00:00:00Z",
+        )
+        run, reused = storage.create(
+            novel_id=brief.novel_id, user_id="author-1", book_brief=brief,
+            source_revisions=BlueprintSourceRevisions(
+                project_revision=2, story_bible_revision=1, novel_plan_revision=1,
+            ),
+            request=BlueprintGenerateRequest(user_id="author-1"),
+            idempotency_key="recoverable-blueprint",
+        )
+        self.assertFalse(reused)
+        return run
+
+    def test_backup_restore_preserves_real_blueprint_checkpoint_and_events(self) -> None:
+        from app.blueprints.storage import BlueprintRunStorage
+
+        run = self._create_blueprint_run("blueprint_runs.db")
+        backup = self._backup()
+        self.assertEqual(self.service.verify(backup).checked_files, 10)
+        restored_root = self.root / "with-blueprint"
+        self.service.restore(backup_dir=backup, target_root=restored_root, execute=True)
+        restored = BlueprintRunStorage(db_path=str(restored_root / "blueprint_runs.db"))
+        self.assertEqual(
+            restored.get(run.novel_id, run.run_id, run.user_id).model_dump(),
+            run.model_dump(),
+        )
+        replay, reused = restored.create(
+            novel_id=run.novel_id, user_id=run.user_id, book_brief=run.book_brief,
+            source_revisions=run.source_revisions, request=run.request,
+            idempotency_key="recoverable-blueprint",
+        )
+        self.assertTrue(reused)
+        self.assertEqual(replay.run_id, run.run_id)
+
+    def test_custom_blueprint_filename_is_normalized_without_losing_checkpoint(self) -> None:
+        from app.blueprints.storage import BlueprintRunStorage
+
+        run = self._create_blueprint_run("blueprint_runs_20261128T051920.db")
+        result = self.service.create(
+            data_root=self.data_root, output_root=self.output_root,
+            backup_id="custom-blueprint", offline_confirmed=True,
+            blueprint_db_path="blueprint_runs_20261128T051920.db",
+        )
+        self.assertTrue((result.backup_dir / "files" / "blueprint_runs.db").is_file())
+        self.assertNotIn(str(self.data_root), result.manifest.model_dump_json())
+        restored_root = self.root / "custom-restored"
+        self.service.restore(backup_dir=result.backup_dir, target_root=restored_root, execute=True)
+        restored = BlueprintRunStorage(db_path=str(restored_root / "blueprint_runs.db"))
+        self.assertEqual(restored.get(run.novel_id, run.run_id, run.user_id).model_dump(), run.model_dump())
+
+    def test_explicit_blueprint_must_exist_and_stay_inside_data_root(self) -> None:
+        for candidate in (self.root / "outside.db", self.data_root / "missing.db", self.data_root / "novels.db"):
+            with self.subTest(path=candidate):
+                with self.assertRaises(BackupError):
+                    self.service.create(
+                        data_root=self.data_root, output_root=self.output_root,
+                        backup_id="rejected", offline_confirmed=True,
+                        blueprint_db_path=candidate,
+                    )
+        self.assertFalse(self.output_root.exists())
+
+    def test_tampered_blueprint_backup_cannot_be_restored(self) -> None:
+        self._create_blueprint_run("blueprint_runs.db")
+        backup = self._backup()
+        with sqlite_connection(backup / "files" / "blueprint_runs.db") as conn:
+            conn.execute("UPDATE blueprint_runs SET status = 'cancelled'")
+        target = self.root / "must-not-restore"
+        with self.assertRaisesRegex(BackupError, "checksum|size mismatch"):
+            self.service.restore(backup_dir=backup, target_root=target, execute=True)
+        self.assertFalse(target.exists())
+
+    def test_cli_includes_custom_blueprint_database(self) -> None:
+        self._create_blueprint_run("candidate.db")
+        captured = io.StringIO()
+        with redirect_stdout(captured):
+            exit_code = backup_cli_main([
+                "create", "--data-root", str(self.data_root),
+                "--output-root", str(self.output_root), "--backup-id", "cli-candidate",
+                "--blueprint-db", "candidate.db", "--confirm-offline",
+            ])
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(json.loads(captured.getvalue())["checked_files"], 10)
+        self.assertTrue((self.output_root / "cli-candidate" / "files" / "blueprint_runs.db").is_file())
 
     def test_create_captures_authorities_and_manifest_only(self) -> None:
         backup_dir = self._backup()
@@ -177,7 +273,7 @@ class BackupRestoreTests(unittest.TestCase):
         )
         self.assertFalse(restored.dry_run)
         self.assertEqual(restored.restored_files, 9)
-        with sqlite3.connect(restore_root / "novels.db") as conn:
+        with sqlite_connection(restore_root / "novels.db") as conn:
             value = conn.execute("SELECT value FROM sample").fetchone()[0]
         self.assertEqual(value, "value-1")
         self.assertEqual(

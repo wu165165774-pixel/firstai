@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import sqlite3
+from sqlite_test_utils import sqlite_connection
 import unittest
 import zipfile
 
@@ -181,7 +182,7 @@ class NovelExportTests(ManuscriptFixture, unittest.TestCase):
             exporter.export(self.project.novel_id)
 
     def test_accepted_content_hash_mismatch_is_rejected(self) -> None:
-        with sqlite3.connect(self.novel_db) as conn:
+        with sqlite_connection(self.novel_db) as conn:
             conn.execute(
                 """
                 UPDATE manuscript_revisions

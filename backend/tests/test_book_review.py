@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -10,6 +11,7 @@ from app.book_review.branch_service import BookRevisionBranchService
 from app.book_review.branch_storage import BookRevisionBranchStorage
 from app.book_review.coordinator_worker import BookRevisionCoordinatorWorker
 from app.book_review.schemas import (
+    BookEditorialRevisionRequest,
     BookRevisionAssessmentActionRequest,
     BookRevisionAssessmentBatchRequest,
     BookRevisionActionCoordinatorAdvanceRequest,
@@ -22,6 +24,7 @@ from app.book_review.schemas import (
 from app.book_review.service import BookReviewService
 from app.manuscripts.schemas import ManuscriptAcceptRequest
 from app.manuscripts.storage import ManuscriptConflictError
+from app.novels.schemas import ChapterPlanUpdate, StoryArcUpdate
 from app.workflows.async_queue import WorkflowAsyncQueue
 from app.workflows.grounding import (
     ChapterWorkflowGroundingConflictError,
@@ -32,6 +35,295 @@ from test_manuscripts import ManuscriptFixture
 
 
 class BookReviewTests(ManuscriptFixture, unittest.TestCase):
+    def test_public_operation_conflicting_with_plan_blocks_freeze_even_after_chapter_approval(self):
+        beat = self.chapter_two.scene_beats[0]
+        mandate = "由她携原手机在众人视线外操作，播放一次。"
+        self.chapter_two = self.novel_service.update_chapter_plan(
+            self.project.novel_id, self.chapter_two.chapter_plan_id,
+            ChapterPlanUpdate(expected_revision=self.chapter_two.revision,
+                              scene_beats=[beat.model_copy(update={"summary": mandate})]),
+        )
+        self._accept(self.chapter_one, self._long_content("前章核对资料")[:1200])
+        conflict = "她取出手机，在里面大家看得见的地方按下播放键。"
+        self._accept(self.chapter_two, "她点头。\n\n" + conflict + "\n" + "乙" * 1160)
+        reviews = BookReviewService(novel_service=self.novel_service, manuscript_service=self.service,
+                                    workflow_storage=self.workflow_storage)
+        report = reviews.review(self.project.novel_id)
+        self.assertEqual(report.status, "review_required")
+        finding, = report.findings
+        self.assertEqual(finding.code, "visible_device_operation")
+        self.assertEqual(finding.expected, mandate)
+        self.assertEqual(finding.observed, {"paragraph": 2, "excerpt": conflict})
+
+    def test_unchanged_registration_with_two_times_routes_to_revision(self):
+        self.chapter_two = self.novel_service.update_chapter_plan(
+            self.project.novel_id, self.chapter_two.chapter_plan_id,
+            ChapterPlanUpdate(expected_revision=self.chapter_two.revision,
+                              continuity_dependencies=["听证室场次仍按本人登记进行。"]),
+        )
+        self._accept(self.chapter_one, "听证登记完成。\n下周二晚上七点到八点，排上了。\n" + "甲" * 1180)
+        self._accept(self.chapter_two, "医院改期得本人。\n登记的是社区听证室，下午四点到六点。\n" + "乙" * 1180)
+        reviews = BookReviewService(novel_service=self.novel_service, manuscript_service=self.service,
+                                    workflow_storage=self.workflow_storage)
+        novel = self.project.novel_id
+        report = reviews.review(novel)
+        self.assertEqual(report.status, "review_required")
+        self.assertEqual(report.summary.review_required_chapters, [2])
+        finding, = report.findings
+        self.assertEqual(finding.code, "registered_schedule_changed")
+        self.assertEqual(finding.expected["paragraph"], 2)
+        self.assertEqual(finding.observed["slot"], "四点到六点")
+        self.assertEqual(finding.finding_id, reviews.review(novel).findings[0].finding_id)
+        service = BookRevisionBranchService(novel_service=self.novel_service, manuscript_service=self.service,
+                                            review_service=reviews, storage=BookRevisionBranchStorage(self.novel_db))
+        branch, _ = service.create(novel, BookRevisionBranchCreateRequest(
+            snapshot_token=report.snapshot_token, expected_project_revision=report.project_revision,
+            finding_ids=[finding.finding_id], idempotency_key="schedule-review",
+        ))
+        self.assertEqual(branch.impact.direct_chapter_numbers, [2])
+
+    def test_schedule_check_distinguishes_offers_meetings_and_oral_corrections(self):
+        from app.workflows.continuity_sources import registered_slot_change
+        earlier = "听证登记完成。\n晚上七点到八点，排上了。"
+        later = "登记的是听证室，下午四点到六点。"
+        deps = ["听证场次仍按原登记进行。"]
+        for old, new in (
+            ("听证室七点到八点有一格。", later),
+            ("听证室七点到八点可以，或者九点到十点。", later),
+            (earlier, "昨天说的是九点，登记的是听证室七点到八点。"),
+            (earlier, "听证已改期，逐一通知了居民。\n" + later),
+            (earlier, "登记的是另一场讲座，下午四点到六点。"),
+            (earlier, "登记的是听证室，19:00到20:00。"),
+        ):
+            with self.subTest(new=new):
+                self.assertIsNone(registered_slot_change(deps, {16: old, 18: new}, 18))
+        self.assertIsNone(registered_slot_change([], {16: earlier, 18: later}, 18))
+
+    def test_next_chapter_checking_yesterdays_registered_copy_cannot_revert_an_interval(self):
+        from app.workflows.continuity_sources import registered_slot_change
+        earlier = "登记的是社区听证室，晚上七点到八点。"
+        opening = "她走进听证室。\n她对照登记表复印件，四点到六点，又看了看昨天抄下的时段。"
+
+        def compare(body, dep="承接第十八章记录", prior=earlier):
+            return registered_slot_change([dep], {18: prior, 19: body}, 19,
+                                          previous_dependencies=["听证室场次仍按登记走。"])
+
+        before, after = compare(opening)
+        self.assertEqual((before["paragraph"], after["paragraph"]), (1, 2))
+        self.assertEqual(after["slot"], "四点到六点")
+        self.assertEqual(compare(opening, prior=earlier + "她问：“谁做记录？”"), (
+            {**before, "excerpt": earlier + "她问：“谁做记录？”"}, after,
+        ))
+        self.assertIsNone(compare(opening, prior=earlier.rstrip("。") + "可以吗？"))
+        prior = "明天晚上七点到八点，听证室，我来核登记。"
+        self.assertIsNone(compare(opening, prior=prior))
+        self.assertEqual(compare(opening, prior=prior + "\n他拿出登记表。")[0]["slot"], "七点到八点")
+        two_lines = "登记表摊在桌上。答复核对，明天七点到八点。\n他翻过登记表：“社区听证室。”"
+        self.assertEqual(compare(opening, prior=two_lines)[0]["paragraph"], 1)
+        self.assertIsNone(compare(opening, prior=two_lines.replace("社区听证室", "另有听证室")))
+        self.assertIsNone(compare(opening, dep="承接第十七章"))
+        self.assertIsNone(compare(opening.replace("昨天", "上月")))
+        self.assertIsNone(compare(opening.replace("四点到六点", "七点到八点")))
+        self.assertIsNone(compare(opening.replace("登记表", "另一场的登记表")))
+        self.assertIsNone(compare(opening.replace("听证", "面试")))
+        self.assertIsNone(compare(opening, prior="周二听证室七点到八点有一格。"))
+        self.assertIsNone(compare(opening + "\n听证时段已改期，昨天通知全体。"))
+
+    def test_explicit_recall_of_single_playback_keeps_its_period(self):
+        from app.workflows.continuity_sources import playback_period_change
+        link = "承接第十九章：录音已在听证室用原手机播放一次。"
+        text = "社区听证室。\n按登记，晚上七点到八点。\n她播放了录音。"
+        later = "下午放录音那部手机，还在你手里？"
+
+        def compare(after=later, before=text, dependency=link):
+            return playback_period_change([dependency], {19: before, 20: after}, 20)
+
+        earlier, recalled = compare()
+        self.assertEqual((earlier["paragraph"], earlier["period"]), (2, "晚上"))
+        self.assertEqual((recalled["paragraph"], recalled["period"]), (1, "下午"))
+        self.assertIsNone(compare(later.replace("下午", "晚上")))
+        self.assertIsNone(compare(dependency="承接第19章：她在听证室听过录音。"))
+        self.assertIsNone(compare("不是下午放录音。"))
+        self.assertIsNone(compare("她下午领了药，问起播放录音的手机。"))
+        self.assertIsNone(compare(before=text + "\n听证登记改期。"))
+        self.assertIsNone(compare(before=text.replace("晚上", "")))
+        self.assertIsNone(compare(before=text.replace("听证室", "会议室")))
+        for short in ("周二晚", "星期六晚", "当晚", "明晚"):
+            with self.subTest(short=short):
+                booked = text.replace("晚上", short)
+                self.assertEqual(compare(before=booked)[0]["period"], "晚上")
+                self.assertIsNone(compare(later.replace("下午", "今晚"), before=booked))
+                self.assertEqual(compare(later.replace("下午", "昨晚"),
+                                         before=text.replace("晚上", "下午"))[1]["period"], "晚上")
+        for vague in ("最晚", "早晚", "晚"):
+            self.assertIsNone(compare(before=text.replace("晚上", vague)))
+
+    def test_missing_or_broken_review_evidence_cannot_freeze_a_complete_book(self):
+        self._accept(self.chapter_one, self._long_content("第一章推进")[:1200])
+        self._accept(self.chapter_two, self._long_content("第二章推进")[:1200])
+        reviews = BookReviewService(
+            novel_service=self.novel_service, manuscript_service=self.service,
+            workflow_storage=self.workflow_storage,
+        )
+        self.assertEqual(reviews.review(self.project.novel_id).status, "pass")
+        scores = {key: 90 for key in (
+            "continuity", "character_consistency", "world_consistency", "plot_logic",
+            "prose_quality", "pacing", "emotion", "originality", "overall",
+        )}
+        for committee in ({}, [], {"quality_vector": scores},
+                          {"decision": "pass", "quality_vector": scores, "findings": "bad"}):
+            run = {"workflow_status": "completed", "result": {"committee_report": committee}}
+            with self.subTest(committee=committee), patch.object(self.workflow_storage, "get_run", return_value=run):
+                report = reviews.review(self.project.novel_id)
+                self.assertEqual(report.status, "review_required")
+                self.assertEqual(report.summary.quality_missing_chapters, [1, 2])
+        with patch.object(self.workflow_storage, "get_run", side_effect=KeyError("missing")):
+            report = reviews.review(self.project.novel_id)
+            self.assertEqual(report.status, "review_required")
+            self.assertEqual(report.summary.quality_missing_chapters, [1, 2])
+
+    def test_committee_score_below_threshold_is_not_rounded_up_before_review(self):
+        self._accept(self.chapter_one, self._long_content("第一章推进")[:1200])
+        scores = {key: 90 for key in (
+            "continuity", "character_consistency", "world_consistency", "plot_logic",
+            "prose_quality", "pacing", "emotion", "originality",
+        )}
+        run = {"workflow_status": "completed", "result": {
+            "committee_report": {"decision": "pass", "quality_vector": {**scores, "overall": 79.99999}},
+        }}
+        with patch.object(self.workflow_storage, "get_run", return_value=run):
+            report = BookReviewService(
+                novel_service=self.novel_service, manuscript_service=self.service,
+            ).review(self.project.novel_id)
+        self.assertIn("chapter_quality_dimension_below_threshold", [f.code for f in report.findings])
+
+    def test_incomplete_review_does_not_age_obligations_through_unwritten_plans(self):
+        self._accept(self.chapter_one, "甲" * 1200)
+        reviews = BookReviewService(novel_service=self.novel_service, manuscript_service=self.service,
+                                    workflow_storage=self.workflow_storage)
+        state = reviews.story_state_service
+        with patch.object(state, "obligation_report", wraps=state.obligation_report) as check:
+            report = reviews.review(self.project.novel_id)
+            check.assert_called_once_with(self.project.novel_id, as_of_chapter=1)
+            self.assertEqual(report.status, "not_ready")
+            self.assertEqual(report.summary.missing_acceptance_chapters, [2])
+            self._accept(self.chapter_two, "乙" * 1200)
+            reviews.review(self.project.novel_id)
+            check.assert_called_with(self.project.novel_id, as_of_chapter=2)
+
+    def test_length_revision_uses_frozen_source_and_enforces_book_review_limits(self):
+        self._accept(self.chapter_one, "甲" * 1441)
+        self._accept(self.chapter_two, "乙" * 900)
+        reviews = BookReviewService(novel_service=self.novel_service, manuscript_service=self.service,
+                                    workflow_storage=self.workflow_storage)
+        report = reviews.review(self.project.novel_id)
+        service = BookRevisionBranchService(novel_service=self.novel_service, manuscript_service=self.service,
+                                            review_service=reviews, storage=BookRevisionBranchStorage(self.novel_db))
+        novel = self.project.novel_id
+        branch, _ = service.create(novel, BookRevisionBranchCreateRequest(
+            snapshot_token=report.snapshot_token, expected_project_revision=report.project_revision,
+            finding_ids=[f.finding_id for f in report.findings if f.code == "chapter_word_count_out_of_range"],
+            idempotency_key="length-repair",
+        ))
+        tasks = service.execution_plan(novel, branch.branch_id).tasks
+        self.assertEqual([t.chapter_number for t in tasks], [1, 2])
+        grounding = ChapterWorkflowGroundingService(
+            self.novel_service, manuscript_storage=self.manuscript_storage, workflow_storage=self.workflow_storage,
+        )
+        for task in tasks:
+            request = ChapterWorkflowRequest(
+                user_id=self.project.user_id, novel_id=novel, instruction=task.instruction,
+                chapter_plan_id=task.chapter_plan_id, chapter_plan_revision=task.chapter_plan_revision,
+            )
+            prepared = service.prepare_workflow_request(novel, branch.branch_id, task.task_id, request)
+            self.assertEqual(bool(prepared.metadata.get("book_revision_compact_output_contract")),
+                             task.chapter_number == 1)
+            self.assertIn("最多 1440", prepared.instruction)
+            resolved = grounding.resolve(prepared)
+            self.assertEqual(resolved.book_length_floor is not None, task.chapter_number == 1)
+            boundary = resolved.metadata["chapter_boundary_contract"]
+            self.assertEqual(boundary["minimum_non_whitespace_characters"], 1200)
+            self.assertEqual(boundary["maximum_non_whitespace_characters"], 1440)
+            prepared.metadata["chapter_boundary_contract"] = {
+                "maximum_non_whitespace_characters": 1350, "required_terms": ["保留"],
+            }
+            tighter = grounding.resolve(prepared).metadata["chapter_boundary_contract"]
+            self.assertEqual(tighter["maximum_non_whitespace_characters"], 1350)
+            self.assertEqual(tighter["required_terms"], ["保留"])
+            prepared.metadata["chapter_boundary_contract"] = {"minimum_non_whitespace_characters": 1500}
+            with self.assertRaisesRegex(ChapterWorkflowGroundingConflictError, "length window"):
+                grounding.resolve(prepared)
+
+    def test_length_only_finding_marks_the_chapter_and_arc_for_review(self):
+        self._accept(self.chapter_one, "甲" * 1441)
+        self._accept(self.chapter_two, "乙" * 1440)
+        report = BookReviewService(
+            novel_service=self.novel_service, manuscript_service=self.service,
+            workflow_storage=self.workflow_storage,
+        ).review(self.project.novel_id)
+        self.assertEqual(report.summary.review_required_chapters, [1])
+        self.assertEqual([item.review_required for item in report.chapters], [True, False])
+        self.assertEqual(report.arcs[0].status, "review_required")
+        self.assertIn("chapter_word_count_out_of_range", [item.code for item in report.findings])
+        self.assertNotIn("chapter_review_required", [item.code for item in report.findings])
+
+    def test_low_chapter_score_is_not_hidden_by_book_average(self):
+        self._accept(self.chapter_one, self._long_content("第一章推进")[:1200])
+        self._accept(self.chapter_two, self._long_content("第二章推进")[:1200])
+        vector = {key: 95 for key in (
+            "continuity", "character_consistency", "world_consistency",
+            "plot_logic", "prose_quality", "pacing", "emotion",
+            "originality", "overall",
+        )}
+        low_vector = {**vector, "pacing": 60, "overall": 75}
+        runs = [
+            {"workflow_status": "completed", "result": {"committee_report": {
+                "decision": "pass", "quality_vector": quality,
+                "findings": [], "critic_failures": [], "hard_gate_failures": [],
+            }}}
+            for quality in (low_vector, vector)
+        ]
+        with patch.object(self.workflow_storage, "get_run", side_effect=runs):
+            report = BookReviewService(
+                novel_service=self.novel_service, manuscript_service=self.service,
+                workflow_storage=self.workflow_storage,
+            ).review(self.project.novel_id)
+        self.assertEqual(report.summary.quality_vector["pacing"], 77.5)
+        self.assertEqual(report.summary.quality_vector["overall"], 85)
+        self.assertEqual(report.summary.review_required_chapters, [1])
+        self.assertTrue(report.chapters[0].review_required)
+        self.assertEqual(report.arcs[0].status, "review_required")
+        self.assertEqual({item.path for item in report.findings
+                          if item.code == "chapter_quality_dimension_below_threshold"}, {
+            "chapters[1].quality_vector.pacing",
+            "chapters[1].quality_vector.overall",
+        })
+
+    def test_incomplete_or_invalid_committee_scores_require_review(self):
+        self._accept(self.chapter_one, self._long_content("第一章推进"))
+        valid = {key: 90 for key in (
+            "continuity", "character_consistency", "world_consistency",
+            "plot_logic", "prose_quality", "pacing", "emotion",
+            "originality", "overall",
+        )}
+        for value in (None, float("nan"), float("inf"), -1, 101, True, "broken"):
+            with self.subTest(value=value):
+                vector = {**valid, "pacing": value}
+                run = {"workflow_status": "completed", "result": {"committee_report": {
+                    "decision": "pass", "quality_vector": vector,
+                }}}
+                with patch.object(self.workflow_storage, "get_run", return_value=run):
+                    report = BookReviewService(
+                        novel_service=self.novel_service, manuscript_service=self.service,
+                        workflow_storage=self.workflow_storage,
+                    ).review(self.project.novel_id)
+                self.assertEqual(report.summary.quality_missing_chapters, [1])
+                self.assertEqual(report.summary.review_required_chapters, [1])
+                self.assertNotIn("pacing", report.chapters[0].quality_vector)
+                self.assertEqual(report.summary.quality_evaluated_chapters, 0)
+                self.assertTrue(any(item.code == "quality_evidence_missing"
+                                    for item in report.findings))
+
     @staticmethod
     def _long_content(label: str) -> str:
         return (f"{label}。" * 260).strip()
@@ -436,6 +728,83 @@ class BookReviewTests(ManuscriptFixture, unittest.TestCase):
         self.assertTrue(finding.blocking)
         self.assertEqual(report.status, "not_ready")
 
+    def test_book_review_verified_historical_source_survives_arc_refresh(self):
+        self._accept(self.chapter_one, self._long_content("第一章推进"))
+        self.novel_service.update_story_arc(
+            self.project.novel_id, self.arc.arc_id,
+            StoryArcUpdate(
+                expected_revision=self.arc.revision,
+                target_chapter_end=2,
+                closing_state="第二章结束后关闭弧段。",
+            ),
+        )
+        self.novel_service.update_chapter_plan(
+            self.project.novel_id, self.chapter_one.chapter_plan_id,
+            ChapterPlanUpdate(
+                expected_revision=self.chapter_one.revision,
+                metadata={"source_revision_refresh_round": 1},
+            ),
+        )
+        report = BookReviewService(
+            novel_service=self.novel_service,
+            manuscript_service=self.service,
+            workflow_storage=self.workflow_storage,
+        ).review(self.project.novel_id)
+        self.assertFalse(any(
+            item.code == "accepted_source_mismatch" for item in report.findings
+        ))
+
+    def test_book_review_changed_chapter_contract_still_blocks_historical_source(self):
+        self._accept(self.chapter_one, self._long_content("第一章推进"))
+        self.novel_service.update_chapter_plan(
+            self.project.novel_id, self.chapter_one.chapter_plan_id,
+            ChapterPlanUpdate(
+                expected_revision=self.chapter_one.revision,
+                objective="改写第一章目标。",
+            ),
+        )
+        report = BookReviewService(
+            novel_service=self.novel_service,
+            manuscript_service=self.service,
+            workflow_storage=self.workflow_storage,
+        ).review(self.project.novel_id)
+        finding = next(
+            item for item in report.findings
+            if item.code == "accepted_source_mismatch"
+        )
+        self.assertTrue(finding.blocking)
+
+    def test_book_review_counts_non_whitespace_chapter_characters(self):
+        content = ("潮位上升。\n\n" * 260).strip()
+        self._accept(self.chapter_one, content)
+        report = BookReviewService(
+            novel_service=self.novel_service,
+            manuscript_service=self.service,
+            workflow_storage=self.workflow_storage,
+        ).review(self.project.novel_id)
+        self.assertEqual(
+            report.chapters[0].actual_word_count,
+            sum(not char.isspace() for char in content),
+        )
+
+    def test_book_review_allows_target_retune_without_changing_chapter_story(self):
+        self._accept(self.chapter_one, self._long_content("第一章推进"))
+        self.novel_service.update_chapter_plan(
+            self.project.novel_id, self.chapter_one.chapter_plan_id,
+            ChapterPlanUpdate(
+                expected_revision=self.chapter_one.revision,
+                target_word_count=1400,
+            ),
+        )
+        report = BookReviewService(
+            novel_service=self.novel_service,
+            manuscript_service=self.service,
+            workflow_storage=self.workflow_storage,
+        ).review(self.project.novel_id)
+        self.assertFalse(any(
+            item.code == "accepted_source_mismatch" for item in report.findings
+        ))
+
     def test_book_review_revision_guard_and_api_route(self):
         report_service = BookReviewService(
             novel_service=self.novel_service,
@@ -705,6 +1074,44 @@ class BookReviewTests(ManuscriptFixture, unittest.TestCase):
         self.assertTrue(deduplicated)
         self.assertEqual(duplicate.branch_id, branch.branch_id)
 
+    def test_revision_task_instruction_preserves_plan_boundary_and_terminal_closing(self):
+        repeated = "重复段落" * 50
+        self._accept(self.chapter_one, repeated)
+        self._accept(self.chapter_two, repeated)
+        review_service = BookReviewService(
+            novel_service=self.novel_service,
+            manuscript_service=self.service,
+            workflow_storage=self.workflow_storage,
+        )
+        report = review_service.review(self.project.novel_id)
+        finding = next(
+            item for item in report.findings
+            if item.code == "cross_chapter_exact_repetition"
+        )
+        branch_service = BookRevisionBranchService(
+            novel_service=self.novel_service,
+            manuscript_service=self.service,
+            review_service=review_service,
+            storage=BookRevisionBranchStorage(self.novel_db),
+        )
+        branch, _ = branch_service.create(
+            self.project.novel_id,
+            BookRevisionBranchCreateRequest(
+                snapshot_token=report.snapshot_token,
+                expected_project_revision=report.project_revision,
+                finding_ids=[finding.finding_id],
+                instruction="只压缩重复，保持原章节收束。",
+                idempotency_key="revision-instruction-contract",
+            ),
+        )
+        task = branch_service.execution_plan(
+            self.project.novel_id, branch.branch_id
+        ).tasks[0]
+        self.assertIn("不得新增计划外观察", task.instruction)
+        self.assertIn("closing_state", task.instruction)
+        self.assertIn("只保留一次完整呈现", task.instruction)
+        self.assertIn("不得追加离场、下一步或解释", task.instruction)
+
     def test_post_acceptance_assessment_is_read_only_before_candidate_acceptance(self):
         repeated = "重复段落" * 50
         self._accept(self.chapter_one, repeated)
@@ -896,6 +1303,72 @@ class BookReviewTests(ManuscriptFixture, unittest.TestCase):
         self.assertEqual(len(continuity.report_digest), 64)
         self.assertTrue(continuity.candidate_only)
         self.assertFalse(continuity.writes_performed)
+
+    def test_editorial_branch_requires_exact_citations_and_preserves_report(self):
+        one, two = "我一次都没有去过那里。", "我那一次就坐在靠窗的位置。"
+        self._accept(self.chapter_one, (one + "\n\n" + "甲" * 1200)[:1202])
+        self._accept(self.chapter_two, ("乙" * 1188 + "\n" + two))
+        novel = self.project.novel_id
+        reviews = BookReviewService(novel_service=self.novel_service, manuscript_service=self.service,
+                                    workflow_storage=self.workflow_storage)
+        service = BookRevisionBranchService(novel_service=self.novel_service, manuscript_service=self.service,
+                                             review_service=reviews, storage=BookRevisionBranchStorage(self.novel_db))
+        report = reviews.review(novel)
+        self.assertEqual(report.status, "pass")
+        a = dict(chapter_number=1, paragraph=1, quote=one)
+        b = dict(chapter_number=2, paragraph=2, quote=two)
+        inputs = dict(snapshot_token=report.snapshot_token, expected_project_revision=report.project_revision,
+                      chapter_number=1, observation="同一人的两份陈述没有解释差异。", citations=[a, b],
+                      instruction="核实第一处陈述，不提前剧透。", idempotency_key="editor-check")
+        def request(**kwargs):
+            return BookEditorialRevisionRequest.model_validate({**inputs, **kwargs})
+        for citations in ([a, a], [b, a], [a], [a, {**a, "paragraph": 2}]):
+            with self.subTest(citations=citations), self.assertRaises(ValueError):
+                request(citations=citations)
+        for edit in (dict(snapshot_token="stale"), dict(citations=[a, {**b, "quote": one}]),
+                     dict(citations=[a, {**b, "paragraph": 1}]),
+                     dict(citations=[a, {**b, "quote": "乙" * 12, "paragraph": 1}])):
+            with self.subTest(edit=edit), self.assertRaises(RuntimeError):
+                service.create(novel, request(**edit))
+        self.assertEqual(service.list(novel), [])
+        branch, duplicate = service.create(novel, request())
+        self.assertFalse(duplicate)
+        self.assertTrue(service.create(novel, request())[1])
+        self.assertEqual(branch.impact.direct_chapter_numbers, [1])
+        self.assertEqual(branch.impact.continuity_recheck_chapters, [1, 2])
+        self.assertEqual(reviews.review(novel).findings, report.findings)
+        task, = service.execution_plan(novel, branch.branch_id).tasks
+        self.assertEqual(task.status, "ready")
+        self.assertIn(one, task.instruction)
+        self.assertNotIn(two, task.instruction)
+        self.assertEqual(task.editorial_paragraphs, [1])
+        request_payload = ChapterWorkflowRequest(
+            novel_id=novel, user_id=self.project.user_id, instruction=task.instruction,
+            chapter_plan_id=task.chapter_plan_id, chapter_plan_revision=task.chapter_plan_revision,
+            provider="deepseek", auto_rewrite=False, max_revision_rounds=0,
+        )
+        prepare = lambda req: service.prepare_workflow_request(novel, branch.branch_id, task.task_id, req)
+        prepared = prepare(request_payload)
+        self.assertNotIn("book_revision_passages", request_payload.metadata)
+        self.assertFalse(task.matches_editorial_scope(request_payload.metadata))
+        self.assertTrue(task.matches_editorial_scope(prepared.metadata))
+        self.assertEqual(prepared, prepare(prepared))
+        span, = prepared.metadata["book_revision_passages"]["spans"]
+        self.assertEqual((span["start"], span["end"], span["aim"]), (1, 1, len(one)))
+        span["end"] = 2
+        with self.assertRaisesRegex(RuntimeError, "cited paragraphs"):
+            prepare(prepared)
+        with self.assertRaises(RuntimeError):
+            service.create(novel, request(observation="替换原编辑意见后不能复用相同幂等键。"))
+        original = self.service.get_chapter
+        def drift(novel_id, chapter_id):
+            result = original(novel_id, chapter_id)
+            if result.chapter.chapter_number == 2:
+                result.accepted.content += "!"
+            return result
+        with patch.object(self.service, "get_chapter", side_effect=drift):
+            task, = service.execution_plan(novel, branch.branch_id).tasks
+            self.assertIn("editorial_source_changed", [b.code for b in task.blockers])
 
     def test_revision_branch_rejects_stale_snapshot_and_unknown_finding(self):
         self._accept(self.chapter_one, self._long_content("第一章推进"))
@@ -2180,6 +2653,163 @@ class BookReviewTests(ManuscriptFixture, unittest.TestCase):
                 self.novel_service,
                 manuscript_storage=self.manuscript_storage,
             ).resolve(queued_request)
+
+    def _length_revision_task(self, *, quote=None):
+        if quote:
+            run_id = self.create_workflow(contents=[quote + "甲" * 1441], candidate_facts=[{
+                "fact_id": "FACT-001", "fact_type": "event", "subject_name": "档案员",
+                "predicate": "发现", "evidence": quote, "chapter_number": 1,
+            }])
+            original = self.import_run(run_id)
+            self.service.accept_revision(
+                self.project.novel_id, original.chapter.manuscript_chapter_id, original.imported_revisions[-1].revision,
+                ManuscriptAcceptRequest(expected_manuscript_revision=original.chapter.revision),
+            )
+        else:
+            self._accept(self.chapter_one, "甲" * 1441)
+        reviews = BookReviewService(novel_service=self.novel_service, manuscript_service=self.service,
+                                    workflow_storage=self.workflow_storage)
+        novel = self.project.novel_id
+        report = reviews.review(novel)
+        branches = BookRevisionBranchService(novel_service=self.novel_service, manuscript_service=self.service,
+                                             review_service=reviews, storage=BookRevisionBranchStorage(self.novel_db))
+        branch, _ = branches.create(novel, BookRevisionBranchCreateRequest(
+            snapshot_token=report.snapshot_token, expected_project_revision=report.project_revision,
+            finding_ids=[f.finding_id for f in report.findings if f.code == "chapter_word_count_out_of_range"],
+            idempotency_key="stale-after-import",
+        ))
+        return branches.execution_plan(novel, branch.branch_id).tasks[0]
+
+    def test_reduction_rechecks_text_length_and_approved_evidence_at_both_boundaries(self):
+        quote = "档案员发现被删除的记录。"
+        task = self._length_revision_task(quote=quote)
+        novel, source_id = self.project.novel_id, task.manuscript_chapter_id
+        before = self.service.get_chapter(novel, source_id)
+
+        def make_run(content):
+            return self.create_workflow(contents=[content], request_metadata=task.workflow_metadata,
+                                        result_metadata=task.workflow_metadata)
+
+        for content, problem in (("乙" * 1300, "citation"), (quote + "乙" * 1441, "length"),
+                                 (quote + "乙 " * 1120, "length")):
+            with self.subTest(problem=problem), self.assertRaisesRegex(ManuscriptConflictError, problem):
+                self.import_run(make_run(content), expected=before.chapter.revision)
+        valid = make_run(quote + "乙" * 1300)
+        original_get = self.workflow_storage.get_run
+
+        def changed_source(run_id):
+            data = original_get(run_id)
+            if run_id == before.accepted.source_workflow_run_id:
+                data["latest_content"] = "被替换的旧稿"
+            return data
+
+        with patch.object(self.workflow_storage, "get_run", side_effect=changed_source):
+            with self.assertRaisesRegex(ManuscriptConflictError, "source changed"):
+                self.import_run(valid, expected=before.chapter.revision)
+        self.assertEqual(self.service.get_chapter(novel, source_id), before)
+        pending = self.import_run(valid, expected=before.chapter.revision)
+        revision = pending.imported_revisions[-1].revision
+        request = ManuscriptAcceptRequest(expected_manuscript_revision=pending.chapter.revision)
+
+        def lowered_score(run_id):
+            data = original_get(run_id)
+            if run_id == valid:
+                result = data["result"]
+                for scores in (result["quality_scores"], result["review_report"]["scores"],
+                               result["review_history"][-1]["scores"]):
+                    scores["prose_quality"] = 87
+            return data
+
+        with patch.object(self.workflow_storage, "get_run", side_effect=lowered_score):
+            with self.assertRaisesRegex(ManuscriptConflictError, "primary review"):
+                self.service.accept_revision(novel, source_id, revision, request)
+        self.assertEqual(self.service.get_chapter(novel, source_id).accepted, before.accepted)
+        self.assertTrue(self.service.accept_revision(novel, source_id, revision, request).changed)
+
+    def _pending_length_revision(self):
+        task = self._length_revision_task()
+        novel = self.project.novel_id
+        source_id = task.manuscript_chapter_id
+        candidate_id = self.create_workflow(
+            chapter=self.chapter_one, contents=["乙" * 1300],
+            request_metadata=task.workflow_metadata, result_metadata=task.workflow_metadata,
+        )
+        pending = self.import_run(candidate_id, expected=self.service.get_chapter(novel, source_id).chapter.revision)
+        return novel, source_id, pending
+
+    def test_revision_acceptance_needs_workflow_but_replay_does_not(self):
+        novel, source_id, pending = self._pending_length_revision()
+        revision = pending.imported_revisions[-1].revision
+        request = ManuscriptAcceptRequest(expected_manuscript_revision=pending.chapter.revision)
+        before = self.service.get_chapter(novel, source_id)
+        with patch.object(self.workflow_storage, "get_run", side_effect=KeyError("missing")):
+            with self.assertRaisesRegex(ManuscriptConflictError, "unavailable"):
+                self.service.accept_revision(novel, source_id, revision, request)
+        self.assertEqual(self.service.get_chapter(novel, source_id), before)
+        result = self.service.accept_revision(novel, source_id, revision, request)
+        self.assertTrue(result.changed)
+        with patch.object(self.workflow_storage, "get_run", side_effect=KeyError("missing")):
+            replay = self.service.accept_revision(
+                novel, source_id, revision,
+                ManuscriptAcceptRequest(expected_manuscript_revision=result.chapter.revision),
+            )
+        self.assertFalse(replay.changed)
+
+    def test_reduction_cannot_hide_a_declining_committee_score_behind_an_ordinary_pass(self):
+        from app.workflows.book_scene_source import accepted_length_floor, verify_book_reduction
+        from app.workflows.schemas import ChapterWorkflowResult
+
+        novel, source_id, pending = self._pending_length_revision()
+        baseline = self.service.get_chapter(novel, source_id).accepted
+        source = self.workflow_storage.get_run(baseline.source_workflow_run_id)
+        revised = self.workflow_storage.get_run(pending.imported_revisions[-1].source_workflow_run_id)
+        scores = {**baseline.quality_scores, "originality": 90, "emotion": 88}
+
+        def set_committee(run, **changes):
+            panel = {"quality_vector": {**scores, **changes}, "decision": "pass"}
+            run["result"].update(committee_report=panel, committee_history=[panel])
+
+        set_committee(source)
+        floor = accepted_length_floor(source, baseline)
+        with self.assertRaises(ValueError):
+            verify_book_reduction(floor, ChapterWorkflowResult.model_validate(revised["result"]))
+        set_committee(revised, originality=89, overall=95)
+        with self.assertRaisesRegex(ValueError, "committee quality"):
+            verify_book_reduction(floor, ChapterWorkflowResult.model_validate(revised["result"]))
+        set_committee(revised)
+        verify_book_reduction(floor, ChapterWorkflowResult.model_validate(revised["result"]))
+        source["result"]["committee_history"] = []
+        with self.assertRaisesRegex(ValueError, "committee evidence"):
+            accepted_length_floor(source, baseline)
+
+    def test_revision_import_rejects_mismatched_request_and_destination(self):
+        task = self._length_revision_task()
+        source = self.service.get_chapter(self.project.novel_id, task.manuscript_chapter_id)
+        for chapter, changed in (
+            (self.chapter_one, {"book_review_snapshot_token": "different"}),
+            (self.chapter_two, {}),
+        ):
+            with self.subTest(chapter=chapter.chapter_number):
+                run = self.create_workflow(
+                    chapter=chapter, contents=["乙" * 1300],
+                    request_metadata={**task.workflow_metadata, **changed},
+                    result_metadata=task.workflow_metadata,
+                )
+                with self.assertRaisesRegex(ManuscriptConflictError, "Book revision"):
+                    self.import_run(run, expected=source.chapter.revision if changed else None)
+        self.assertEqual(self.service.get_chapter(self.project.novel_id, task.manuscript_chapter_id), source)
+
+    def test_revision_acceptance_rechecks_baseline_even_at_current_cursor(self):
+        novel, source_id, pending = self._pending_length_revision()
+        other = self.import_run(self.create_workflow(chapter=self.chapter_one, contents=["丙" * 1250]),
+                                expected=pending.chapter.revision)
+        self.service.accept_revision(novel, source_id, other.imported_revisions[-1].revision,
+                                     ManuscriptAcceptRequest(expected_manuscript_revision=other.chapter.revision))
+        current = self.service.get_chapter(novel, source_id)
+        with self.assertRaisesRegex(ManuscriptConflictError, "blocked|baseline"):
+            self.service.accept_revision(novel, source_id, pending.imported_revisions[-1].revision,
+                                         ManuscriptAcceptRequest(expected_manuscript_revision=current.chapter.revision))
+        self.assertEqual(self.service.get_chapter(novel, source_id).accepted, current.accepted)
 
     def test_revision_task_import_rechecks_accepted_source(self):
         repeated = "重复段落" * 50

@@ -6,6 +6,7 @@ import sys
 
 from pathlib import Path
 
+from .contracts import AUTHORITIES
 from .service import SchemaMigrationError, SchemaMigrationService
 
 
@@ -27,6 +28,30 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         required=True,
         help="Confirm Backend and Worker writers are stopped.",
+    )
+
+    recover = commands.add_parser(
+        "recover-rollback-journal",
+        help="Back up and explicitly recover one SQLite rollback journal.",
+    )
+    recover.add_argument("--data-root", type=Path, default=Path("/app/data"))
+    recover.add_argument(
+        "--database",
+        required=True,
+        choices=tuple(item.filename for item in AUTHORITIES),
+    )
+    recover.add_argument("--backup-dir", type=Path, required=True)
+    recover.add_argument(
+        "--confirm-offline",
+        action="store_true",
+        required=True,
+        help="Confirm Backend, Worker, and all other DB writers are stopped.",
+    )
+    recover.add_argument(
+        "--confirm-recovery",
+        action="store_true",
+        required=True,
+        help="Confirm SQLite may roll back the pending transaction in this database.",
     )
 
     verify = commands.add_parser("verify")
@@ -56,6 +81,15 @@ def main(argv: list[str] | None = None) -> int:
                 "operation": "upgrade",
                 **result.model_dump(),
             }
+        elif args.command == "recover-rollback-journal":
+            result = service.recover_rollback_journal(
+                data_root=args.data_root,
+                database=args.database,
+                backup_dir=args.backup_dir,
+                offline_confirmed=args.confirm_offline,
+                recovery_confirmed=args.confirm_recovery,
+            )
+            payload = {"result": "ok", **result}
         else:
             result = service.verify(data_root=args.data_root)
             payload = {

@@ -26,5 +26,7 @@ class OpenAIProvider(OpenAICompatibleProvider):
             model=settings.openai_model,
             max_tokens_parameter="max_completion_tokens",
             reasoning_mode="openai",
+            request_timeout_seconds=settings.openai_request_timeout_seconds,
+            max_retries=settings.openai_max_retries,
             client=client,
         )

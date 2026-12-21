@@ -4,6 +4,7 @@ import asyncio
 import math
 import os
 import sqlite3
+from contextlib import closing
 from datetime import datetime
 
 from dataclasses import dataclass
@@ -226,9 +227,9 @@ class HybridMemoryRetriever:
             for _ in memory_ids
         )
 
-        with sqlite3.connect(
+        with closing(sqlite3.connect(
             self.db_path
-        ) as conn:
+        )) as conn:
 
             conn.row_factory = sqlite3.Row
 

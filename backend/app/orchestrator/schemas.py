@@ -6,6 +6,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.llm.schemas import ReasoningEffort
+from app.workflows.attempts import DEFAULT_CHAPTER_ATTEMPTS
 from app.workflows.schemas import ReviewSeverity
 
 
@@ -49,7 +50,7 @@ class OrchestrationWorkflowPolicy(BaseModel):
         min_length=1,
         max_length=8000,
     )
-    provider: str = Field(default="qwen_local", min_length=1, max_length=128)
+    provider: str = Field(default="deepseek", min_length=1, max_length=128)
     model: str | None = Field(default=None, min_length=1, max_length=256)
     use_memory: bool = True
     auto_rewrite: bool = True
@@ -70,7 +71,7 @@ class OrchestrationWorkflowPolicy(BaseModel):
     review_temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     rewrite_temperature: float = Field(default=0.5, ge=0.0, le=2.0)
     chapter_max_tokens: int = Field(default=6000, gt=0)
-    review_max_tokens: int = Field(default=1200, gt=0)
+    review_max_tokens: int = Field(default=3600, gt=0)
     rewrite_max_tokens: int = Field(default=6000, gt=0)
     rewrite_on_severities: list[ReviewSeverity] = Field(
         default_factory=lambda: ["critical", "major"]
@@ -131,6 +132,16 @@ class OrchestrationWorkflowPolicy(BaseModel):
     auto_accept_require_no_critic_failures: bool = True
     auto_accept_require_no_story_state_overdue: bool = True
     workflow_metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def default_auto_review_effort(cls, value: Any) -> Any:
+        # DeepSeek structured reviews can consume the entire first response
+        # on hidden reasoning. Explicit and previously persisted choices win.
+        if (isinstance(value, dict) and value.get("production_mode") == "authorized_auto"
+                and "review_reasoning_effort" not in value):
+            return {**value, "review_reasoning_effort": "none"}
+        return value
 
     @model_validator(mode="after")
     def validate_critic_names(self) -> "OrchestrationWorkflowPolicy":
@@ -200,6 +211,8 @@ class OrchestrationQueuePolicy(BaseModel):
 
     priority: int = Field(default=0, ge=-100, le=100)
     max_attempts: int = Field(default=3, ge=1, le=10)
+    # Cumulative across jobs of one authorized_auto chapter, including resumes.
+    max_chapter_attempts: int = Field(default=DEFAULT_CHAPTER_ATTEMPTS, ge=1, le=10)
     retry_base_seconds: float = Field(default=2.0, ge=0.01, le=3600.0)
     timeout_seconds: float = Field(default=900.0, ge=0.1, le=86400.0)
 
@@ -239,6 +252,28 @@ class NovelOrchestrationControlRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     expected_revision: int = Field(ge=1)
+
+
+class NovelOrchestrationStateRebindRequest(NovelOrchestrationControlRequest):
+    action: Literal["prepare", "apply"]
+    sequence_no: int = Field(ge=1)
+    workflow_run_id: str = Field(min_length=1, max_length=128)
+    confirm: Literal[True]
+
+
+class ChapterPlanRebindRequest(NovelOrchestrationControlRequest):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, strict=True)
+
+    action: Literal["preview", "apply"]
+    user_id: str = Field(min_length=1, max_length=256)
+    reason: str = Field(min_length=1, max_length=1000)
+    preview_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def require_preview(self) -> "ChapterPlanRebindRequest":
+        if (self.action == "apply") != (self.preview_sha256 is not None):
+            raise ValueError("Only apply requires the exact reviewed preview SHA-256.")
+        return self
 
 
 class NovelOrchestrationRevokeAuthorizationRequest(

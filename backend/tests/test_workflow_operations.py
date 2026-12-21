@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+import sqlite3
 
 from pathlib import Path
 
+from sqlite_test_utils import sqlite_connection
 from app.workflows.async_queue import WorkflowAsyncQueue
 from app.workflows.schemas import ChapterWorkflowRequest
 
@@ -186,14 +188,12 @@ class WorkflowOperationsTests(unittest.TestCase):
         self.assertEqual(degraded["accepting_workers"], 0)
 
     def test_stale_worker_history_does_not_degrade_live_cluster(self) -> None:
-        import sqlite3
-
         self.queue.register_worker(
             "worker-stale",
             capacity=1,
         )
 
-        with sqlite3.connect(
+        with sqlite_connection(
             self.db_path
         ) as conn:
             conn.execute(
@@ -236,8 +236,7 @@ class WorkflowOperationsTests(unittest.TestCase):
         )
 
     def test_archive_schema_is_initialized(self) -> None:
-        import sqlite3
-        with sqlite3.connect(self.db_path) as conn:
+        with sqlite_connection(self.db_path) as conn:
             tables = {
                 row[0]
                 for row in conn.execute(

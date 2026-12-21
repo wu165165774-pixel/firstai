@@ -6,6 +6,9 @@ import uuid
 
 from typing import Any
 
+from loguru import logger
+
+from app.llm.retry_policy import is_insufficient_balance_error
 from app.workflows.async_queue import (
     WorkflowAsyncQueue,
 )
@@ -16,6 +19,9 @@ from app.workflows.grounding import (
     ChapterWorkflowGroundingService,
     chapter_workflow_grounding_service,
 )
+from app.workflows.run_service import CheckpointAgentManager
+from app.workflows.rejected_review import checkpoint_rejection
+from app.workflows.length_edit import REVIEWED_EDITS, LengthEditSource
 from app.workflows.run_schemas import (
     WorkflowAsyncSubmission,
     WorkflowJobControl,
@@ -46,8 +52,12 @@ class AsyncWorkflowExecutor:
         poll_interval: float = 0.25,
         execution_mode: str | None = None,
         grounding_service: ChapterWorkflowGroundingService | None = None,
+        only_run_id: str | None = None,
     ) -> None:
 
+        if only_run_id is not None and not only_run_id.strip():
+            raise ValueError("A scoped worker requires a workflow run ID.")
+        self._only_run_id = only_run_id
         self._agent_manager = (
             agent_manager
         )
@@ -563,86 +573,113 @@ class AsyncWorkflowExecutor:
 
             while not self._stopping:
 
-                self._queue.heartbeat_worker(
-                    self._worker_id,
-                    active_count=len(
-                        self._active
-                    ),
-                )
+                try:
 
-                self._queue.recover_stale()
+                    await self._worker_poll()
 
-                worker_control = (
-                    self._queue.get_worker_control(
-                        self._worker_id
+                except asyncio.CancelledError:
+
+                    raise
+
+                except Exception:
+
+                    logger.exception(
+                        "Async workflow worker poll failed: worker_id={}",
+                        self._worker_id,
                     )
-                )
 
-                accepting_work = bool(
-                    worker_control[
-                        "accepting_work"
-                    ]
-                )
-
-                for run_id, task in list(
-                    self._active.items()
-                ):
-
-                    if task.done():
-
-                        self._active.pop(
-                            run_id,
-                            None,
-                        )
-
-                while (
-                    accepting_work
-                    and len(
-                        self._active
-                    )
-                    < self._max_concurrency
-                ):
-
-                    claimed = (
-                        self._queue.claim_next(
-                            worker_id=(
-                                self._worker_id
-                            ),
-                            lease_seconds=(
-                                self
-                                ._lease_seconds
-                            ),
+                    await asyncio.sleep(
+                        max(
+                            self._poll_interval,
+                            0.05,
                         )
                     )
-
-                    if claimed is None:
-
-                        break
-
-                    run_id, request = claimed
-
-                    task = asyncio.create_task(
-                        self._execute(
-                            run_id,
-                            request,
-                        ),
-                        name=(
-                            "workflow-run-"
-                            + run_id
-                        ),
-                    )
-
-                    self._active[
-                        run_id
-                    ] = task
-
-                await asyncio.sleep(
-                    self._poll_interval
-                )
 
         except asyncio.CancelledError:
 
             return
+
+    async def _worker_poll(
+        self,
+    ) -> None:
+
+        self._queue.heartbeat_worker(
+            self._worker_id,
+            active_count=len(
+                self._active
+            ),
+        )
+
+        self._queue.recover_stale(only_run_id=self._only_run_id)
+
+        worker_control = (
+            self._queue.get_worker_control(
+                self._worker_id
+            )
+        )
+
+        accepting_work = bool(
+            worker_control[
+                "accepting_work"
+            ]
+        )
+
+        for run_id, task in list(
+            self._active.items()
+        ):
+
+            if task.done():
+
+                self._active.pop(
+                    run_id,
+                    None,
+                )
+
+        while (
+            accepting_work
+            and len(
+                self._active
+            )
+            < self._max_concurrency
+        ):
+
+            claimed = (
+                self._queue.claim_next(
+                    only_run_id=self._only_run_id,
+                    worker_id=(
+                        self._worker_id
+                    ),
+                    lease_seconds=(
+                        self
+                        ._lease_seconds
+                    ),
+                )
+            )
+
+            if claimed is None:
+
+                break
+
+            run_id, request = claimed
+
+            task = asyncio.create_task(
+                self._execute(
+                    run_id,
+                    request,
+                ),
+                name=(
+                    "workflow-run-"
+                    + run_id
+                ),
+            )
+
+            self._active[
+                run_id
+            ] = task
+
+        await asyncio.sleep(
+            self._poll_interval
+        )
 
     async def _heartbeat_loop(
         self,
@@ -728,10 +765,104 @@ class AsyncWorkflowExecutor:
                 control["timeout_seconds"]
             )
 
+            agent_manager = self._agent_manager
+            scene_checkpoint = None
+            prior_rejection = None
+            length_edit = None
+            correction = None
+            from app.workflows.continuity_repair import SOURCE_EDIT
+
+            decision = request.metadata.get("reviewed_redraft")
+            if isinstance(decision, dict) and decision.get("action") == SOURCE_EDIT:
+                from datetime import datetime, timezone
+                from app.orchestrator.redraft import SourceEditDecision
+
+                commission = SourceEditDecision.model_validate(decision)
+                child = self._queue.run_storage.get_run(run_id)
+                if (child["parent_run_id"] != commission.rejected_run_id
+                        or child["root_run_id"] != commission.root_run_id
+                        or control["idempotency_key"] != commission.job_key or control["attempt_count"] != 1
+                        or control["max_attempts"] != 1 or datetime.now(timezone.utc) >= commission.expires_at):
+                    raise ValueError("Invalid or expired source edit.")
+                parent = self._queue.run_storage.get_run(commission.rejected_run_id)
+                correction = commission.load(parent, request)
+                commission.check_context(parent, self._grounding_service.resolve(request).metadata)
+            if isinstance(decision, dict) and decision.get("action") in REVIEWED_EDITS:
+                child = self._queue.run_storage.get_run(run_id)
+                if (child["parent_run_id"] != decision["rejected_run_id"]
+                        or child["root_run_id"] != decision["root_run_id"]
+                        or control["max_attempts"] != 1):
+                    raise ValueError("Unbound length edit workflow.")
+                parent = self._queue.run_storage.get_run(child["parent_run_id"])
+                length_edit = LengthEditSource.load(parent, request, get_run=self._queue.run_storage.get_run)
+            resume_from_run_id = request.metadata.get("resumed_from_run_id")
+            if resume_from_run_id:
+                parent = self._queue.run_storage.get_run(
+                    str(resume_from_run_id)
+                )
+                requested_scene_checkpoint = request.metadata.get(
+                    "scene_checkpoint"
+                )
+                if isinstance(requested_scene_checkpoint, dict):
+                    scene_checkpoint = self._queue.run_storage.select_scene_checkpoint(
+                        str(resume_from_run_id),
+                        scene_order=int(
+                            requested_scene_checkpoint.get("scene_order") or 0
+                        ),
+                        source_digest=(
+                            str(
+                                requested_scene_checkpoint.get("source_digest")
+                                or ""
+                            )
+                            or None
+                        ),
+                    )
+                    if scene_checkpoint is None:
+                        raise ValueError(
+                            "Persisted Workflow scene checkpoint is unavailable."
+                        )
+                checkpoint_content = str(
+                    (
+                        scene_checkpoint.get("prefix_content")
+                        if scene_checkpoint is not None
+                        else parent.get("latest_content")
+                    )
+                    or ""
+                )
+                if not checkpoint_content.strip():
+                    raise ValueError(
+                        "Workflow run has no valid checkpoint content."
+                    )
+                rejected_review = None
+                decision = request.metadata.get("reviewed_redraft")
+                if isinstance(decision, dict) and decision.get("action") == "continue_rejected_review_once":
+                    from app.workflows.rejected_review import rejected_review_checkpoint
+
+                    if scene_checkpoint or parent["novel_id"] != request.novel_id or parent["user_id"] != request.user_id:
+                        raise ValueError("Invalid chapter checkpoint for rejected review.")
+                    rejected_review = rejected_review_checkpoint(parent, decision)
+                elif scene_checkpoint is None:
+                    child = self._queue.run_storage.get_run(run_id)
+                    if (child["parent_run_id"] != parent["run_id"]
+                            or child["root_run_id"] != parent["root_run_id"]):
+                        raise ValueError("Checkpoint does not match persisted workflow lineage.")
+                    prior_rejection = checkpoint_rejection(parent, request, self._queue.run_storage.get_run)
+                agent_manager = CheckpointAgentManager(
+                    self._agent_manager,
+                    checkpoint_content,
+                    str(resume_from_run_id),
+                    enabled=scene_checkpoint is None,
+                    rejected_review=rejected_review,
+                )
+
             result = await asyncio.wait_for(
                 ChapterWorkflow(
-                    self._agent_manager,
+                    agent_manager,
                     grounding_service=self._grounding_service,
+                    scene_checkpoint=scene_checkpoint,
+                    **({"prior_rejection": prior_rejection} if prior_rejection else {}),
+                    **({"length_edit": length_edit} if length_edit else {}),
+                    **({"scene_correction": correction} if correction else {}),
                 ).run(
                     request
                 ),
@@ -775,20 +906,31 @@ class AsyncWorkflowExecutor:
                 ]
                 == "failed"
             ):
+                result_payload = persisted_run.get("result") or {}
+                result_metadata = (
+                    result_payload.get("metadata")
+                    if isinstance(result_payload, dict)
+                    else None
+                )
+                result_error = (
+                    result_metadata.get("error")
+                    if isinstance(result_metadata, dict)
+                    else None
+                )
+                failure_error = (
+                    persisted_run.get("error")
+                    or result_error
+                    or "Workflow execution failed."
+                )
 
                 self._queue.handle_failure(
                     run_id,
                     worker_id=(
                         self._worker_id
                     ),
-                    error=(
-                        persisted_run.get(
-                            "error"
-                        )
-                        or (
-                            "Workflow execution "
-                            "failed."
-                        )
+                    error=str(failure_error),
+                    retryable=not is_insufficient_balance_error(
+                        str(failure_error)
                     ),
                     max_retry_delay_seconds=(
                         self
@@ -862,6 +1004,7 @@ class AsyncWorkflowExecutor:
                     self._worker_id
                 ),
                 error=str(exc),
+                retryable=not is_insufficient_balance_error(exc),
                 max_retry_delay_seconds=(
                     self
                     ._max_retry_delay_seconds

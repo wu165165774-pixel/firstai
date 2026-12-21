@@ -12,6 +12,7 @@ from openai import AsyncOpenAI
 
 from app.llm.base import BaseChatProvider
 from app.config.settings import get_settings
+from app.llm.policy import require_deepseek_text_model
 from app.llm.schemas import (
     ChatMessage,
     ChatRequest,
@@ -43,6 +44,9 @@ class QwenLocalProvider(BaseChatProvider):
             resolved_base_url += "/v1"
 
         self.model = model or settings.qwen_model
+        # Keep this legacy provider importable for compatibility, but do not
+        # allow direct construction to bypass the DeepSeek-only text policy.
+        require_deepseek_text_model(self.name, self.model)
 
         self.client = AsyncOpenAI(
             api_key="ollama",
@@ -73,6 +77,20 @@ class QwenLocalProvider(BaseChatProvider):
             ),
         }
 
+    @staticmethod
+    def _thinking_disabled(request: ChatRequest) -> bool:
+        chapter_prose = (
+            request.metadata.get("workflow") == "chapter_production"
+            and request.metadata.get("workflow_stage") in {"draft", "rewrite"}
+        )
+        return (
+            request.reasoning_effort == "none"
+            or (
+                chapter_prose
+                and request.reasoning_effort == "low"
+            )
+        )
+
     def _build_completion_kwargs(
         self,
         request: ChatRequest,
@@ -100,12 +118,36 @@ class QwenLocalProvider(BaseChatProvider):
             ],
             "temperature": temperature,
             "stream": stream,
+            # Keep the application-level reasoning value top-level for
+            # provider telemetry and compatibility with OpenAI-compatible
+            # servers that support it.  Ollama-specific flags are forwarded
+            # through ``extra_body`` below.
+            "reasoning_effort": request.reasoning_effort,
             "extra_body": {
                 "reasoning_effort": (
                     request.reasoning_effort
                 ),
             },
         }
+        # Qwen3 exposes a reasoning trace in Ollama's OpenAI-compatible API.
+        # ``reasoning_effort=none`` is an application-level contract, but
+        # Ollama does not interpret that extra_body field as a disable switch;
+        # it still spends the completion budget on hidden thinking and may
+        # return an empty/truncated ``content``.  Chapter prose uses the
+        # low-effort lane for throughput, so disable hidden thinking there as
+        # well; strategic calls keep their reasoning trace for planning and
+        # consistency work.  The native-compatible ``think`` is an Ollama
+        # extension and is not a keyword accepted by the OpenAI Python
+        # client's ``chat.completions.create`` method. Put it in
+        # ``extra_body`` so the client forwards it without raising a
+        # TypeError.
+        chapter_prose = (
+            request.metadata.get("workflow") == "chapter_production"
+            and request.metadata.get("workflow_stage") in {"draft", "rewrite"}
+        )
+        thinking_disabled = self._thinking_disabled(request)
+        if thinking_disabled:
+            kwargs["extra_body"]["think"] = False
 
         structured_target = (
             request.metadata.get("generation_target") == "story_bible"
@@ -116,16 +158,38 @@ class QwenLocalProvider(BaseChatProvider):
                 "story_arc",
                 "chapter_plan",
             }
+            # Consistency extraction is a strategic Qwen task and its caller
+            # parses a single JSON object before applying deterministic
+            # validation.  Keep the decoder constrained here as well; without
+            # this branch a local model may emit Markdown or explanatory prose
+            # even though the request is routed to the strategic lane.
+            or bool(request.metadata.get("consistency_stage"))
         )
         if structured_target:
-            # Ollama's OpenAI-compatible endpoint constrains the decoder to
-            # a JSON object, while Pydantic remains the authoritative schema.
-            kwargs["response_format"] = {"type": "json_object"}
+            structured_schema = request.metadata.get(
+                "structured_output_schema"
+            )
+            if (
+                request.metadata.get("generation_target") == "story_bible"
+                and isinstance(structured_schema, dict)
+            ):
+                # Ollama supports constrained decoding from an inline JSON
+                # Schema through its OpenAI-compatible response_format. Keep
+                # strict=False because Pydantic supplies defaults for
+                # non-required fields and remains the validation authority.
+                kwargs["response_format"] = {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "story_bible_candidate",
+                        "strict": False,
+                        "schema": structured_schema,
+                    },
+                }
+            else:
+                # Other structured tasks retain JSON-object mode until they
+                # provide a target-specific schema.
+                kwargs["response_format"] = {"type": "json_object"}
 
-        chapter_prose = (
-            request.metadata.get("workflow") == "chapter_production"
-            and request.metadata.get("workflow_stage") in {"draft", "rewrite"}
-        )
         if chapter_prose:
             # Ollama's OpenAI endpoint forwards these standard penalties to
             # llama.cpp. They reduce short-cycle prose loops without changing
@@ -147,6 +211,8 @@ class QwenLocalProvider(BaseChatProvider):
     ) -> ChatResponse:
 
         start = time.perf_counter()
+
+        thinking_disabled = self._thinking_disabled(request)
 
         kwargs = (
             self._build_completion_kwargs(
@@ -227,8 +293,7 @@ class QwenLocalProvider(BaseChatProvider):
                     request.reasoning_effort
                 ),
                 "thinking_enabled": (
-                    request.reasoning_effort
-                    != "none"
+                    not thinking_disabled
                 ),
             },
         )

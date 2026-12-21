@@ -1669,6 +1669,19 @@ class BlueprintRunStorage:
             conn.commit()
         return run, operation_id, items
 
+    @staticmethod
+    def _commit_candidate(conn: sqlite3.Connection) -> None:
+        """Give an already validated candidate one more commit on a busy journal."""
+        try:
+            conn.commit()
+        except sqlite3.OperationalError as exc:
+            # A reader can outlast the busy timeout at COMMIT. SQLite keeps
+            # this transaction open on SQLITE_BUSY, including its lease check,
+            # result digest and one completion event. Never replay the writes.
+            if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY or not conn.in_transaction:
+                raise
+            conn.commit()
+
     def complete_arc_candidate(
         self,
         novel_id: str,
@@ -1741,7 +1754,7 @@ class BlueprintRunStorage:
                     "candidate_revision": item.candidate_revision,
                 },
             )
-            conn.commit()
+            self._commit_candidate(conn)
 
     def fail_arc_candidate(
         self,
@@ -2625,7 +2638,7 @@ class BlueprintRunStorage:
                     "candidate_revision": item.candidate_revision,
                 },
             )
-            conn.commit()
+            self._commit_candidate(conn)
 
     def fail_chapter_candidate(
         self,
@@ -3041,7 +3054,12 @@ class BlueprintRunStorage:
         idempotency_key: str | None,
     ) -> tuple[BlueprintRun, bool]:
         normalized_key = (idempotency_key or "").strip() or None
-        request_json = _json_dump(request)
+        # Idempotency compares the exact JSON stored when a run was created.
+        # Preserve the original representation when no override is requested.
+        request_json = _json_dump(request.model_dump(
+            mode="json",
+            exclude={"chapter_plan_max_tokens"} if request.chapter_plan_max_tokens is None else set(),
+        ))
         brief_json = _json_dump(book_brief)
 
         with self._connect() as conn:
@@ -3687,6 +3705,11 @@ class BlueprintRunStorage:
         operation_id: str,
         stage: str,
         error: str,
+        error_type: str | None = None,
+        failure_class: str | None = None,
+        rejected_candidate: dict[str, Any] | None = None,
+        rejected_candidates: list[dict[str, Any]] | None = None,
+        review_attempts: list[dict[str, Any]] | None = None,
     ) -> BlueprintRun:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -3713,11 +3736,46 @@ class BlueprintRunStorage:
                 """,
                 (f"pending_{stage}", message, now, run_id),
             )
+            event_payload: dict[str, Any] = {
+                "stage": stage,
+                "error": message,
+            }
+            if error_type:
+                event_payload["error_type"] = error_type[:128]
+            if failure_class in {"candidate_validation", "structured_output"}:
+                event_payload["failure_class"] = failure_class
+            if review_attempts:
+                event_payload["grounding_review_attempts"] = review_attempts
+            candidates_to_store = list(rejected_candidates or [])
+            if rejected_candidate is not None:
+                candidates_to_store.append(rejected_candidate)
+            candidate_records = []
+            for ordinal, candidate in enumerate(candidates_to_store, start=1):
+                if not isinstance(candidate, dict):
+                    continue
+                candidate_json = _json_dump(candidate)
+                candidate_digest = hashlib.sha256(
+                    candidate_json.encode("utf-8")
+                ).hexdigest()
+                candidate_value = json.loads(candidate_json)
+                candidate_records.append(
+                    {
+                        "ordinal": ordinal,
+                        "sha256": candidate_digest,
+                        "candidate": candidate_value,
+                    }
+                )
+            if candidate_records:
+                latest = candidate_records[-1]
+                event_payload["rejected_candidate_sha256"] = latest["sha256"]
+                event_payload["rejected_candidate"] = latest["candidate"]
+                if len(candidate_records) > 1:
+                    event_payload["rejected_candidates"] = candidate_records
             self._insert_event(
                 conn,
                 run_id,
                 "blueprint_stage_failed",
-                payload={"stage": stage, "error": message},
+                payload=event_payload,
             )
             updated = self._row(conn, novel_id, run_id, user_id)
             run = self._run_from_row(conn, updated)

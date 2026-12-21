@@ -5,7 +5,7 @@ import os
 import sqlite3
 import uuid
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -539,6 +539,30 @@ class NovelOrchestrationStorage:
             ).fetchall()
         return [self._summary_from_row(row) for row in rows]
 
+    def list_runnable(
+        self,
+        *,
+        limit: int = 100,
+        after: tuple[str, str] | None = None,
+    ) -> list[NovelOrchestrationSummary]:
+        """Rotate worker scans on immutable creation keys, wrapping in the same read."""
+
+        bounded_limit = max(1, min(int(limit), 1000))
+        order = "updated_at, created_at, orchestration_id"
+        if after is not None:
+            order = "(created_at, orchestration_id) <= (?, ?), created_at, orchestration_id"
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM novel_orchestrations
+                WHERE status IN ('ready', 'waiting_for_workflow')
+                ORDER BY {order}
+                LIMIT ?
+                """,
+                (*(after or ()), bounded_limit),
+            ).fetchall()
+        return [self._summary_from_row(row) for row in rows]
+
     def record_recovery_action(
         self,
         novel_id: str,
@@ -597,9 +621,13 @@ class NovelOrchestrationStorage:
         workflow_run_id: str,
         workflow_attempt: int,
         retry: bool = False,
+        previous_arc_review: dict[str, Any] | None = None,
+        transaction: sqlite3.Connection | None = None,
+        redraft: dict[str, Any] | None = None,
     ) -> NovelOrchestrationDetail:
-        with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with (nullcontext(transaction) if transaction is not None else self._connect()) as conn:
+            if transaction is None:
+                conn.execute("BEGIN IMMEDIATE")
             row = self._row(conn, novel_id, orchestration_id)
             self._assert_revision(row, expected_revision)
             sequence = row["current_sequence_no"]
@@ -651,11 +679,14 @@ class NovelOrchestrationStorage:
                 payload={
                     "workflow_run_id": workflow_run_id,
                     "workflow_attempt": workflow_attempt,
+                    **({"previous_arc_review": previous_arc_review} if previous_arc_review else {}),
+                    **({"reviewed_redraft": redraft} if redraft else {}),
                 },
             )
             updated = self._row(conn, novel_id, orchestration_id)
             detail = self._detail_from_conn(conn, updated)
-            conn.commit()
+            if transaction is None:
+                conn.commit()
         return detail
 
     def mark_candidate(
@@ -1221,6 +1252,65 @@ class NovelOrchestrationStorage:
             conn.commit()
         return detail
 
+    @contextmanager
+    def state_rebind_transaction(
+        self, novel_id: str, orchestration_id: str, *, expected_revision: int,
+    ):
+        """Serialize rebind and authorization writes; a prepared intent survives crashes.
+
+        Manuscript writes use the separate novel database. This is deliberately
+        not advertised as a cross-database atomic transaction.
+        """
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = self._row(conn, novel_id, orchestration_id)
+            self._assert_revision(row, expected_revision)
+            yield conn, self._detail_from_conn(conn, row)
+            conn.commit()
+
+    def save_state_rebind(
+        self, conn: sqlite3.Connection, detail: NovelOrchestrationDetail,
+        intent: dict[str, Any], *, step: NovelOrchestrationStep | None = None,
+        acceptance_payload: dict[str, Any] | None = None,
+    ) -> NovelOrchestrationDetail:
+        """Save one prepare/apply boundary using the caller's held write lock."""
+        now = _utc_now()
+        metadata = dict(detail.metadata)
+        metadata["state_rebind"] = intent
+        if acceptance_payload is not None:
+            audit = list(metadata.get("authorization_audit", []))
+            audit.append(acceptance_payload)
+            metadata["authorization_audit"] = audit[-100:]
+            self._insert_event(
+                conn, detail.orchestration_id, "chapter_auto_accepted",
+                chapter_sequence_no=int(intent["sequence_no"]),
+                payload=acceptance_payload,
+            )
+        if step is not None:
+            conn.execute(
+                """UPDATE novel_orchestration_steps SET workflow_run_id=?,
+                   workflow_attempt=?, candidate_revision=?, accepted_revision=?,
+                   status=?, error=NULL, updated_at=?
+                   WHERE orchestration_id=? AND sequence_no=?""",
+                (step.workflow_run_id, step.workflow_attempt, step.candidate_revision,
+                 step.accepted_revision, step.status, now, detail.orchestration_id,
+                 step.sequence_no),
+            )
+        conn.execute(
+            """UPDATE novel_orchestrations SET status='paused',
+               paused_from_status=?, metadata_json=?, revision=revision+1,
+               updated_at=? WHERE orchestration_id=?""",
+            (detail.paused_from_status or detail.status, _json_dump(metadata),
+             now, detail.orchestration_id),
+        )
+        self._insert_event(
+            conn, detail.orchestration_id, f"state_rebind_{intent['status']}",
+            chapter_sequence_no=int(intent["sequence_no"]), payload=intent,
+        )
+        return self._detail_from_conn(
+            conn, self._row(conn, detail.novel_id, detail.orchestration_id),
+        )
+
     def resume(
         self,
         novel_id: str,
@@ -1232,6 +1322,9 @@ class NovelOrchestrationStorage:
             conn.execute("BEGIN IMMEDIATE")
             row = self._row(conn, novel_id, orchestration_id)
             self._assert_revision(row, expected_revision)
+            intent = _json_load(row["metadata_json"], {}).get("state_rebind", {})
+            if intent.get("status") == "prepared":
+                raise NovelOrchestrationConflictError("Complete the prepared state rebind before resume.")
             if row["status"] != "paused":
                 raise NovelOrchestrationConflictError(
                     "Only a paused orchestration can be resumed."

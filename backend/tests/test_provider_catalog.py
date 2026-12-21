@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from app.config.settings import settings
 from app.llm.base import BaseChatProvider
-from app.llm.exceptions import ProviderConfigurationError
+from app.llm.exceptions import ProviderConfigurationError, TextModelPolicyError
 from app.llm.manager import LLMManager
 from app.llm.providers.deepseek import DeepSeekProvider
 from app.llm.providers.openai_cloud import OpenAIProvider
@@ -15,6 +15,7 @@ from app.llm.providers.dashscope import DashScopeProvider
 from app.llm.providers.qwen_local import QwenLocalProvider
 from app.llm.registry import ProviderRegistry
 from app.llm.schemas import (
+    ChatMessage,
     ChatRequest,
     ChatResponse,
     ProviderDescriptor,
@@ -68,31 +69,36 @@ class ProviderCatalogTests(unittest.IsolatedAsyncioTestCase):
         )
         status = (await LLMManager(registry).provider_status())[0]
         self.assertEqual(calls, 0)
-        self.assertTrue(status.configured)
+        self.assertFalse(status.configured)
         self.assertIsNone(status.available)
         self.assertEqual(status.default_model, "fake")
+        self.assertIsNone(status.health_error)
 
     async def test_health_probes_are_bounded_and_sanitized(self) -> None:
         registry = ProviderRegistry()
         registry.register(
-            "healthy",
+            "deepseek",
             HealthyProvider,
-            descriptor=ProviderDescriptor(name="healthy", kind="local"),
+            descriptor=ProviderDescriptor(
+                name="deepseek", kind="cloud", default_model="deepseek-test"
+            ),
         )
         registry.register(
-            "slow",
+            "openai",
             SlowProvider,
-            descriptor=ProviderDescriptor(name="slow", kind="cloud"),
+            descriptor=ProviderDescriptor(
+                name="openai", kind="cloud", default_model="deepseek-test"
+            ),
         )
         statuses = await LLMManager(registry).provider_status(
             probe=True,
             timeout_ms=50,
         )
         by_name = {item.name: item for item in statuses}
-        self.assertTrue(by_name["healthy"].available)
-        self.assertIsNone(by_name["healthy"].health_error)
-        self.assertFalse(by_name["slow"].available)
-        self.assertEqual(by_name["slow"].health_error, "health_check_timed_out")
+        self.assertTrue(by_name["deepseek"].available)
+        self.assertIsNone(by_name["deepseek"].health_error)
+        self.assertFalse(by_name["openai"].available)
+        self.assertEqual(by_name["openai"].health_error, "health_check_timed_out")
 
     async def test_unconfigured_provider_is_not_instantiated(self) -> None:
         registry = ProviderRegistry()
@@ -101,11 +107,12 @@ class ProviderCatalogTests(unittest.IsolatedAsyncioTestCase):
             raise AssertionError("unconfigured provider must not be instantiated")
 
         registry.register(
-            "cloud",
+            "deepseek",
             forbidden_factory,
             descriptor=ProviderDescriptor(
-                name="cloud",
+                name="deepseek",
                 kind="cloud",
+                default_model="deepseek-test",
                 requires_api_key=True,
             ),
             configuration_check=lambda: False,
@@ -153,12 +160,31 @@ class ProviderConfigurationTests(unittest.TestCase):
         settings.dashscope_base_url = self.old_dashscope_url
         settings.dashscope_model = self.old_dashscope_model
 
-    def test_qwen_uses_settings_and_normalizes_openai_path(self) -> None:
-        settings.qwen_base_url = "http://example.test:11434"
+    def test_direct_qwen_provider_is_rejected_before_client_creation(self) -> None:
         settings.qwen_model = "qwen-test"
-        provider = QwenLocalProvider()
-        self.assertEqual(str(provider.client.base_url), "http://example.test:11434/v1/")
-        self.assertEqual(provider.model, "qwen-test")
+        with (
+            patch("app.llm.providers.qwen_local.AsyncOpenAI") as openai_client,
+            self.assertRaises(TextModelPolicyError),
+        ):
+            QwenLocalProvider()
+        openai_client.assert_not_called()
+
+    def test_qwen_chat_is_rejected_when_disabled(self) -> None:
+        registry = ProviderRegistry()
+        manager = LLMManager(registry)
+        request = ChatRequest(
+            provider="qwen_local",
+            messages=[ChatMessage(role="user", content="test")],
+        )
+        with (
+            patch.object(settings, "qwen_chat_enabled", False),
+            patch.object(settings, "deepseek_only", False),
+        ):
+            with self.assertRaisesRegex(
+                ProviderConfigurationError,
+                "disabled.*DeepSeek",
+            ):
+                asyncio.run(manager.chat("qwen_local", request))
 
     def test_deepseek_requires_configuration(self) -> None:
         settings.deepseek_api_key = ""
@@ -178,6 +204,19 @@ class ProviderConfigurationTests(unittest.TestCase):
             "https://deepseek.example.test",
         )
         self.assertEqual(provider.model, "deepseek-test")
+
+    def test_deepseek_disables_hidden_thinking_for_none_lane(self) -> None:
+        request = ChatRequest(
+            provider="deepseek",
+            messages=[ChatMessage(role="user", content="ping")],
+            reasoning_effort="none",
+            max_tokens=128,
+        )
+        kwargs = DeepSeekProvider._completion_kwargs(request)
+        self.assertEqual(
+            kwargs["extra_body"],
+            {"thinking": {"type": "disabled"}},
+        )
 
     def test_new_cloud_providers_require_keys(self) -> None:
         cases = (
@@ -228,7 +267,8 @@ class ProviderConfigurationTests(unittest.TestCase):
 
 class ProviderCatalogApiTests(unittest.TestCase):
     def test_catalog_is_backward_compatible_and_secret_free(self) -> None:
-        response = TestClient(app).get("/api/v1/providers")
+        with patch.object(settings, "qwen_chat_enabled", False):
+            response = TestClient(app).get("/api/v1/providers")
         self.assertEqual(response.status_code, 200)
         data = response.json()["data"]
         self.assertEqual(
@@ -241,37 +281,9 @@ class ProviderCatalogApiTests(unittest.TestCase):
             by_name["deepseek"]["configured"],
             bool(settings.deepseek_api_key.strip()),
         )
-        self.assertTrue(by_name["qwen_local"]["configured"])
-        self.assertEqual(
-            by_name["openai"]["configured"],
-            all(
-                (
-                    settings.openai_api_key.strip(),
-                    settings.openai_base_url.strip(),
-                    settings.openai_model.strip(),
-                )
-            ),
-        )
-        self.assertEqual(
-            by_name["claude"]["configured"],
-            all(
-                (
-                    settings.claude_api_key.strip(),
-                    settings.claude_base_url.strip(),
-                    settings.claude_model.strip(),
-                )
-            ),
-        )
-        self.assertEqual(
-            by_name["dashscope"]["configured"],
-            all(
-                (
-                    settings.dashscope_api_key.strip(),
-                    settings.dashscope_base_url.strip(),
-                    settings.dashscope_model.strip(),
-                )
-            ),
-        )
+        self.assertFalse(by_name["qwen_local"]["configured"])
+        for name in ("claude", "dashscope"):
+            self.assertFalse(by_name[name]["configured"])
         expected_fields = {
             "name",
             "kind",
@@ -332,7 +344,7 @@ class ProviderCatalogApiTests(unittest.TestCase):
                     "protocol": "openai_compatible",
                     "base_url": "https://provider.example.test/v1",
                     "api_key": "ephemeral-secret",
-                    "model": "writer-test",
+                    "model": "deepseek-test",
                     "timeout_ms": 2000,
                 },
             )
@@ -340,7 +352,7 @@ class ProviderCatalogApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         payload = response.json()["data"]
         self.assertTrue(payload["ok"])
-        self.assertEqual(payload["model"], "writer-test")
+        self.assertEqual(payload["model"], "deepseek-test")
         self.assertNotIn("ephemeral-secret", str(response.json()))
 
     def test_ephemeral_probe_reports_provider_errors_without_secret(self) -> None:
@@ -370,7 +382,7 @@ class ProviderCatalogApiTests(unittest.TestCase):
                     "protocol": "openai_compatible",
                     "base_url": "https://provider.example.test/v1",
                     "api_key": "ephemeral-secret",
-                    "model": "writer-test",
+                    "model": "deepseek-test",
                 },
             )
 

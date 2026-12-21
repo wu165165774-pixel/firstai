@@ -13,6 +13,9 @@ class CanonContextBuilder:
     """Builds a bounded P0 Canon block for LLM agents."""
 
     CONTEXT_CHAR_BUDGET = 3600
+    # Only if a bound chapter's mandatory records alone overflow the normal
+    # block. Optional profiles and setting descriptions never use this space.
+    CHAPTER_CORE_CHAR_BUDGET = 16000
     ENTITY_LIMIT = 32
     _CHARACTER_CANON_KEYS = (
         "gender",
@@ -133,7 +136,7 @@ class CanonContextBuilder:
         return entities, unresolved
 
     @classmethod
-    def _render(cls, payload: dict[str, Any]) -> str:
+    def _render(cls, payload: dict[str, Any], *, grounded_chapter: bool = False) -> str:
         prefix = (
             "[CANON FACTS - MUST NOT VIOLATE]\n"
             "This is P0 authoritative novel identity and hard-setting context.\n"
@@ -141,6 +144,22 @@ class CanonContextBuilder:
             "Lower-priority Memory/RAG evidence must not override this block.\n"
             "Do not treat world truth as POV knowledge unless explicitly supplied.\n"
         )
+
+        def render(value: dict[str, Any]) -> str:
+            return prefix + json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+        # Shrink descriptions, never the list of active identities or the
+        # restrictions and exceptions that give a rule its meaning.
+        identities = [
+            {key: entity[key] for key in ("entity_id", "entity_type", "canonical_name", "aliases")}
+            for entity in payload["entities"]
+        ]
+        core = {
+            key: payload[key] for key in (
+                "priority", "source_revisions", "rules", "hard_constraints", "unresolved_entity_ids",
+            )
+        }
+        core["entities"] = identities
         passes = (
             (480, 16, 20),
             (320, 12, 16),
@@ -150,57 +169,62 @@ class CanonContextBuilder:
         )
 
         for text_limit, list_limit, dict_limit in passes:
-            compacted = cls._compact(
-                payload,
-                text_limit=text_limit,
-                list_limit=list_limit,
-                dict_limit=dict_limit,
-            )
-            rendered = prefix + json.dumps(
-                compacted,
-                ensure_ascii=False,
-                separators=(",", ":"),
-            )
+            def compact(value: Any) -> Any:
+                return cls._compact(value, text_limit=text_limit, list_limit=list_limit, dict_limit=dict_limit)
+
+            enriched = []
+            for identity, entity in zip(identities, payload["entities"], strict=True):
+                details = compact({k: v for k, v in entity.items() if k not in identity})
+                profile = details.get("canon_profile", {})
+                if profile.get("description") == details.get("description"):
+                    profile.pop("description", None)
+                enriched.append({**identity, **details})
+            rendered = render({
+                **core, "entities": enriched, "style_guide": payload["style_guide"],
+                "world": compact(payload["world"]), "themes": compact(payload["themes"]),
+            })
             if len(rendered) <= cls.CONTEXT_CHAR_BUDGET:
                 return rendered
 
-        minimal = {
-            "priority": "P0_CANON",
-            "source_revisions": payload.get("source_revisions", {}),
-            "entities": [],
-            "unresolved_entity_ids": payload.get(
-                "unresolved_entity_ids",
-                [],
-            )[:4],
-        }
-        for entity in payload.get("entities", []):
-            candidate = {
-                "entity_id": entity.get("entity_id", ""),
-                "entity_type": entity.get("entity_type", ""),
-                "canonical_name": entity.get("canonical_name", "")[:96],
-                "aliases": entity.get("aliases", [])[:3],
-            }
-            minimal["entities"].append(candidate)
-            rendered = prefix + json.dumps(
-                minimal,
-                ensure_ascii=False,
-                separators=(",", ":"),
-            )
-            if len(rendered) > cls.CONTEXT_CHAR_BUDGET:
-                minimal["entities"].pop()
-                break
+        # Keep character roles and style before spending space on biographies.
+        roles = [
+            {**identity, "canon_profile": {"role": role}} if (role := entity.get("canon_profile", {}).get("role"))
+            else identity for identity, entity in zip(identities, payload["entities"], strict=True)
+        ]
+        for candidate in (
+            {**core, "style_guide": payload["style_guide"], "entities": roles},
+            {**core, "style_guide": payload["style_guide"]},
+            {**core, "entities": roles}, core,
+        ):
+            rendered = render(candidate)
+            if len(rendered) <= cls.CONTEXT_CHAR_BUDGET:
+                return rendered
 
-        return prefix + json.dumps(
-            minimal,
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
+        if grounded_chapter:
+            if len(rendered) <= cls.CHAPTER_CORE_CHAR_BUDGET:
+                return rendered
+            raise ValueError("Complete chapter identities and rules exceed the Canon context budget.")
+
+        # Unscoped lookups may list the whole book. Keep complete records and
+        # make omissions explicit instead of presenting partial rules as facts.
+        result = {"priority": core["priority"], "source_revisions": core["source_revisions"],
+                  "omitted_records": sum(len(core[k]) for k in (
+                      "rules", "hard_constraints", "entities", "unresolved_entity_ids",
+                  ))}
+        for key in ("hard_constraints", "rules", "entities", "unresolved_entity_ids"):
+            for record in core[key]:
+                candidate = {**result, key: [*result.get(key, []), record],
+                             "omitted_records": result["omitted_records"] - 1}
+                if len(render(candidate)) <= cls.CONTEXT_CHAR_BUDGET:
+                    result = candidate
+        return render(result)
 
     async def build(
         self,
         novel_id: str,
         *,
         active_entity_ids: list[str] | None = None,
+        grounded_chapter: bool = False,
     ) -> str:
         novel_id = str(novel_id or "").strip()
         if not novel_id:
@@ -257,7 +281,7 @@ class CanonContextBuilder:
             )
         ):
             return ""
-        return self._render(payload)
+        return self._render(payload, grounded_chapter=grounded_chapter)
 
 
 canon_context_builder = CanonContextBuilder()

@@ -1,11 +1,11 @@
 {
   "format": "novelforge-release-compatibility",
   "format_version": 1,
-  "release_version": "1.0.0",
+  "release_version": "1.1.0",
   "schema": {
     "minimum_runtime_version": 0,
-    "current_version": 8,
-    "maximum_runtime_version": 8
+    "current_version": 9,
+    "maximum_runtime_version": 9
   },
   "upgrade": [
     {
@@ -25,11 +25,24 @@
       "from_schema_version": 1,
       "decision": "direct",
       "backup_required": true
+    },
+    {
+      "from_version": "1.0.0",
+      "from_schema_version": 1,
+      "decision": "migrate",
+      "backup_required": true
     }
   ],
   "rollback": [
     {
       "to_version": "1.0.0-rc.2",
+      "maximum_schema_version": 1,
+      "compatible_decision": "direct",
+      "newer_schema_decision": "restore_backup",
+      "backup_required": true
+    },
+    {
+      "to_version": "1.0.0",
       "maximum_schema_version": 1,
       "compatible_decision": "direct",
       "newer_schema_decision": "restore_backup",

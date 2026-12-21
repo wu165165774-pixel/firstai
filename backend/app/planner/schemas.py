@@ -129,8 +129,10 @@ class PlannerGenerateRequest(BaseModel):
     target: PlannerTarget
     instruction: str = Field(min_length=1, max_length=16000)
 
-    provider: str = Field(default="qwen_local", min_length=1, max_length=128)
-    model: str | None = Field(default="qwen3:8b", max_length=256)
+    provider: str = Field(default="deepseek", min_length=1, max_length=128)
+    # None delegates model selection to the configured Provider. Explicit
+    # model overrides remain supported for local Qwen or other providers.
+    model: str | None = Field(default=None, max_length=256)
     use_memory: bool = True
     reasoning_effort: PlannerReasoningEffort = "medium"
     temperature: float | None = Field(default=0.2, ge=0.0, le=2.0)

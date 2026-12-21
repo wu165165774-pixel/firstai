@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+from sqlite_test_utils import sqlite_connection
 import tempfile
 import unittest
 
@@ -139,7 +140,7 @@ class NovelPlannerStorageTests(unittest.TestCase):
         )
 
     def test_schema_contains_plan_tables(self) -> None:
-        with sqlite3.connect(
+        with sqlite_connection(
             self.db_path
         ) as conn:
             tables = {
@@ -211,7 +212,7 @@ class NovelPlannerStorageTests(unittest.TestCase):
                 themes=["迁移"],
             ),
         )
-        with sqlite3.connect(
+        with sqlite_connection(
             self.db_path
         ) as conn:
             conn.execute(

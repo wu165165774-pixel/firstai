@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import sqlite3
+import uuid
 
 from contextlib import closing
 from datetime import datetime, timezone
@@ -36,7 +39,9 @@ class SchemaMigrationService:
         6: "book_revision_assessment_actions",
         7: "book_revision_action_authorizations",
         8: "book_revision_action_coordinators",
+        9: "immutable_book_brief_history",
     }
+    SQLITE_ROLLBACK_JOURNAL_MAGIC = bytes.fromhex("d9d505f920a163d7")
 
     @classmethod
     def _checksum(
@@ -83,6 +88,232 @@ class SchemaMigrationService:
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
         return connection
+
+    @classmethod
+    def _has_hot_rollback_journal(cls, path: Path) -> bool:
+        journal = path.with_name(f"{path.name}-journal")
+        if journal.is_symlink():
+            return True
+        try:
+            if not journal.is_file() or journal.stat().st_size <= 512:
+                return False
+            with journal.open("rb") as handle:
+                return handle.read(len(cls.SQLITE_ROLLBACK_JOURNAL_MAGIC)) == (
+                    cls.SQLITE_ROLLBACK_JOURNAL_MAGIC
+                )
+        except OSError:
+            # An unreadable sidecar must not be hidden behind a generic schema
+            # error or trigger a recovery attempt during service startup.
+            return True
+
+    @staticmethod
+    def _sha256_file(path: Path) -> str:
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    def recover_rollback_journal(
+        self,
+        *,
+        data_root: str | Path,
+        database: str,
+        backup_dir: str | Path,
+        offline_confirmed: bool = False,
+        recovery_confirmed: bool = False,
+    ) -> dict[str, object]:
+        """Back up one authority DB and let SQLite recover its hot rollback journal."""
+
+        if not offline_confirmed:
+            raise SchemaMigrationError(
+                "Offline maintenance must be explicitly confirmed before journal recovery."
+            )
+        if not recovery_confirmed:
+            raise SchemaMigrationError(
+                "SQLite rollback-journal recovery must be explicitly confirmed."
+            )
+        root = self._safe_root(data_root)
+        if root is None:
+            raise SchemaMigrationError("A valid schema data root is required.")
+        authority = next(
+            (item for item in AUTHORITIES if item.filename == database),
+            None,
+        )
+        if authority is None:
+            raise SchemaMigrationError(
+                "Rollback-journal recovery only supports a named schema authority."
+            )
+        target = root / authority.filename
+        self._ensure_database_file(target, authority.filename)
+        journal = target.with_name(f"{target.name}-journal")
+        if journal.is_symlink() or not journal.is_file():
+            raise SchemaMigrationError(
+                f"SQLite rollback journal is missing: {journal.name}"
+            )
+        for suffix in ("-wal", "-shm"):
+            sidecar = target.with_name(f"{target.name}{suffix}")
+            if sidecar.exists() or sidecar.is_symlink():
+                raise SchemaMigrationError(
+                    f"SQLite {suffix[1:].upper()} sidecar exists; refusing rollback-journal recovery."
+                )
+
+        requested_backup = Path(backup_dir).expanduser()
+        if requested_backup.name in {"", ".", ".."}:
+            raise SchemaMigrationError("A new dedicated backup directory is required.")
+        try:
+            backup_parent = requested_backup.parent.resolve(strict=True)
+        except OSError as exc:
+            raise SchemaMigrationError(
+                "The parent directory for the journal recovery backup must exist."
+            ) from exc
+        backup = backup_parent / requested_backup.name
+        if backup.exists() or backup.is_symlink():
+            raise SchemaMigrationError(
+                "Journal recovery backup directory already exists; refusing to overwrite it."
+            )
+        if backup in {root, target, journal}:
+            raise SchemaMigrationError("Journal recovery backup path is unsafe.")
+
+        before = {
+            target.name: self._sha256_file(target),
+            journal.name: self._sha256_file(journal),
+        }
+        try:
+            backup.mkdir(mode=0o700)
+            for source in (target, journal):
+                destination = backup / source.name
+                with source.open("rb") as reader, destination.open("xb") as writer:
+                    for chunk in iter(lambda: reader.read(1024 * 1024), b""):
+                        writer.write(chunk)
+                    writer.flush()
+                    os.fsync(writer.fileno())
+                if self._sha256_file(destination) != before[source.name]:
+                    raise SchemaMigrationError(
+                        f"Journal recovery backup hash mismatch: {source.name}"
+                    )
+            if any(
+                self._sha256_file(source) != before[source.name]
+                for source in (target, journal)
+            ):
+                raise SchemaMigrationError(
+                    "SQLite source changed while creating the recovery backup; no recovery was attempted."
+                )
+        except SchemaMigrationError:
+            raise
+        except OSError as exc:
+            raise SchemaMigrationError(
+                f"Could not create the journal recovery backup: {backup}"
+            ) from exc
+
+        manifest_path = backup / "recovery.json"
+        manifest: dict[str, object] = {
+            "format": "novelforge-sqlite-rollback-recovery",
+            "format_version": 1,
+            "authority": authority.key,
+            "database": authority.filename,
+            "backup_files": before,
+            "offline_confirmed": True,
+            "recovery_confirmed": True,
+            "recovery_status": "backup_verified_recovery_not_started",
+        }
+
+        def persist_manifest() -> None:
+            temporary = backup / f".recovery.json.tmp.{uuid.uuid4().hex}"
+            encoded = (
+                json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2)
+                + "\n"
+            )
+            try:
+                with temporary.open("x", encoding="utf-8", newline="\n") as handle:
+                    handle.write(encoded)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(temporary, manifest_path)
+            finally:
+                temporary.unlink(missing_ok=True)
+
+        persist_manifest()
+        try:
+            with closing(sqlite3.connect(target, timeout=30.0)) as connection:
+                connection.execute("PRAGMA busy_timeout = 30000")
+                integrity = [
+                    str(row[0])
+                    for row in connection.execute("PRAGMA integrity_check")
+                ]
+                foreign_key_violations = [
+                    tuple(row)
+                    for row in connection.execute("PRAGMA foreign_key_check")
+                ]
+                schema_version = int(
+                    connection.execute("PRAGMA user_version").fetchone()[0]
+                )
+            if integrity != ["ok"]:
+                raise SchemaMigrationError(
+                    "SQLite recovery completed but integrity_check did not pass; "
+                    f"verified backup: {backup}"
+                )
+            if foreign_key_violations:
+                raise SchemaMigrationError(
+                    "SQLite recovery completed but foreign_key_check found violations; "
+                    f"verified backup: {backup}"
+                )
+            if schema_version < self.LEGACY_VERSION or schema_version > self.CURRENT_VERSION:
+                raise SchemaMigrationError(
+                    "SQLite recovery completed but schema version is unsupported; "
+                    f"verified backup: {backup}"
+                )
+            # The original startup failure occurs on this exact read-only gate.
+            with closing(self._connect_readonly(target)) as connection:
+                readonly_schema_version = int(
+                    connection.execute("PRAGMA user_version").fetchone()[0]
+                )
+            if readonly_schema_version != schema_version:
+                raise SchemaMigrationError(
+                    "SQLite recovered schema version changed during read-only verification; "
+                    f"verified backup: {backup}"
+                )
+        except SchemaMigrationError:
+            manifest["recovery_status"] = "recovered_but_validation_failed"
+            manifest["validation_error"] = "see command error; verified backup retained"
+            persist_manifest()
+            raise
+        except sqlite3.DatabaseError as exc:
+            manifest["recovery_status"] = "recovery_failed_or_validation_failed"
+            manifest["validation_error"] = type(exc).__name__
+            persist_manifest()
+            raise SchemaMigrationError(
+                "SQLite rollback-journal recovery or validation failed; "
+                f"the verified raw backup was retained at {backup}"
+            ) from exc
+
+        database_after = self._sha256_file(target)
+        journal_remaining = journal.exists()
+        manifest.update(
+            {
+                "recovery_status": "recovered_and_verified",
+                "schema_version": schema_version,
+                "integrity_check": integrity,
+                "foreign_key_violation_count": len(foreign_key_violations),
+                "database_sha256_after": database_after,
+                "journal_remaining": journal_remaining,
+            }
+        )
+        persist_manifest()
+        return {
+            "operation": "recover-rollback-journal",
+            "authority": authority.key,
+            "database": authority.filename,
+            "database_sha256_before": before[target.name],
+            "database_sha256_after": database_after,
+            "journal_sha256_before": before[journal.name],
+            "journal_remaining": journal_remaining,
+            "schema_version": schema_version,
+            "integrity_check": integrity,
+            "foreign_key_violation_count": len(foreign_key_violations),
+            "backup_dir": str(backup),
+            "recovery_status": manifest["recovery_status"],
+        }
 
     @classmethod
     def _contract_error(
@@ -143,7 +374,12 @@ class SchemaMigrationService:
         version_seven_tables = {"book_revision_action_authorizations"}
         version_seven_indexes = {"idx_book_revision_action_authorizations"}
         version_eight_tables = {"book_revision_action_coordinators"}
-        version_eight_indexes = {"idx_book_revision_action_coordinators"}
+        version_eight_indexes = {
+            "idx_book_revision_action_coordinators",
+            "idx_book_revision_action_coordinators_worker",
+        }
+        version_nine_tables = {"book_brief_revisions", "book_brief_project_sources"}
+        version_nine_indexes = {"idx_book_brief_revisions_time", "idx_book_brief_sources_revision"}
         required_tables = authority.required_columns.items()
         if authority.key == "novels" and schema_version is not None and schema_version < 2:
             required_tables = (
@@ -187,6 +423,11 @@ class SchemaMigrationService:
                 for table, columns in required_tables
                 if table not in version_eight_tables
             )
+        if authority.key == "novels" and schema_version is not None and schema_version < 9:
+            required_tables = (
+                (table, columns) for table, columns in required_tables
+                if table not in version_nine_tables
+            )
         for table, required_columns in required_tables:
             if table not in tables:
                 return f"missing_table:{table}"
@@ -222,8 +463,19 @@ class SchemaMigrationService:
         if authority.key == "novels" and schema_version is not None and schema_version < 8:
             required_indexes = required_indexes - version_eight_indexes
         missing_indexes = sorted(required_indexes - indexes)
+        if authority.key == "novels" and schema_version is not None and schema_version < 9:
+            missing_indexes = sorted(set(missing_indexes) - version_nine_indexes)
         if missing_indexes:
             return f"missing_index:{missing_indexes[0]}"
+        required_triggers = authority.required_triggers
+        if authority.key == "novels" and schema_version is not None and schema_version < 9:
+            required_triggers = frozenset()
+        triggers = {str(row[0]) for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='trigger'"
+        )}
+        missing_triggers = sorted(required_triggers - triggers)
+        if missing_triggers:
+            return f"missing_trigger:{missing_triggers[0]}"
         return None
 
     @classmethod
@@ -685,8 +937,21 @@ class SchemaMigrationService:
             );
             CREATE INDEX IF NOT EXISTS idx_book_revision_action_coordinators
             ON book_revision_action_coordinators(novel_id, branch_id, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_book_revision_action_coordinators_worker
+            ON book_revision_action_coordinators(updated_at ASC, coordinator_id ASC);
             """
         )
+
+    def _apply_version_9(
+        self,
+        connection: sqlite3.Connection,
+        authority: SchemaAuthority,
+    ) -> None:
+        if authority.key == "novels":
+            from app.novels.storage import NovelProjectStorage
+
+            # execute(), not executescript(): keep DDL and baseline in the migration transaction.
+            NovelProjectStorage._initialize_book_brief_history(connection)
 
     def _upgrade_authority(
         self,
@@ -881,6 +1146,13 @@ class SchemaMigrationService:
             if not path.exists():
                 continue
             self._ensure_database_file(path, authority.filename)
+            if self._has_hot_rollback_journal(path):
+                raise SchemaMigrationError(
+                    "Runtime SQLite rollback journal requires offline recovery: "
+                    f"{authority.filename}. Stop all database writers, preserve the "
+                    "database and journal, then use the explicitly confirmed "
+                    "schema recover-rollback-journal command."
+                )
             try:
                 with closing(self._connect_readonly(path)) as connection:
                     version = int(

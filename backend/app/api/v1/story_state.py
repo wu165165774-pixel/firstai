@@ -3,13 +3,18 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException, Query, status
 
 from app.manuscripts.storage import ManuscriptNotFoundError
+from app.novels.storage import NovelProjectNotFoundError
 from app.story_state.schemas import (
     ChapterStateDeltaListResponse,
     NovelStateSnapshotResponse,
     StoryStateProjectionJobListResponse,
     StoryStatePlanResponse,
     StoryStateObligationReportResponse,
+    StoryStateContinuationRequest,
     StoryStateProjectionResponse,
+    StoryStateScheduleRepairPreviewRequest,
+    StoryStateScheduleRepairPreviewResponse,
+    StoryStateScheduleRepairRequest,
 )
 from app.story_state.service import StoryStateService
 from app.story_state.storage import (
@@ -87,6 +92,45 @@ async def get_story_state_obligations(
     except StoryStateNotFoundError as exc:
         raise _not_found(exc) from exc
     return StoryStateObligationReportResponse(data=report)
+
+
+@router.post("/plan/character-schedule/preview", response_model=StoryStateScheduleRepairPreviewResponse)
+async def preview_character_schedule_repair(
+    novel_id: str, payload: StoryStateScheduleRepairPreviewRequest,
+) -> StoryStateScheduleRepairPreviewResponse:
+    try:
+        result = _service().preview_character_schedule_repair(novel_id, payload)
+    except (StoryStateConflictError, StoryStateNotFoundError) as exc:
+        raise _conflict(exc) from exc
+    return StoryStateScheduleRepairPreviewResponse(data=result)
+
+
+@router.post("/plan/character-schedule/accept", response_model=StoryStatePlanResponse)
+async def repair_character_schedule(
+    novel_id: str, payload: StoryStateScheduleRepairRequest,
+) -> StoryStatePlanResponse:
+    try:
+        result = _service().repair_character_schedule(novel_id, payload)
+    except (StoryStateConflictError, StoryStateNotFoundError) as exc:
+        raise _conflict(exc) from exc
+    return StoryStatePlanResponse(data=result)
+
+
+@router.post(
+    "/plan/continuation",
+    response_model=StoryStatePlanResponse,
+)
+async def extend_story_state_continuation_plan(
+    novel_id: str,
+    payload: StoryStateContinuationRequest,
+) -> StoryStatePlanResponse:
+    try:
+        plan = _service().persist_continuation_plan(novel_id, payload)
+    except (StoryStateNotFoundError, NovelProjectNotFoundError) as exc:
+        raise _not_found(exc) from exc
+    except StoryStateConflictError as exc:
+        raise _conflict(exc) from exc
+    return StoryStatePlanResponse(data=plan)
 
 
 @router.get(

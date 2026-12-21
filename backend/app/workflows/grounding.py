@@ -1,25 +1,39 @@
 from __future__ import annotations
 
 import json
+import re
 
 from dataclasses import dataclass, field
 from threading import Lock
 from typing import Any
 
+from app.chapter_length import SEGMENTED_DRAFT_MIN_TARGET, book_revision_window, character_count
 from app.manuscripts.storage import ManuscriptStorage
+from app.novels.briefs import brief_from_project
 from app.novels.schemas import ChapterPlan
 from app.novels.service import NovelProjectService
 from app.novels.storage import NovelProjectNotFoundError
-from app.story_state.service import StoryStateService
+from app.story_state.service import (
+    StoryStateService,
+    late_book_foreshadow_policy,
+)
 from app.story_state.schemas import NovelStateSnapshot
 from app.story_state.storage import (
     StoryStateConflictError,
     StoryStateNotFoundError,
     StoryStateStorage,
 )
-from app.scene_engine import SceneEngineConflictError, ScenePlanner
+from app.scene_engine import ChapterBoundaryContract, SceneEngineConflictError, ScenePlanner
 
 from .schemas import ChapterWorkflowRequest
+from .book_passages import PASSAGES, BookPassages
+from .book_scene_source import BookSceneSource, accepted_length_floor
+from .continuity_sources import (
+    ContinuitySource, adjacent_schedules, custody_excerpts, needs_legible_record, references,
+    item_description_excerpts, plan_item_names, required_item_names, resolution_excerpts,
+)
+from .paragraph_revision import LengthQualityFloor
+from .storage import WorkflowRunStorage
 
 
 class ChapterWorkflowGroundingNotFoundError(LookupError):
@@ -49,7 +63,21 @@ class ChapterWorkflowGrounding:
     story_state_obligations: tuple[dict[str, Any], ...] = field(
         default_factory=tuple
     )
+    actionable_story_state_obligations: tuple[dict[str, Any], ...] | None = None
     book_revision_source_content: str = ""
+    book_revision_source_excerpts: tuple[tuple[str, str], ...] = ()
+    book_scene_source: BookSceneSource | None = None
+    book_length_floor: LengthQualityFloor | None = None
+    continuity_sources: tuple[ContinuitySource, ...] = ()
+    schedule_context: str = ""
+    custody_evidence: tuple[dict, ...] = ()
+    resolution_evidence: tuple[dict, ...] = ()
+    book_passage_run: dict[str, Any] | None = field(default=None, repr=False)
+    continuity_dependencies: tuple[str, ...] = ()
+    previous_dependencies: tuple[str, ...] = ()
+    protect_record_legibility: bool = False
+    narration: str = ""
+    scene_details: str = ""
 
 
 class ChapterWorkflowGroundingService:
@@ -63,19 +91,13 @@ class ChapterWorkflowGroundingService:
 
     _PREFIX = (
         "[GROUNDED CHAPTER PLAN - MUST FOLLOW]\n"
-        "This is P0.3 authoritative planning context for the current "
-        "chapter workflow.\n"
-        "Follow the selected Chapter Plan coordinates, POV, objective, "
-        "scene beats, continuity dependencies, and target word count.\n"
-        "Accepted prior Manuscript revisions are authoritative continuity; "
-        "unaccepted candidates are excluded.\n"
-        "Novel State contains validated occurred-state deltas before this "
-        "chapter; never treat planned state as already occurred.\n"
-        "story_state_obligations are planned narrative debt only; use them "
-        "to prioritize or verify this chapter, but never claim a setup, "
-        "reveal, or payoff occurred without exact prose evidence.\n"
-        "Canon remains P0 and overrides conflicts. Memory/RAG is supporting "
-        "evidence and must not override this plan or Canon.\n"
+        "P0.3 Chapter Plan binds coordinates, POV, objective, beats, "
+        "continuity and word count. Canon is P0. Memory/RAG is secondary.\n"
+        "Only accepted prior Manuscript and validated Novel State establish "
+        "past events. Plans and story_state_obligations are not evidence. "
+        "For each registry ID follow its planned_target across the chapter, "
+        "without substituting a nearby mystery or revealing later answers. "
+        "Require exact prose evidence for setup, reveal and payoff.\n"
     )
 
     _DROP_KEYS = {
@@ -98,6 +120,8 @@ class ChapterWorkflowGroundingService:
         "accepted_manuscript_continuity",
         "novel_state",
         "story_state_obligations",
+        "actionable_issues",
+        "overdue_outside_window",
         "adjacent_chapter_plans",
         "novel_id",
         "chapter_plan_id",
@@ -150,7 +174,14 @@ class ChapterWorkflowGroundingService:
         manuscript_storage: ManuscriptStorage | None = None,
         story_state_storage: StoryStateStorage | None = None,
         story_state_service: StoryStateService | None = None,
+        workflow_storage: WorkflowRunStorage | None = None,
+        *,
+        experimental_scene_revision: bool = False,
     ) -> None:
+        self.workflow_storage = workflow_storage
+        # Only isolated experiments construct this explicitly. A client flag
+        # cannot change the strategy for a queued or resumed revision.
+        self._experimental_scene_revision = experimental_scene_revision
         self.novel_service = novel_service or NovelProjectService()
         self.manuscript_storage = (
             manuscript_storage
@@ -165,6 +196,29 @@ class ChapterWorkflowGroundingService:
             self.manuscript_storage,
             self.novel_service,
         )
+
+    @staticmethod
+    def _scene_introductions(plan, scenes, obligations) -> list[list[dict[str, str]]]:
+        """Assign only this chapter's due introductions to the first matching beat."""
+        due = {
+            item["registry_id"].removeprefix("THREAD-CHAR-")
+            for item in obligations.get("actionable_issues", [])
+            if item.get("issue_type") == "thread_introduction_due"
+            and str(item.get("registry_id", "")).startswith("THREAD-CHAR-")
+        }
+        arcs = {arc.character_id: arc for arc in plan.character_arcs if arc.character_id in due}
+        result = []
+        for scene in scenes:
+            current = []
+            for character_id in scene.participant_ids:
+                arc = arcs.pop(character_id, None)
+                if arc is not None and arc.character_name:
+                    current.append({
+                        "name": arc.character_name, "role": arc.role,
+                        "start_state": arc.start_state, "desire": arc.desire,
+                    })
+            result.append(current)
+        return result
 
     @staticmethod
     def has_binding(request: ChapterWorkflowRequest) -> bool:
@@ -490,6 +544,35 @@ class ChapterWorkflowGroundingService:
         }
 
     @classmethod
+    def _scene_details(cls, chapter: ChapterPlan, message: str) -> str:
+        """Restore whole omitted directions from this chapter for whole-chapter calls."""
+        rendered = json.loads(message.removeprefix(cls._PREFIX))["chapter_plan"]
+        scenes = {item.get("order"): item for item in rendered.get("scene_beats", [])}
+        missing = []
+        for beat in chapter.scene_beats:
+            shown = scenes.get(beat.order, {})
+            for field in ("summary", "purpose"):
+                value = getattr(beat, field)
+                if value and shown.get(field) != value:
+                    missing.append({"order": beat.order, field: value})
+        missing.extend(
+            {"continuity_dependency": text} for text in chapter.continuity_dependencies
+            if text and text not in rendered.get("continuity_dependencies", [])
+        )
+        if not missing:
+            return ""
+        # A long manual plan may contain more than a chapter of directions.
+        # Never split a quote or remove a negation at the end of a direction.
+        kept = []
+        remaining = cls.CONTEXT_CHAR_BUDGET - 64
+        for item in missing:
+            size = len(cls._json(item)) + 1
+            if size <= remaining:
+                kept.append(item)
+                remaining -= size
+        return cls._json({"details": kept, "omitted": len(missing) - len(kept)})
+
+    @classmethod
     def _render_context(
         cls,
         context: dict[str, Any],
@@ -613,7 +696,59 @@ class ChapterWorkflowGroundingService:
                 for item in context.get("accepted_manuscript_continuity", [])[:2]
             ],
         }
-        return cls._PREFIX + cls._json(lean)
+        encoded = cls._json(lean)
+        if len(encoded) <= json_budget:
+            return cls._PREFIX + encoded
+        # Real multi-scene chapters can overflow even the lean rendering.
+        # Keep identity in binding, and send each active promise only once.
+        # Complete state, prior hashes and all audit issues remain on grounding.
+        obligations = lean["story_state_obligations"]
+        lean["story_state_obligations"] = {
+            "plan_revision": obligations.get("plan_revision"),
+            "actionable_issues": [
+                {k: item[k] for k in ("registry_id", "issue_type", "status", "proposal_required",
+                                      "planned_target") if k in item}
+                for item in obligations.get("actionable_issues", [])
+            ],
+        }
+        lean["story_arc"] = {"title": arc.get("title"), "objective": str(arc.get("objective", ""))[:120]}
+        lean["accepted_manuscript_continuity"] = [
+            {k: item[k] for k in ("chapter_number", "accepted_revision", "ending_excerpt")}
+            for item in lean["accepted_manuscript_continuity"]
+        ]
+        selected = lean["chapter_plan"]
+        for key in ("chapter_plan_id", "arc_id", "revision", "summary"):
+            selected.pop(key)
+        for beat in selected["scene_beats"]:
+            beat.pop("location_id")
+        for limit in (160, 96, 64, 48, 32):
+            if limit == 96:
+                # Dense resolution chapters receive the complete targets in
+                # a separate system message. Never truncate a registry ID.
+                lean["story_state_obligations"] = {
+                    "plan_revision": obligations.get("plan_revision"),
+                    "separate_actionable_targets": len(obligations.get("actionable_issues", [])),
+                }
+            shortened = {
+                **selected,
+                "scene_beats": [
+                    {**beat, "summary": beat["summary"][:limit]} for beat in selected["scene_beats"]
+                ],
+                "continuity_dependencies": [item[:limit] for item in selected["continuity_dependencies"]],
+            }
+            lean["chapter_plan"] = shortened
+            encoded = cls._json(lean)
+            if len(encoded) <= json_budget:
+                return cls._PREFIX + encoded
+            if limit == 96:
+                lean["accepted_manuscript_continuity"] = lean["accepted_manuscript_continuity"][-1:]
+                lean["story_arc"].pop("objective")
+            if limit == 64:
+                for beat in selected["scene_beats"]:
+                    beat.pop("beat_id")
+        raise ChapterWorkflowGroundingConflictError(
+            "Chapter context cannot fit the grounded scene and obligation targets."
+        )
 
     @staticmethod
     def _chapter_summary(chapter: ChapterPlan) -> dict[str, Any]:
@@ -742,17 +877,38 @@ class ChapterWorkflowGroundingService:
             ),
         }
 
+    @staticmethod
+    def _setup_target(registry_id: str, planned: str, dependencies: list[str]) -> str:
+        """Retain an explicitly scheduled seed even in a single-scene prompt."""
+        marker = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(registry_id)}(?![A-Za-z0-9_-])")
+        anchors = list(dict.fromkeys(text for text in dependencies if marker.search(text)))
+        if not anchors:
+            return planned
+        return (
+            "本章只铺设线索，按章纲给出的具体方式留下可回查的正文证据。"
+            "不得为提前兑现而另加事件。章纲原文：" + " ".join(anchors)
+            + "\n长期关联：" + planned
+        )
+
     def _story_state_obligation_context(
         self,
         novel_id: str,
         chapter_number: int,
+        prior_snapshot: NovelStateSnapshot | None = None,
+        *,
+        chapter: ChapterPlan | None = None,
     ) -> dict[str, Any]:
         """Expose planned narrative debt without treating it as occurred state."""
 
+        if prior_snapshot is None:
+            prior_snapshot = self.story_state_storage.build_grounding_snapshot_before(
+                novel_id, chapter_number,
+            )
         try:
             report = self.story_state_service.obligation_report(
                 novel_id,
                 as_of_chapter=chapter_number,
+                prior_snapshot=prior_snapshot,
             )
         except StoryStateNotFoundError:
             return {
@@ -764,9 +920,85 @@ class ChapterWorkflowGroundingService:
                 "overdue_count": 0,
                 "due_count": 0,
                 "issues": [],
+                "actionable_issues": [],
+                "overdue_outside_window": [],
             }
 
         payload = report.model_dump(mode="json")
+        # An overdue registry item is still important audit/planning debt, but
+        # its original window is no longer an authorized transition window for
+        # this chapter.  Keep the complete report for counts and diagnostics;
+        # expose only currently actionable entries to Writer/Review contracts.
+        all_issues = payload.get("issues", [])
+        if not isinstance(all_issues, list):
+            all_issues = []
+        annotated: list[dict[str, Any]] = []
+        actionable: list[dict[str, Any]] = []
+        outside_window: list[dict[str, Any]] = []
+        for raw_issue in all_issues:
+            if not isinstance(raw_issue, dict):
+                continue
+            issue = dict(raw_issue)
+            issue_type = str(issue.get("issue_type") or "")
+            start = int(issue.get("due_chapter_start") or 0)
+            end = int(issue.get("due_chapter_end") or 0)
+            in_window = start <= chapter_number <= end if start and end else False
+            is_overdue = "overdue" in issue_type
+            current_chapter_actionable = bool(in_window and not is_overdue)
+            issue["current_chapter_actionable"] = current_chapter_actionable
+            issue["proposal_required"] = bool(
+                current_chapter_actionable and chapter_number == end
+            )
+            annotated.append(issue)
+            if current_chapter_actionable:
+                actionable.append(issue)
+            else:
+                outside_window.append(issue)
+        if actionable:
+            # Registry IDs and generic deadline messages carry no story meaning.
+            # Read the exact promise for the current stage, excluding future payoffs.
+            record = self.story_state_service.get_current_plan(novel_id)
+            plan = record.plan
+            if plan.plan_revision != payload["plan_revision"] or plan.novel_id != novel_id:
+                raise ChapterWorkflowGroundingConflictError(
+                    "Story State plan changed while resolving obligation targets."
+                )
+            targets = {}
+            for thread in plan.threads:
+                target = thread.objective
+                if thread.thread_type == "character_goal":
+                    target = f"{thread.title}。{thread.objective}"
+                for stage in ("thread_introduction_due", "thread_resolution_due"):
+                    targets[stage, thread.thread_id] = target
+                if thread.thread_type == "character_goal":
+                    targets["thread_introduction_due", thread.thread_id] = (
+                        f"{thread.title}。本章引入该人物，须能从具体行为及身份辨认本人。"
+                        f"不得借用他人行动，后续发展留待后文。全程目标：{thread.objective}"
+                    )
+            for question in plan.questions:
+                for stage in ("question_open_due", "question_resolution_due"):
+                    targets[stage, question.question_id] = question.question
+            for clue in plan.foreshadows:
+                targets["foreshadow_setup_due", clue.foreshadow_id] = clue.setup
+                targets["foreshadow_payoff_due", clue.foreshadow_id] = clue.intended_payoff
+            for issue in actionable:
+                target = targets.get((issue["issue_type"], issue["registry_id"]))
+                if not target:
+                    raise ChapterWorkflowGroundingConflictError(
+                        "Story State obligation lacks its planned target."
+                    )
+                if chapter is not None and issue["issue_type"] == "foreshadow_setup_due":
+                    target = self._setup_target(
+                        issue["registry_id"], target, chapter.continuity_dependencies,
+                    )
+                    # Preserve the original target for recovery comparison. A
+                    # director-derived setup may quote the *future* outcome.
+                    clue = next(c for c in plan.foreshadows if c.foreshadow_id == issue["registry_id"])
+                    issue["payoff_window"] = [clue.earliest_payoff_chapter, clue.latest_payoff_chapter]
+                issue["planned_target"] = target
+        payload["issues"] = annotated
+        payload["actionable_issues"] = actionable
+        payload["overdue_outside_window"] = outside_window
         payload["mode"] = "planned_obligations"
         return payload
 
@@ -814,6 +1046,11 @@ class ChapterWorkflowGroundingService:
                 f"current={chapter.revision}."
             )
 
+        if chapter.metadata.get("archived") is True:
+            raise ChapterWorkflowGroundingConflictError(
+                "Selected Chapter Plan is archived; it cannot generate a chapter."
+            )
+
         if plan.is_stale:
             raise ChapterWorkflowGroundingConflictError(
                 "Novel Plan is stale; refresh it before starting the "
@@ -830,8 +1067,39 @@ class ChapterWorkflowGroundingService:
                 "the Chapter Workflow."
             )
 
+        plan_boundary = chapter.metadata.get("chapter_boundary_contract")
+        request_boundary = request.metadata.get("chapter_boundary_contract")
+        if plan_boundary is not None:
+            try:
+                plan_boundary = ChapterBoundaryContract.model_validate(plan_boundary).model_dump(
+                    mode="json", exclude_defaults=True,
+                )
+                if request_boundary is not None:
+                    request_boundary = ChapterBoundaryContract.model_validate(request_boundary).model_dump(
+                        mode="json", exclude_defaults=True,
+                    )
+                    if request_boundary != plan_boundary:
+                        raise ValueError("request boundary conflicts with accepted Chapter Plan")
+            except (TypeError, ValueError) as exc:
+                raise ChapterWorkflowGroundingConflictError(
+                    f"Chapter Plan boundary contract is invalid or conflicting: {exc}"
+                ) from exc
+        elif request_boundary is not None:
+            try:
+                plan_boundary = ChapterBoundaryContract.model_validate(request_boundary).model_dump(
+                    mode="json", exclude_defaults=True,
+                )
+            except (TypeError, ValueError) as exc:
+                raise ChapterWorkflowGroundingConflictError(
+                    f"Workflow boundary contract is invalid: {exc}"
+                ) from exc
+
         book_revision_source_content = ""
+        passage_run = None
+        book_revision_source_excerpts: list[tuple[str, str]] = []
         book_revision_metadata: dict[str, Any] = {}
+        scene_revision = False
+        book_floor = None
         if request.metadata.get("generation_target") == "book_revision":
             from app.book_review.branch_service import BookRevisionBranchService
             from app.book_review.branch_storage import (
@@ -866,6 +1134,7 @@ class ChapterWorkflowGroundingService:
                     novel_service=self.novel_service,
                     manuscript_service=ManuscriptService(
                         self.manuscript_storage,
+                        workflow_storage=self.workflow_storage,
                         novel_service=self.novel_service,
                     ),
                     storage=BookRevisionBranchStorage(
@@ -900,6 +1169,7 @@ class ChapterWorkflowGroundingService:
                 request.chapter_plan_id != task.chapter_plan_id
                 or request.chapter_plan_revision != task.chapter_plan_revision
                 or request.instruction != task.instruction
+                or not task.matches_editorial_scope(request.metadata)
                 or mismatched_binding
             ):
                 raise ChapterWorkflowGroundingConflictError(
@@ -945,12 +1215,68 @@ class ChapterWorkflowGroundingService:
                 raise ChapterWorkflowGroundingConflictError(
                     "Book revision accepted Manuscript revision/hash changed before Grounding."
                 )
+            if "chapter_word_count_out_of_range" in task.finding_codes:
+                # Intersect the proven task's review window with the accepted
+                # plan only after checking the original, unmodified contract.
+                target = int(chapter.target_word_count or 0)
+                bounds = dict(plan_boundary or {})
+                try:
+                    minimum, maximum = book_revision_window(target, bounds)
+                except ValueError as exc:
+                    raise ChapterWorkflowGroundingConflictError(str(exc)) from exc
+                plan_boundary = {
+                    **bounds, "minimum_non_whitespace_characters": minimum,
+                    "maximum_non_whitespace_characters": maximum,
+                }
             book_revision_source_content = accepted.content
+            if PASSAGES in request.metadata:
+                spec = BookPassages.model_validate(request.metadata[PASSAGES])
+                if spec.retain:
+                    passage_run = revision_service.manuscript_service.workflow_storage.get_run(spec.retain.run_id)
+                    if passage_run["novel_id"] != request.novel_id:
+                        raise ChapterWorkflowGroundingConflictError("Book edit run belongs to another novel.")
+            # Only locate actual quotes in the accepted version. Old reasons,
+            # scores and proposed transitions are never proof for a new draft.
+            proposal = accepted.story_state_proposal
+            compact = bool(task.workflow_metadata.get("book_revision_compact_output_contract"))
+            if proposal and compact:
+                for changes, field_name in (
+                    (proposal.thread_changes, "thread_id"),
+                    (proposal.question_changes, "question_id"),
+                    (proposal.foreshadow_changes, "foreshadow_id"),
+                ):
+                    for change in changes:
+                        excerpt = change.evidence.excerpt
+                        if excerpt and len(excerpt) <= 240 and excerpt in accepted.content:
+                            book_revision_source_excerpts.append((getattr(change, field_name), excerpt))
             book_revision_metadata = {
                 key: request.metadata[key]
                 for key in required
             }
             book_revision_metadata["generation_target"] = "book_revision"
+            if compact:
+                book_revision_metadata["book_revision_compact_output_contract"] = True
+                if set(task.finding_codes) == {"chapter_word_count_out_of_range"}:
+                    try:
+                        source = revision_service.manuscript_service.workflow_storage.get_run(
+                            accepted.source_workflow_run_id
+                        )
+                        book_floor = accepted_length_floor(source, accepted)
+                    except (KeyError, TypeError, ValueError) as exc:
+                        raise ChapterWorkflowGroundingConflictError(
+                            "Cannot verify the accepted review before book reduction."
+                        ) from exc
+                    book_revision_metadata["book_revision_protected_quotes"] = len(book_floor.quotes)
+                    book_revision_metadata["book_revision_baseline_run_id"] = source["run_id"]
+                scene_revision = (
+                    self._experimental_scene_revision
+                    and book_floor is not None
+                    and character_count(accepted.content) > plan_boundary["maximum_non_whitespace_characters"]
+                    and chapter.target_word_count >= SEGMENTED_DRAFT_MIN_TARGET
+                    and 2 <= len(chapter.scene_beats) <= 12
+                    and not request.metadata.get("book_revision_terminal_contract")
+                    and not request.metadata.get("disable_segmented_draft")
+                )
             book_revision_metadata["book_revision_source_validated"] = True
             book_revision_metadata["book_revision_source_content_chars"] = len(accepted.content)
 
@@ -972,19 +1298,86 @@ class ChapterWorkflowGroundingService:
         obligations = self._story_state_obligation_context(
             request.novel_id,
             chapter.chapter_number,
+            novel_state,
+            chapter=chapter,
+        )
+        redraft = request.metadata.get("reviewed_redraft")
+        if isinstance(redraft, dict) and redraft.get("action") in {
+            "edit_before_rejected_extension", "recover_empty_completion_once",
+        }:
+            if (not chapter.closing_state or chapter.closing_state != redraft.get("closing_state")
+                    or request.auto_rewrite or request.max_revision_rounds != 0
+                    or request.metadata.get("disable_segmented_draft") is not True):
+                raise ChapterWorkflowGroundingConflictError(
+                    "Extension edit requires the original closing state and a single full edit."
+                )
+        if isinstance(redraft, dict) and redraft.get("action") in {
+            "reject_misgrounded_draft_once", "continue_rejected_review_once", "reject_misreported_transition_once",
+        }:
+            if (redraft["action"] == "reject_misreported_transition_once"
+                    and chapter.closing_state != redraft.get("closing_state")):
+                raise ChapterWorkflowGroundingConflictError("Reviewed transition closing state changed.")
+            if obligations["plan_revision"] != redraft.get("plan_revision") or not any(
+                item["issue_type"] == "foreshadow_payoff_due"
+                and item["registry_id"] == redraft.get("registry_id")
+                and item["planned_target"] == redraft.get("planned_target")
+                and item["proposal_required"]
+                for item in obligations["actionable_issues"]
+            ):
+                raise ChapterWorkflowGroundingConflictError(
+                    "Reviewed redraft no longer matches the planned payoff deadline."
+                )
+        late_book_policy = late_book_foreshadow_policy(
+            chapter_number=chapter.chapter_number,
+            total_chapters=self.novel_service.planned_chapter_count(request.novel_id),
         )
         selected_volume = [
             item.model_dump(mode="json")
             for item in plan.volume_plans
             if item.volume_number == arc.volume_number
         ][:1]
-        accepted_continuity = (
-            self.manuscript_storage.list_accepted_before(
-                request.novel_id,
-                chapter.chapter_number,
-                limit=self.ADJACENT_PREVIOUS_LIMIT,
-            )
+        current_plan_text = "\n".join([chapter.summary, *chapter.continuity_dependencies,
+                                       *(beat.summary for beat in chapter.scene_beats)])
+        excluded = {
+            name for entity in (*bible.locations, *bible.characters, *bible.factions)
+            for name in (entity.get("name"), entity.get("canonical_name")) if isinstance(name, str) and name
+        }
+        item_names = required_item_names(project.constraints, current_plan_text, excluded)
+        described_items = plan_item_names(chapter.continuity_dependencies, excluded)
+        lookback = 24 if described_items else (12 if item_names else self.ADJACENT_PREVIOUS_LIMIT)
+        accepted_rows = self.manuscript_storage.list_accepted_before(
+            request.novel_id, chapter.chapter_number, limit=lookback,
         )
+        accepted_continuity = accepted_rows[-self.ADJACENT_PREVIOUS_LIMIT:]
+        try:
+            custody = custody_excerpts(accepted_rows[-12:], chapter.chapter_number, item_names)
+            descriptions = item_description_excerpts(accepted_rows, chapter.chapter_number, described_items)
+            custody = tuple(record for record in descriptions if record not in custody) + custody
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ChapterWorkflowGroundingConflictError("Cannot verify accepted custody sources.") from exc
+        dependencies = references(chapter.continuity_dependencies, chapter.chapter_number)
+        try:
+            schedule_context = adjacent_schedules(accepted_continuity, chapter.chapter_number, current_plan_text)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ChapterWorkflowGroundingConflictError("Cannot verify accepted schedule sources.") from exc
+        continuity_sources = ()
+        if dependencies:
+            rows = self.manuscript_storage.list_accepted_before(
+                request.novel_id, chapter.chapter_number, limit=len(dependencies), chapter_numbers=tuple(dependencies),
+            )
+            try:
+                continuity_sources = tuple(ContinuitySource.load(row, dependencies) for row in rows)
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ChapterWorkflowGroundingConflictError("Cannot verify accepted chapter references.") from exc
+        resolution_evidence = ()
+        targets = [item["planned_target"] for item in obligations["actionable_issues"]
+                   if item["issue_type"] in {"thread_resolution_due", "question_resolution_due"}]
+        if targets and novel_state.applied_delta_ids and not book_revision_source_content:
+            try:
+                sources = self.story_state_storage.recent_grounding_sources(novel_state)
+                resolution_evidence = resolution_excerpts(sources, chapter.chapter_number, targets)
+            except (KeyError, TypeError, ValueError, StoryStateConflictError) as exc:
+                raise ChapterWorkflowGroundingConflictError("Cannot verify accepted resolution sources.") from exc
         accepted_context = [
             {
                 key: value
@@ -1070,6 +1463,11 @@ class ChapterWorkflowGroundingService:
             item.model_dump(mode="json") for item in scene_plan.scenes
         ]
         message = self._render_context(context)
+        brief = brief_from_project(project)
+        narration = {
+            key: value for key in ("genre", "language", "audience", "tones", "pov_strategy")
+            if (value := getattr(brief, key))
+        }
         segment_messages: list[str] = []
         dumped_chapter = self._dump(chapter)
         for segment_index, beat in enumerate(chapter.scene_beats):
@@ -1137,6 +1535,11 @@ class ChapterWorkflowGroundingService:
             ],
             "manuscript_continuity_mode": "accepted_only",
             "story_state_mode": "validated_accepted_only",
+            # The workflow may use the same read-only Story State service to
+            # discard model proposals that cannot be accepted for this
+            # chapter.  This is a capability marker so synthetic test
+            # groundings and legacy callers do not silently query storage.
+            "story_state_validation_enabled": True,
             "story_state_through_chapter": novel_state.through_chapter,
             "story_state_source_digest": novel_state.source_digest,
             "story_state_obligation_mode": obligations["mode"],
@@ -1147,13 +1550,56 @@ class ChapterWorkflowGroundingService:
                 "overdue_count"
             ],
             "story_state_obligation_due_count": obligations["due_count"],
+            "story_state_obligation_targets": {
+                item["registry_id"]: item["planned_target"]
+                for item in obligations["actionable_issues"]
+            },
+            "planned_total_chapters": late_book_policy["total_chapters"],
+            "late_book_foreshadow_policy": late_book_policy,
+            "late_book_foreshadow_cutoff_chapter": late_book_policy[
+                "cutoff_chapter"
+            ],
+            "late_book_foreshadow_closed": late_book_policy["is_late_book"],
+            "occurred_foreshadow_ids": [
+                key for key, value in novel_state.foreshadow_states.items()
+                if value != "planned"
+            ],
             "memory_query": memory_query,
             "planning_freshness_validated": True,
         }
+        if plan_boundary is not None:
+            metadata["chapter_boundary_contract"] = plan_boundary
         metadata.update(book_revision_metadata)
+        if dependencies:
+            metadata["accepted_dependency_sources"] = [
+                dict(chapter_number=s.chapter, revision=s.revision,
+                     manuscript_chapter_id=s.manuscript_id, content_sha256=s.content_hash)
+                for s in continuity_sources
+            ]
+        scene_source = None
+        if scene_revision:
+            try:
+                scene_source = BookSceneSource.verified(source, accepted, scene_plan, request.novel_id)
+            except (KeyError, ValueError, TypeError) as exc:
+                raise ChapterWorkflowGroundingConflictError(
+                    "Cannot verify the accepted source for book scene revision."
+                ) from exc
+            if scene_source:
+                metadata["book_revision_scene_source_run_id"] = scene_source.run_id
+                # Name windows are experimental too. Only the verified source
+                # activates them, never a field supplied in request metadata.
+                owners = {f"THREAD-CHAR-{arc.character_id}": arc.character_name for arc in plan.character_arcs}
+                for obligation in obligations["actionable_issues"]:
+                    if obligation["issue_type"] == "thread_introduction_due":
+                        name = owners.get(obligation["registry_id"])
+                        if name:
+                            obligation["owner_name"] = name
+        introductions = self._scene_introductions(plan, scene_plan.scenes, obligations)
         return ChapterWorkflowGrounding(
             message=message,
             metadata=metadata,
+            narration=self._json(narration),
+            scene_details=self._scene_details(chapter, message),
             target_word_count=chapter.target_word_count,
             scene_beats=tuple(
                 json.dumps(
@@ -1174,6 +1620,7 @@ class ChapterWorkflowGroundingService:
             segment_contracts=tuple(
                 {
                     **dict(beat.metadata.get("quality_contract", {})),
+                    "character_introductions": introductions[index],
                     "scene_contract": scene_plan.scenes[index].model_dump(
                         mode="json"
                     ),
@@ -1192,7 +1639,28 @@ class ChapterWorkflowGroundingService:
             story_state_obligations=tuple(
                 obligations.get("issues", [])[:64]
             ),
+            actionable_story_state_obligations=tuple(
+                obligations.get("actionable_issues", obligations.get("issues", []))[:64]
+            ),
             book_revision_source_content=book_revision_source_content,
+            book_passage_run=passage_run,
+            book_revision_source_excerpts=tuple(book_revision_source_excerpts[:12]),
+            book_scene_source=scene_source,
+            book_length_floor=book_floor,
+            continuity_sources=continuity_sources,
+            schedule_context=schedule_context,
+            custody_evidence=custody,
+            resolution_evidence=resolution_evidence,
+            continuity_dependencies=tuple(chapter.continuity_dependencies),
+            protect_record_legibility=any(
+                needs_legible_record(chapter.chapter_number, item.chapter_number, item.continuity_dependencies)
+                for item in chapters if item.chapter_number > chapter.chapter_number
+                and not item.is_stale and item.metadata.get("archived") is not True
+            ),
+            previous_dependencies=next((
+                tuple(item.continuity_dependencies) for item in chapters
+                if item.chapter_number == chapter.chapter_number - 1 and not item.is_stale
+            ), ()),
         )
 
 

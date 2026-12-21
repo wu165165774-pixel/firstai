@@ -7,6 +7,11 @@ from .schemas import (
 )
 from .service import SceneEngineConflictError, ScenePlanner
 from .validator import SceneContractValidator
+from .boundary import (
+    ChapterBoundaryContract,
+    terminal_marker_from_closing_state,
+    validate_chapter_boundary,
+)
 
 __all__ = [
     "SceneContract",
@@ -17,4 +22,7 @@ __all__ = [
     "SceneContractValidator",
     "SceneValidationIssue",
     "SceneValidationResult",
+    "ChapterBoundaryContract",
+    "terminal_marker_from_closing_state",
+    "validate_chapter_boundary",
 ]

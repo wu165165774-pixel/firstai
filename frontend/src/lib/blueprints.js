@@ -32,10 +32,19 @@ export function canResumeBlueprint(run) {
   );
 }
 
+export function blueprintOptionalProposals(run) {
+  const candidate =
+    run?.candidate?.story_bible || run?.story_bible_result?.candidate;
+  return Array.isArray(candidate?.optional_proposals)
+    ? candidate.optional_proposals
+    : [];
+}
+
 export function canAcceptBlueprint(run) {
   return Boolean(
     run &&
       !run.is_stale &&
+      blueprintOptionalProposals(run).length === 0 &&
       (run.status === "pending_novel_plan_acceptance" ||
         (run.status === "ready" &&
           run.coverage?.validator_version ===
@@ -226,15 +235,14 @@ export function narrativeRhythmLabel(rhythm) {
 export function blueprintCreatePayload({
   userId,
   instruction = "",
-  provider = "qwen_local",
-  model = "qwen3:8b",
+  provider = "deepseek",
+  model = "",
   source = "blueprint_studio",
 } = {}) {
-  return {
+  const payload = {
     user_id: String(userId || "").trim(),
     instruction: String(instruction || "").trim(),
-    provider: provider || "qwen_local",
-    model: model || "qwen3:8b",
+    provider: provider || "deepseek",
     use_memory: false,
     reasoning_effort: "medium",
     story_bible_temperature: 0.25,
@@ -243,6 +251,8 @@ export function blueprintCreatePayload({
     novel_plan_max_tokens: 5000,
     metadata: { source },
   };
+  if (model) payload.model = model;
+  return payload;
 }
 
 export function quickCreateBookBriefPayload({
@@ -257,7 +267,7 @@ export function quickCreateBookBriefPayload({
   chapterTargetWordCount = 0,
   endingConstraint = "",
   additionalRequirements = [],
-} = {}) {
+  } = {}) {
   return {
     expected_project_revision: Number(currentBrief?.project_revision),
     title: String(title || "").trim(),
@@ -338,6 +348,13 @@ export function blueprintSemanticAdvisoryPayload(
     max_evidence_strings: Number(maxEvidenceStrings),
     max_matches_per_requirement: Number(maxMatchesPerRequirement),
   };
+}
+
+export function blueprintCriticAdvisoryPayload(userId, scope = "full_book") {
+  if (!["foundation", "full_book"].includes(scope)) {
+    throw new Error("Unknown Blueprint Critic review scope");
+  }
+  return { user_id: String(userId || "").trim(), scope };
 }
 
 export function blueprintFullBookCompilationPayload(

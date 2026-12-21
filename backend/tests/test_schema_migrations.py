@@ -1,7 +1,9 @@
+import gc
 import io
 import json
 import os
 import sqlite3
+from sqlite_test_utils import sqlite_connection
 import tempfile
 import unittest
 
@@ -48,6 +50,7 @@ class SchemaMigrationTests(unittest.TestCase):
         self.service = SchemaMigrationService()
 
     def tearDown(self) -> None:
+        gc.collect()
         self.temp.cleanup()
 
     def _initialize_legacy_schema(self) -> None:
@@ -101,7 +104,7 @@ class SchemaMigrationTests(unittest.TestCase):
             {"upgrade_required"},
         )
         for authority in AUTHORITIES_BY_KEY.values():
-            with sqlite3.connect(self.data_root / authority.filename) as conn:
+            with sqlite_connection(self.data_root / authority.filename) as conn:
                 self.assertEqual(
                     conn.execute("PRAGMA user_version").fetchone()[0],
                     0,
@@ -146,7 +149,7 @@ class SchemaMigrationTests(unittest.TestCase):
             all(item.state == "current" for item in first.authorities)
         )
         for authority in AUTHORITIES_BY_KEY.values():
-            with sqlite3.connect(self.data_root / authority.filename) as conn:
+            with sqlite_connection(self.data_root / authority.filename) as conn:
                 self.assertEqual(
                     conn.execute("PRAGMA user_version").fetchone()[0],
                     CURRENT_SCHEMA_VERSION,
@@ -181,7 +184,7 @@ class SchemaMigrationTests(unittest.TestCase):
     def test_upgrade_from_version_one_adds_story_state_contract(self) -> None:
         for authority in AUTHORITIES_BY_KEY.values():
             path = self.data_root / authority.filename
-            with sqlite3.connect(path) as conn:
+            with sqlite_connection(path) as conn:
                 conn.execute(
                     f"""
                     CREATE TABLE {self.service.LEDGER_TABLE} (
@@ -230,7 +233,7 @@ class SchemaMigrationTests(unittest.TestCase):
         self.assertTrue(all(
             item.state == "current" for item in upgraded.authorities
         ))
-        with sqlite3.connect(self.data_root / "novels.db") as conn:
+        with sqlite_connection(self.data_root / "novels.db") as conn:
             tables = {
                 row[0]
                 for row in conn.execute(
@@ -246,8 +249,9 @@ class SchemaMigrationTests(unittest.TestCase):
 
     def test_upgrade_bootstraps_historical_memory_columns(self) -> None:
         memory_path = self.data_root / "memory.db"
+        gc.collect()
         memory_path.unlink()
-        with sqlite3.connect(memory_path) as conn:
+        with sqlite_connection(memory_path) as conn:
             conn.execute(
                 """
                 CREATE TABLE memories (
@@ -276,7 +280,7 @@ class SchemaMigrationTests(unittest.TestCase):
         )
 
         self.assertIn("memory", result.upgraded)
-        with sqlite3.connect(memory_path) as conn:
+        with sqlite_connection(memory_path) as conn:
             columns = {
                 row[1] for row in conn.execute("PRAGMA table_info(memories)")
             }
@@ -287,7 +291,7 @@ class SchemaMigrationTests(unittest.TestCase):
 
     def test_upgrade_repairs_missing_declared_index(self) -> None:
         knowledge_path = self.data_root / "external_knowledge.db"
-        with sqlite3.connect(knowledge_path) as conn:
+        with sqlite_connection(knowledge_path) as conn:
             conn.execute("DROP INDEX idx_external_sources_scope")
 
         result = self.service.upgrade(
@@ -297,7 +301,7 @@ class SchemaMigrationTests(unittest.TestCase):
         )
 
         self.assertIn("external_knowledge", result.upgraded)
-        with sqlite3.connect(knowledge_path) as conn:
+        with sqlite_connection(knowledge_path) as conn:
             index = conn.execute(
                 "SELECT 1 FROM sqlite_master "
                 "WHERE type='index' AND name='idx_external_sources_scope'"
@@ -319,7 +323,7 @@ class SchemaMigrationTests(unittest.TestCase):
             ):
                 self.service._upgrade_authority(authority, path)
 
-        with sqlite3.connect(path) as conn:
+        with sqlite_connection(path) as conn:
             self.assertEqual(
                 conn.execute("PRAGMA user_version").fetchone()[0],
                 0,
@@ -333,7 +337,7 @@ class SchemaMigrationTests(unittest.TestCase):
 
     def test_incomplete_contract_is_not_stamped_as_current(self) -> None:
         novels_path = self.data_root / "novels.db"
-        with sqlite3.connect(novels_path) as conn:
+        with sqlite_connection(novels_path) as conn:
             conn.execute("ALTER TABLE novel_projects DROP COLUMN genre")
 
         with self.assertRaisesRegex(
@@ -347,7 +351,7 @@ class SchemaMigrationTests(unittest.TestCase):
             )
 
         for authority in AUTHORITIES_BY_KEY.values():
-            with sqlite3.connect(self.data_root / authority.filename) as conn:
+            with sqlite_connection(self.data_root / authority.filename) as conn:
                 self.assertEqual(
                     conn.execute("PRAGMA user_version").fetchone()[0],
                     0,
@@ -360,7 +364,7 @@ class SchemaMigrationTests(unittest.TestCase):
             offline_confirmed=True,
         )
         memory_path = self.data_root / "memory.db"
-        with sqlite3.connect(memory_path) as conn:
+        with sqlite_connection(memory_path) as conn:
             conn.execute(
                 f"UPDATE {self.service.LEDGER_TABLE} SET checksum = 'bad'"
             )
@@ -370,7 +374,7 @@ class SchemaMigrationTests(unittest.TestCase):
         ):
             self.service.verify(data_root=self.data_root)
 
-        with sqlite3.connect(memory_path) as conn:
+        with sqlite_connection(memory_path) as conn:
             conn.execute(
                 f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION + 1}"
             )

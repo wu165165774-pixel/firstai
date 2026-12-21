@@ -6,6 +6,18 @@
 
 ## 自动化边界
 
+CI 和 Release 的后端测试同时安装 `backend/requirements.lock` 与 `backend/requirements-test.lock`。在仓库根目录使用 `python -m pytest -q -rs -p no:cacheprovider backend/tests`，收集 unittest 测试类及 pytest 函数用例。测试使用临时存储和占位密钥，不能作为真实模型验收证据。生产镜像仍只安装运行依赖。
+
+隔离 10E 使用相同的 pytest 收集方式，回归容器单独加载 `docker-compose.test-isolated.yml`，禁止联网。源码包包含前后端测试、测试锁文件、回放工具与 11H 多容器探针。源码 ZIP 可单独用于断网回归。正式 10E 还需要干净 Git 检出、本机配置及可核对的生产库只读摘要。旅程开始和结束时都须核对工作区状态及 HEAD，起点不干净或提交发生变化时只保留预演结果。
+
+在具备本地后端基础镜像和测试镜像的机器上，解压后可执行以下检查。11H 通过专用 Compose 文件创建断网容器，仅挂载只读探针和本次独占的临时数据卷。测试结束后脚本清理本次创建的容器及数据卷。
+
+```powershell
+docker-compose -p novelforge-check -f docker-compose.test-isolated.yml run --rm --no-deps backend python -B -m pytest -q -rs -p no:cacheprovider tests
+npm test --prefix frontend
+./scripts/sprint11h_book_revision_multicontainer_drill.ps1
+```
+
 - `.github/workflows/ci.yml`：master push、Pull Request 和手工触发时执行 Backend 全量测试、Frontend 测试/构建/bundle 校验、两套 Compose 解析以及 Backend/Frontend/Worker 镜像构建。
 - `.github/workflows/release.yml`：只对 `v*` tag 或显式指定的既有 tag 执行完整门禁，生成源码 ZIP、三镜像归档和 `SHA256SUMS`，上传 Actions artifact 并创建或更新 GitHub Release。
 - Release workflow 不推送容器 registry；镜像以 `docker save` 归档交付，避免隐式依赖未配置的 registry 凭据。
@@ -33,18 +45,26 @@ tag 必须是 `v{version}`，且 `data/sprint*_acceptance.json` 至少有一份�
 - 所有 GitHub Action 均固定完整 40 位 commit。
 - `release-compatibility.json` 的版本与 schema 常量一致，所有未知路径 fail closed。
 - `release-readiness.json` 与正式版本一致，所有必需 Sprint 有 PASS 记录，完整产品旅程的每个检查均为 true。
+- 在 Git checkout 中，`validate`、`go-no-go` 与 `package` 必须提供当前 HEAD 的完整 40 位 commit SHA；tag（若提供）必须解引用到该 commit。被打包源码及所有 Sprint acceptance 输入必须与 HEAD 一致，未提交的修改或未跟踪文件都会拒绝发布。
 
 ## 正式版 Go/No-Go
 
 ```powershell
 python -m app.release_engineering.cli go-no-go `
   --repo-root . `
-  --expected-version 1.0.0
+  --expected-version 1.1.0 `
+  --commit (git rev-parse HEAD)
 ```
 
 `local_decision=go` 表示历史能力验收和当前完整产品旅程足以允许创建正式 tag。`distribution_decision=pending_hosted_release` 表示 tag 尚未完成 Hosted CI 与 GitHub Release；它不是失败，也不能被描述成远端已发布。只有验收记录明确证明两项远端自动化实际成功时，分发决策才为 `go`。
 
-正式稳定版源码 package 会再次执行 Go/No-Go，并把无密钥、无业务正文的 readiness 摘要写入 release manifest。缺少必需 Sprint、当前版本产品旅程、任一 required check 或 automation 结构时均拒绝打包。
+正式稳定版源码 package 会再次执行 Go/No-Go，并把无密钥、无业务正文的 readiness 摘要写入 release manifest。缺少必需 Sprint、当前版本产品旅程、任一 required check 或 automation 结构时均拒绝打包。`validate` / `go-no-go` / `package` 的 Git 身份检查使用相同 commit；本地运行前应先提交全部发布输入并确保其干净，不能把工作区候选文件冒充该 commit 的发布内容。
+
+`go-no-go` 的 v1.0.0 历史结果只证明该版本发布范围，不证明 Roadmap 2.1 的长篇完成。Roadmap 2.1 使用独立的 `roadmap-go-no-go`，不会回写旧版 acceptance 或绕开常规发布门：
+
+按下方的 [Roadmap 2.1 验收说明](ROADMAP_2_1_ACCEPTANCE.md) 使用只读仓库与 evidence 挂载执行 `roadmap-go-no-go`。
+
+该命令只读 `roadmap-readiness.json` 和 evidence root 下的 `roadmap-2.1-acceptance.json`，要求当前干净 HEAD 与对应版本 tag 完全一致。Manifest 必须引用并以 SHA-256 固定 DeepSeek 80,000 字 Brief→Edition run、ZIP/DOCX/EPUB、冻结 Edition 及其可复核的读者包与 organizer mapping、隔离 migration/rollback/recovery JSON，以及该提交对应的 Hosted CI/Release 证据。项目负责人已豁免真人盲读评分，不要求提交读者评分或 organizer 评分核验。该豁免不改变机器书审、接受来源、连续性硬门或发布门禁。所有引用必须存在于显式隔离 evidence root 内；旧 v1.0.0 Hosted Release 或单章旅程不能满足此门。完整字段与校验范围见 [Roadmap 2.1 验收说明](ROADMAP_2_1_ACCEPTANCE.md)；没有可核验的完整 evidence 时命令失败关闭。
 
 当前 `v1.0.0` 本地 15/15 演练、九项历史 PASS 聚合、Hosted CI run `32040818117` 与 Hosted Release run `32043329937` 均已成功。远端 annotated tag 解引用提交保持 `f8e49e483d8015d8296dc9358c43ee4588da2516`，非 draft、非 prerelease GitHub Release 已发布源码 ZIP、三镜像归档与 `SHA256SUMS`，最终分发状态为 `distribution_decision=go`。tag 继续保持不可变；发布后的 workflow 修复只存在于 master。
 

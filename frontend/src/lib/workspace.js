@@ -20,6 +20,7 @@ export const STATUS_LABELS = Object.freeze({
   queued: "排队中",
   running: "运行中",
   retrying: "重试中",
+  cancelling: "取消中",
   succeeded: "已通过",
   resumable: "可恢复",
   review_required: "需要人工评审",

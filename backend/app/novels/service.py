@@ -4,6 +4,8 @@ from typing import Any
 
 from .schemas import (
     BookBrief,
+    BookBriefProjectSource,
+    BookBriefRevision,
     BookBriefUpdate,
     ChapterPlan,
     ChapterPlanCreate,
@@ -31,6 +33,7 @@ from .schemas import (
     StoryBibleUpdate,
     normalize_entity_name,
 )
+from .briefs import brief_from_project
 from .storage import (
     NovelEntityReferenceError,
     NovelProjectNotFoundError,
@@ -90,6 +93,15 @@ class NovelProjectService:
         return self._book_brief_from_project(
             self.storage.get_project(novel_id)
         )
+
+    def list_book_brief_revisions(self, novel_id: str, *, limit: int = 100, offset: int = 0) -> list[BookBriefRevision]:
+        return self.storage.list_book_brief_revisions(novel_id, limit=limit, offset=offset)
+
+    def get_book_brief_revision(self, novel_id: str, revision: int) -> BookBriefRevision:
+        return self.storage.get_book_brief_revision(novel_id, revision)
+
+    def get_book_brief_project_source(self, novel_id: str, project_revision: int) -> BookBriefProjectSource:
+        return self.storage.get_book_brief_project_source(novel_id, project_revision)
 
     def update_book_brief(
         self,
@@ -156,101 +168,7 @@ class NovelProjectService:
     def _book_brief_from_project(
         project: NovelProject,
     ) -> BookBrief:
-        raw_extension = project.metadata.get("book_brief")
-        extension = (
-            raw_extension
-            if isinstance(raw_extension, dict)
-            else {}
-        )
-
-        def string_list(value: Any) -> list[str]:
-            if not isinstance(value, list):
-                return []
-            return [
-                str(item).strip()
-                for item in value
-                if str(item).strip()
-            ]
-
-        try:
-            chapter_target_word_count = int(
-                extension.get("chapter_target_word_count") or 0
-            )
-        except (TypeError, ValueError):
-            chapter_target_word_count = 0
-        chapter_target_word_count = max(
-            chapter_target_word_count,
-            0,
-        )
-
-        blocking_fields: list[str] = []
-        if not project.premise.strip():
-            blocking_fields.append("premise")
-        if project.target_word_count <= 0:
-            blocking_fields.append("target_word_count")
-
-        audience = str(extension.get("audience") or "").strip()
-        tones = string_list(extension.get("tones"))
-        pov_strategy = str(
-            extension.get("pov_strategy") or ""
-        ).strip()
-        ending_constraint = str(
-            extension.get("ending_constraint") or ""
-        ).strip()
-        advisory_fields = [
-            field
-            for field, missing in (
-                ("genre", not project.genre.strip()),
-                ("audience", not audience),
-                ("tones", not tones),
-                ("pov_strategy", not pov_strategy),
-                (
-                    "chapter_target_word_count",
-                    chapter_target_word_count <= 0,
-                ),
-                (
-                    "ending_constraint",
-                    not ending_constraint,
-                ),
-            )
-            if missing
-        ]
-
-        estimated_chapter_count = None
-        if (
-            project.target_word_count > 0
-            and chapter_target_word_count > 0
-        ):
-            estimated_chapter_count = (
-                project.target_word_count
-                + chapter_target_word_count
-                - 1
-            ) // chapter_target_word_count
-
-        return BookBrief(
-            novel_id=project.novel_id,
-            project_revision=project.revision,
-            title=project.title,
-            genre=project.genre,
-            premise=project.premise,
-            language=project.language,
-            target_word_count=project.target_word_count,
-            style_guide=project.style_guide,
-            constraints=project.constraints,
-            audience=audience,
-            tones=tones,
-            pov_strategy=pov_strategy,
-            chapter_target_word_count=chapter_target_word_count,
-            ending_constraint=ending_constraint,
-            additional_requirements=string_list(
-                extension.get("additional_requirements")
-            ),
-            estimated_chapter_count=estimated_chapter_count,
-            is_ready_for_outline=not blocking_fields,
-            blocking_fields=blocking_fields,
-            advisory_fields=advisory_fields,
-            updated_at=project.updated_at,
-        )
+        return brief_from_project(project)
 
     def get_story_bible(
         self,
@@ -758,6 +676,7 @@ class NovelProjectService:
         *,
         arc_id: str | None = None,
         volume_number: int | None = None,
+        include_archived: bool = False,
         limit: int = 100,
         offset: int = 0,
     ) -> list[ChapterPlan]:
@@ -765,6 +684,7 @@ class NovelProjectService:
             novel_id,
             arc_id=arc_id,
             volume_number=volume_number,
+            include_archived=include_archived,
             limit=limit,
             offset=offset,
         )
@@ -778,6 +698,37 @@ class NovelProjectService:
             novel_id,
             chapter_plan_id,
         )
+
+    def planned_chapter_count(self, novel_id: str) -> int | None:
+        """Use agreed planning coordinates, never manuscript completion.
+
+        Full-book arcs cover chapters whose plans have not been created yet.
+        The brief's length estimate is used only without planning coordinates.
+        Storage caps pages at 500, so scan all pages explicitly.
+        """
+        total = 0
+        arc_end = 0
+        for listing, coordinate in (
+            (self.list_story_arcs, "target_chapter_end"),
+            (self.list_chapter_plans, "chapter_number"),
+        ):
+            offset = 0
+            while True:
+                items = listing(novel_id, limit=500, offset=offset)
+                total = max(
+                    total,
+                    max((getattr(item, coordinate) or 0 for item in items), default=0),
+                )
+                if len(items) < 500:
+                    break
+                offset += len(items)
+            if coordinate == "target_chapter_end":
+                arc_end = total
+        if arc_end:
+            return total
+        # A partial Chapter Plan list must not shorten an agreed brief.
+        estimate = self.get_book_brief(novel_id).estimated_chapter_count
+        return max(total, estimate or 0) or None
 
     def update_chapter_plan(
         self,

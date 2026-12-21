@@ -22,7 +22,11 @@ from app.api.v1.providers import router as provider_router
 from app.api.v1.prompts import router as prompt_router
 from app.api.v1.workflows import router as workflow_router
 from app.config.settings import settings
-from app.core.exception_handler import novelforge_exception_handler
+from app.core.exception_handler import (
+    novelforge_exception_handler,
+    text_model_policy_exception_handler,
+)
+from app.llm.exceptions import TextModelPolicyError
 from app.core.exceptions import NovelForgeException
 from app.core.middleware import RequestLogMiddleware
 from app.core.auth import authorize_request, validate_auth_configuration
@@ -154,6 +158,7 @@ app.add_exception_handler(
     NovelForgeException,
     novelforge_exception_handler,
 )
+app.add_exception_handler(TextModelPolicyError, text_model_policy_exception_handler)
 
 protected_dependencies = [Depends(authorize_request)]
 

@@ -66,6 +66,25 @@ test("Book Brief API uses the typed project intent route", async (context) => {
   ]);
 });
 
+test("Book Brief history routes are read-only and paginated", async (context) => {
+  const originalFetch = globalThis.fetch;
+  context.after(() => (globalThis.fetch = originalFetch));
+  const calls = [];
+  globalThis.fetch = async (url, options = {}) => {
+    calls.push({ url, method: options.method, body: options.body });
+    return new Response(JSON.stringify({ data: [] }), { status: 200 });
+  };
+  await api.listBookBriefRevisions("n1", { limit: 10, offset: 20 });
+  await api.getBookBriefRevision("n1", 3);
+  await api.getBookBriefSource("n1", 7);
+  assert.deepEqual(calls.map((c) => c.url), [
+    "/api/v1/novels/n1/book-brief/revisions?limit=10&offset=20",
+    "/api/v1/novels/n1/book-brief/revisions/3",
+    "/api/v1/novels/n1/book-brief/sources/7",
+  ]);
+  assert.ok(calls.every((c) => c.method === undefined && c.body === undefined));
+});
+
 test("book review and Edition APIs preserve snapshot freeze boundaries", async (context) => {
   const originalFetch = globalThis.fetch;
   context.after(() => (globalThis.fetch = originalFetch));
@@ -475,6 +494,10 @@ test("Blueprint candidate history exposes list, detail, diff, and restore", asyn
     max_evidence_strings: 300,
     max_matches_per_requirement: 3,
   });
+  await api.runBlueprintCriticAdvisory("n1", "bp-1", {
+    user_id: "writer",
+    scope: "full_book",
+  });
   await api.getBlueprintCandidateRevision("n1", "bp-1", 2, "writer");
   await api.diffBlueprintCandidateRevisions(
     "n1",
@@ -565,6 +588,11 @@ test("Blueprint candidate history exposes list, detail, diff, and restore", asyn
         max_evidence_strings: 300,
         max_matches_per_requirement: 3,
       },
+    },
+    {
+      url: "/api/v1/novels/n1/blueprints/runs/bp-1/candidate/critic-advisory",
+      method: "POST",
+      body: { user_id: "writer", scope: "full_book" },
     },
     {
       url: "/api/v1/novels/n1/blueprints/runs/bp-1/candidate/revisions/2?user_id=writer",
@@ -753,7 +781,7 @@ test("workflow resume sends review budget overrides", async (context) => {
     assert.equal(options.method, "POST");
     assert.deepEqual(JSON.parse(options.body), {
       request_overrides: {
-        review_max_tokens: 3000,
+        review_max_tokens: 3600,
         review_retry_attempts: 1,
       },
     });
@@ -764,10 +792,32 @@ test("workflow resume sends review budget overrides", async (context) => {
   };
 
   const result = await api.resumeWorkflow("run-1", {
-    review_max_tokens: 3000,
+    review_max_tokens: 3600,
     review_retry_attempts: 1,
   });
   assert.equal(result.parent_run_id, "run-1");
+});
+
+test("workflow cancellation targets the selected workflow run", async (context) => {
+  const originalFetch = globalThis.fetch;
+  context.after(() => (globalThis.fetch = originalFetch));
+  globalThis.fetch = async (url, options) => {
+    assert.equal(url, "/api/v1/workflows/runs/run-1/cancel");
+    assert.equal(options.method, "POST");
+    return new Response(
+      JSON.stringify({
+        data: {
+          run: { run_id: "run-1", execution_status: "cancelling" },
+          job: { queue_status: "cancelling" },
+        },
+      }),
+      { status: 200 },
+    );
+  };
+
+  const result = await api.cancelWorkflow("run-1");
+  assert.equal(result.run.run_id, "run-1");
+  assert.equal(result.job.queue_status, "cancelling");
 });
 
 test("reviewed auto planning starts a range-scoped orchestration", async (context) => {

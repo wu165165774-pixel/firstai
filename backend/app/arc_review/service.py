@@ -3,11 +3,17 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
+from app.chapter_length import character_count, review_tolerance
 from app.manuscripts.service import ManuscriptService
 from app.manuscripts.storage import ManuscriptStorage
 from app.novels.service import NovelProjectService
 from app.story_state.service import StoryStateService
 from app.story_state.storage import StoryStateNotFoundError
+from app.workflows.quality_evidence import (
+    MINIMUM_DIMENSION,
+    MINIMUM_OVERALL,
+    chapter_quality_evidence,
+)
 from app.workflows.storage import WorkflowRunStorage
 
 from .schemas import (
@@ -16,19 +22,6 @@ from .schemas import (
     ArcReviewFinding,
     ArcReviewStoryState,
     ArcReviewSummary,
-)
-
-
-QUALITY_DIMENSIONS = (
-    "continuity",
-    "character_consistency",
-    "world_consistency",
-    "plot_logic",
-    "prose_quality",
-    "pacing",
-    "emotion",
-    "originality",
-    "overall",
 )
 
 
@@ -87,56 +80,6 @@ class ArcReviewService:
             blocking=blocking,
         )
 
-    @staticmethod
-    def _quality_vector(
-        revision_quality: dict[str, Any],
-        committee: dict[str, Any],
-    ) -> dict[str, float]:
-        raw = committee.get("quality_vector")
-        raw = raw if isinstance(raw, dict) else revision_quality
-        result: dict[str, float] = {}
-        for key in QUALITY_DIMENSIONS:
-            value = raw.get(key) if isinstance(raw, dict) else None
-            try:
-                if value is not None:
-                    result[key] = round(float(value), 4)
-            except (TypeError, ValueError):
-                continue
-        return result
-
-    def _workflow_evidence(
-        self,
-        workflow_run_id: str | None,
-        revision_quality: dict[str, Any],
-    ) -> tuple[dict[str, Any], dict[str, float], list[str], int, bool]:
-        committee: dict[str, Any] = {}
-        workflow_status: str | None = None
-        if workflow_run_id:
-            try:
-                run = self.workflow_storage.get_run(workflow_run_id)
-            except KeyError:
-                run = None
-            if run:
-                workflow_status = str(run.get("workflow_status") or "")
-                result = run.get("result")
-                result = result if isinstance(result, dict) else {}
-                candidate = result.get("committee_report")
-                committee = candidate if isinstance(candidate, dict) else {}
-        vector = self._quality_vector(revision_quality, committee)
-        failures = committee.get("critic_failures")
-        failures = [str(item) for item in failures] if isinstance(failures, list) else []
-        findings = committee.get("findings")
-        finding_count = len(findings) if isinstance(findings, list) else 0
-        review_required = bool(
-            workflow_status == "review_required"
-            or committee.get("decision") not in (None, "pass")
-            or finding_count
-            or failures
-            or committee.get("hard_gate_failures")
-        )
-        committee["workflow_status"] = workflow_status
-        return committee, vector, failures, finding_count, review_required
-
     def review(
         self,
         novel_id: str,
@@ -183,7 +126,7 @@ class ArcReviewService:
         missing: list[int] = []
         quality_missing: list[int] = []
         quality_evaluated_count = 0
-        review_required_chapters: list[int] = []
+        committee_review_chapters: list[int] = []
         target_total = 0
         actual_total = 0
         quality_values: dict[str, list[float]] = {}
@@ -202,21 +145,36 @@ class ArcReviewService:
             is_accepted = bool(accepted and accepted.is_accepted)
             if not is_accepted:
                 missing.append(plan.chapter_number)
-            actual = len(accepted.content) if accepted else 0
+            actual = character_count(accepted.content) if accepted else 0
             actual_total += actual
             workflow_id = accepted.source_workflow_run_id if accepted else None
-            committee, vector, failures, finding_count, chapter_review = (
-                self._workflow_evidence(
-                    workflow_id,
-                    accepted.quality_scores if accepted else {},
-                )
+            evidence = chapter_quality_evidence(
+                self.workflow_storage, workflow_id, accepted.quality_scores if accepted else {},
+                allow_archived_arc_scores=True,
             )
-            if is_accepted and not vector:
+            vector = evidence.vector
+            failures = evidence.failures
+            finding_count = evidence.finding_count
+            chapter_review = evidence.review_required
+            if is_accepted and not evidence.complete:
                 quality_missing.append(plan.chapter_number)
+                chapter_review = True
             elif is_accepted and vector:
                 quality_evaluated_count += 1
+            if is_accepted:
+                for key, value in vector.items():
+                    threshold = MINIMUM_OVERALL if key == "overall" else MINIMUM_DIMENSION
+                    if value < threshold:
+                        chapter_review = True
+                        findings.append(self._finding(
+                            "chapter_quality_dimension_below_threshold",
+                            f"chapters[{plan.chapter_number}].quality_vector.{key}",
+                            "major",
+                            f"accepted 章节 {key} 低于 Arc 审核门槛，不能由其他章节的高分抵消。",
+                            observed=value, expected=threshold,
+                        ))
             if chapter_review:
-                review_required_chapters.append(plan.chapter_number)
+                committee_review_chapters.append(plan.chapter_number)
             critic_failure_count += len(failures)
             committee_finding_count += finding_count
             for key, value in vector.items():
@@ -250,8 +208,9 @@ class ArcReviewService:
                 ))
             if is_accepted and plan.target_word_count:
                 delta = actual - plan.target_word_count
-                threshold = max(100, int(plan.target_word_count * 0.2))
+                threshold = review_tolerance(plan.target_word_count)
                 if abs(delta) > threshold:
+                    chapter_review = True
                     findings.append(self._finding(
                         "chapter_word_count_out_of_range",
                         f"chapters[{plan.chapter_number}].actual_word_count",
@@ -272,8 +231,8 @@ class ArcReviewService:
                 actual_word_count=actual,
                 word_count_delta=(actual - plan.target_word_count),
                 workflow_run_id=workflow_id,
-                workflow_status=committee.get("workflow_status"),
-                committee_decision=(committee.get("decision") if committee.get("decision") is not None else None),
+                workflow_status=evidence.workflow_status,
+                committee_decision=evidence.decision,
                 quality_vector=vector,
                 critic_failures=failures,
                 committee_findings_count=finding_count,
@@ -292,11 +251,11 @@ class ArcReviewService:
                 "major", "accepted 章节缺少委员会或质量向量证据。",
                 observed=quality_missing, expected="每个 accepted 章节均有质量证据",
             ))
-        if review_required_chapters:
+        if committee_review_chapters:
             findings.append(self._finding(
                 "chapter_review_required", "summary.review_required_chapters",
                 "major", "部分 accepted 章节的委员会结果仍要求复核。",
-                observed=review_required_chapters, expected=[],
+                observed=committee_review_chapters, expected=[],
             ))
 
         planned_numbers = [item.chapter_number for item in plans]
@@ -340,10 +299,13 @@ class ArcReviewService:
                 observed=planned_numbers, expected="连续章节序列", blocking=True,
             ))
 
-        as_of = max(planned_numbers) if planned_numbers else None
+        # Stop at accepted prose and never look beyond this arc's own end.
+        arc_end = max(planned_numbers, default=1)
+        as_of = max((number for number, item in manuscript_by_number.items()
+                     if number <= arc_end and item.accepted_revision is not None), default=1)
         try:
             obligation = self.story_state_service.obligation_report(
-                novel_id, as_of_chapter=as_of or 1
+                novel_id, as_of_chapter=as_of
             )
             story_state = ArcReviewStoryState(
                 status="available",
@@ -388,7 +350,7 @@ class ArcReviewService:
             quality_missing_chapters=quality_missing,
             critic_failures=critic_failure_count,
             committee_findings=committee_finding_count,
-            review_required_chapters=review_required_chapters,
+            review_required_chapters=[c.chapter_number for c in chapter_reports if c.review_required],
             story_state_due_count=story_state.due_count,
             story_state_overdue_count=story_state.overdue_count,
         )

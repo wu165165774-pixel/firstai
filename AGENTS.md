@@ -12,7 +12,10 @@
 - Containers: `novelforge-backend`, `novelforge-worker`, `novelforge-ollama`.
 - Backend: host `18080` -> container `8000`.
 - Ollama: `http://ollama:11434`.
-- Models: `qwen3:8b`, `qwen3-embedding:0.6b`.
+- Text models: DeepSeek only (read `DEEPSEEK_MODEL`); no Qwen generation,
+  review, comparison runs, or project iterations. The user's current policy
+  supersedes the historical Sprint 08A.5 Qwen defaults.
+- Retrieval embedding: `qwen3-embedding:0.6b` only; not a text model.
 - GPU: RTX 4070 SUPER 12 GB; GPU inference is already working.
 
 ## Workflow rules
@@ -22,7 +25,7 @@
 4. Run focused tests, then full regression, Compose validation, and `git diff --check`.
 5. LF -> CRLF warnings are acceptable when `git diff --check` exits 0.
 6. Never claim PASS without actual command output.
-7. Never commit/tag before full acceptance passes.
+7. Do not create release tags or publish before full acceptance passes. For Roadmap 2.1, the project owner has explicitly authorized the documented staged local provenance commits needed before formal 10E and Hosted CI can be verified. Keep those commits local until separately authorized to push, tag, or release.
 8. Do not delete acceptance/database data merely to make tests pass.
 
 ## Released planning architecture
@@ -36,7 +39,8 @@ Stable chain:
 - `is_stale` is based on source revision mismatch.
 
 ## Sprint 08A.5 rules
-Sprint 08A.5 adds Planner Agent + local Qwen structured planning.
+Sprint 08A.5 introduced Planner Agent + structured planning; current text
+generation uses DeepSeek under the user's newer model policy.
 
 Critical boundary:
 - `/planner/generate` returns a validated candidate only.
@@ -51,8 +55,8 @@ Targets:
 - `chapter_plan`
 
 Defaults:
-- provider `qwen_local`
-- model `qwen3:8b`
+- provider `deepseek`
+- model from `DEEPSEEK_MODEL`
 - reasoning effort `medium`
 
 Stale gates:

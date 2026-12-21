@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import unittest
 
 from app.workflows.committee import ReviewCommittee
@@ -96,6 +97,17 @@ class ReviewCommitteeTests(unittest.TestCase):
         self.assertEqual(result.decision, "review_required")
         self.assertEqual(result.findings[0].critic, "plot")
 
+    def test_invalid_review_evidence_requires_review_instead_of_prose_rewrite(self) -> None:
+        reason = "review_evidence_not_in_current_content:0"
+        result = ReviewCommittee.evaluate(
+            _report(), deterministic_gate_reasons=[reason],
+        )
+        self.assertEqual(result.decision, "review_required")
+        self.assertEqual(result.rewrite_scope.scope, "review")
+        self.assertIn(reason, result.hard_gate_failures)
+        self.assertTrue(result.findings[0].blocking)
+        self.assertIn("禁止据此直接改写正文", result.findings[0].recommendation)
+
     def test_deterministic_gate_and_score_failure_are_preserved(self) -> None:
         result = ReviewCommittee.evaluate(
             _report(score=65.0),
@@ -107,6 +119,38 @@ class ReviewCommitteeTests(unittest.TestCase):
         self.assertIn("timeline_contradiction", result.hard_gate_failures)
         self.assertTrue(result.targeted_rewrite_plan)
         self.assertEqual(result.rewrite_scope.scope, "chapter")
+
+    def test_length_gate_recommendations_match_the_required_direction(self) -> None:
+        for reason in (
+            "content_length_below_target:464:480",
+            "chapter_boundary:content_length_below_boundary:464:480",
+        ):
+            with self.subTest(reason=reason):
+                result = ReviewCommittee.evaluate(
+                    _report(), deterministic_gate_reasons=[reason],
+                )
+                finding = next(item for item in result.findings if item.evidence == reason)
+                self.assertEqual(finding.critic, "pacing")
+                self.assertTrue(finding.blocking)
+                self.assertIn(reason, result.hard_gate_failures)
+                self.assertEqual(result.decision, "targeted_rewrite")
+                self.assertIn("补足", finding.recommendation)
+                self.assertIn("480", finding.recommendation)
+                self.assertIn("收束前", finding.recommendation)
+                self.assertNotIn("压缩", finding.recommendation)
+        reason = "chapter_boundary:content_length_above_boundary:1784:1500"
+        result = ReviewCommittee.evaluate(_report(), deterministic_gate_reasons=[reason])
+        finding = next(item for item in result.findings if item.evidence == reason)
+        self.assertIn("压缩", finding.recommendation)
+        self.assertIn("1500", finding.recommendation)
+        self.assertIn(reason, result.hard_gate_failures)
+        ordinary = ReviewCommittee.evaluate(
+            _report(), deterministic_gate_reasons=["dimension_score_below_threshold:pacing"],
+        )
+        self.assertEqual(
+            ordinary.findings[0].recommendation,
+            ReviewCommittee._critic_recommendations["pacing"],
+        )
 
     def test_specialized_critic_panel_maps_gate_evidence_and_lowers_vector(self) -> None:
         result = ReviewCommittee.evaluate(
@@ -207,6 +251,26 @@ class ReviewCommitteeTests(unittest.TestCase):
         self.assertEqual(result.quality_vector.emotion, 61.0)
         self.assertTrue(any(item.critic == "emotion" for item in result.findings))
 
+    def test_hybrid_rejects_ambiguous_or_unusable_critic_evidence(self) -> None:
+        finding = {"issue": "conflict", "evidence": "text", "recommendation": "review"}
+        for raw in (
+            '{"outer":{"score":99}',
+            '{"score":40,"score":99}',
+            '{"score":NaN}',
+            '{"score":"Infinity"}',
+            '{"score":120}',
+            '{"score":true}',
+            json.dumps({"score": 99, "findings": [{**finding, "confidence": "NaN"}]}),
+            json.dumps({"score": 99, "findings": [finding] * 64 + [{**finding, "blocking": True}]}),
+        ):
+            with self.subTest(raw=raw[:50]):
+                result = ReviewCommittee.evaluate(
+                    _report(), critic_mode="hybrid",
+                    llm_critic_results=[{"critic": "plot", "content": raw}],
+                )
+                self.assertEqual(result.decision, "review_required")
+                self.assertEqual(len(result.critic_failures), 1)
+
     def test_hybrid_malformed_critic_fails_closed_to_review_required(self) -> None:
         result = ReviewCommittee.evaluate(
             _report(),
@@ -296,6 +360,18 @@ class ReviewCommitteeTests(unittest.TestCase):
         self.assertEqual(result.decision, "pass")
         self.assertEqual(result.story_state_due_count, 1)
         self.assertEqual(result.hard_gate_failures, [])
+
+    def test_overdue_resolution_cannot_pass_as_progress_or_introduction(self):
+        from app.story_state.obligations import registry_transition_satisfies
+        for kind, progress, complete in (
+            ("thread_resolution", "introduced", "resolved"),
+            ("question_resolution", "progressed", "resolved"),
+            ("foreshadow_payoff", "reinforced", "paid_off"),
+        ):
+            for window in ("due", "overdue"):
+                obligation = {"issue_type": f"{kind}_{window}"}
+                self.assertFalse(registry_transition_satisfies(obligation, progress))
+                self.assertTrue(registry_transition_satisfies(obligation, complete))
 
     def test_matching_story_state_proposal_covers_overdue_obligation(self) -> None:
         payload = _report().model_dump(mode="json")

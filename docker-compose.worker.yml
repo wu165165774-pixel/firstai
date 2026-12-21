@@ -1,11 +1,17 @@
 services:
   backend:
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3).close()"]
+      start_period: 45s
+      interval: 10s
+      timeout: 5s
+      retries: 5
     environment:
       NOVELFORGE_WORKFLOW_EXECUTION_MODE: external
       NOVELFORGE_WORKFLOW_DB_PATH: /app/data/workflow_runs.db
       NOVELFORGE_WORKFLOW_MAX_QUEUED_JOBS: "1000"
       NOVELFORGE_WORKFLOW_MAX_ACTIVE_PER_USER: "8"
-      NOVELFORGE_WORKFLOW_TIMEOUT_SECONDS: "900"
+      NOVELFORGE_WORKFLOW_TIMEOUT_SECONDS: "${NOVELFORGE_WORKFLOW_TIMEOUT_SECONDS:-1800}"
       NOVELFORGE_WORKFLOW_DLQ_REPLAY_BATCH_MAX: "100"
       NOVELFORGE_WORKFLOW_ARCHIVE_AFTER_SECONDS: "604800"
       NOVELFORGE_WORKFLOW_ARCHIVE_BATCH_SIZE: "500"
@@ -35,7 +41,7 @@ services:
       NOVELFORGE_WORKFLOW_MAX_RETRY_DELAY_SECONDS: "300"
       NOVELFORGE_WORKFLOW_MAX_QUEUED_JOBS: "1000"
       NOVELFORGE_WORKFLOW_MAX_ACTIVE_PER_USER: "8"
-      NOVELFORGE_WORKFLOW_TIMEOUT_SECONDS: "900"
+      NOVELFORGE_WORKFLOW_TIMEOUT_SECONDS: "${NOVELFORGE_WORKFLOW_TIMEOUT_SECONDS:-1800}"
       NOVELFORGE_WORKFLOW_DLQ_REPLAY_BATCH_MAX: "100"
       NOVELFORGE_WORKFLOW_ARCHIVE_AFTER_SECONDS: "604800"
       NOVELFORGE_WORKFLOW_ARCHIVE_BATCH_SIZE: "500"
@@ -46,8 +52,8 @@ services:
       NOVELFORGE_WORKFLOW_ALERT_OLDEST_READY_SECONDS: "60"
       NOVELFORGE_WORKFLOW_ALERT_DEAD_LETTERS: "10"
       NOVELFORGE_WORKFLOW_ALERT_WORKER_UTILIZATION: "0.9"
-      QWEN_BASE_URL: http://ollama:11434
-      QWEN_MODEL: qwen3:8b
+      DEEPSEEK_ONLY: "true"
+      QWEN_CHAT_ENABLED: "false"
       OLLAMA_BASE_URL: http://ollama:11434
       OLLAMA_URL: http://ollama:11434
       OLLAMA_HOST: http://ollama:11434
@@ -61,8 +67,99 @@ services:
       - ./data:/app/data
       - ./plugins:/app/plugins:ro
     depends_on:
+      ollama:
+        condition: service_started
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+  orchestration-worker:
+    profiles:
+      - orchestration
+    build:
+      context: ./backend
+    container_name: novelforge-orchestration-worker
+    working_dir: /app
+    command:
+      - python
+      - -m
+      - app.workers.orchestration_worker
+    environment:
+      NOVELFORGE_ORCHESTRATION_WORKER_ENABLED: "true"
+      NOVELFORGE_ORCHESTRATION_WORKER_POLL_SECONDS: "5"
+      NOVELFORGE_ORCHESTRATION_WORKER_BATCH_SIZE: "25"
+      NOVELFORGE_NOVEL_DB_PATH: "${NOVELFORGE_NOVEL_DB_PATH:-/app/data/novels.db}"
+      NOVELFORGE_WORKFLOW_DB_PATH: "${NOVELFORGE_WORKFLOW_DB_PATH:-/app/data/workflow_runs.db}"
+      NOVELFORGE_TEMPORAL_GRAPH_DB_PATH: "${NOVELFORGE_TEMPORAL_GRAPH_DB_PATH:-/app/data/temporal_graph.db}"
+      MEMORY_DB_PATH: "${MEMORY_DB_PATH:-/app/data/memory.db}"
+      FAISS_INDEX_DIR: "${FAISS_INDEX_DIR:-/app/data/vector_db}"
+      NOVELFORGE_WORKFLOW_EXECUTION_MODE: external
+      DEEPSEEK_ONLY: "true"
+      QWEN_CHAT_ENABLED: "false"
+      OLLAMA_BASE_URL: http://ollama:11434
+      OLLAMA_URL: http://ollama:11434
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      - ./backend:/app
+      - ./data:/app/data
+      - ./plugins:/app/plugins:ro
+    depends_on:
       - ollama
     restart: unless-stopped
+
+  r8-isolated-workflow-worker: &isolated-worker
+    profiles:
+      - r8-isolated
+    build:
+      context: ./backend
+    working_dir: /app
+    command:
+      - python
+      - -m
+      - app.workers.workflow_worker
+    environment: &isolated-worker-env
+      NOVELFORGE_WORKFLOW_EXECUTION_MODE: worker
+      NOVELFORGE_WORKFLOW_DB_PATH: /app/data/r8_isolated/workflow_runs.db
+      NOVELFORGE_NOVEL_DB_PATH: /app/data/r8_isolated/novels.db
+      NOVELFORGE_BLUEPRINT_DB_PATH: /app/data/r8_isolated/blueprint_runs.db
+      NOVELFORGE_TEMPORAL_GRAPH_DB_PATH: /app/data/r8_isolated/temporal_graph.db
+      MEMORY_DB_PATH: /app/data/r8_isolated/memory.db
+      EXTERNAL_KNOWLEDGE_DB_PATH: /app/data/r8_isolated/external_knowledge.db
+      FAISS_INDEX_DIR: /app/data/r8_isolated/vector_db
+      NOVELFORGE_WORKFLOW_CONCURRENCY: "1"
+      NOVELFORGE_WORKFLOW_LEASE_SECONDS: "12"
+      NOVELFORGE_WORKFLOW_HEARTBEAT_SECONDS: "3"
+      NOVELFORGE_WORKFLOW_TIMEOUT_SECONDS: "${NOVELFORGE_WORKFLOW_TIMEOUT_SECONDS:-1800}"
+      DEEPSEEK_ONLY: "true"
+      QWEN_CHAT_ENABLED: "false"
+      OLLAMA_BASE_URL: http://ollama:11434
+      OLLAMA_URL: http://ollama:11434
+      OLLAMA_HOST: http://ollama:11434
+      PYTHONUNBUFFERED: "1"
+      PLUGIN_ROOT: /app/plugins
+      PLUGIN_ENABLED_JSON: "${PLUGIN_ENABLED_JSON:-[]}"
+      PLUGIN_EXECUTION_ENABLED: "${PLUGIN_EXECUTION_ENABLED:-false}"
+      PLUGIN_PERMISSION_GRANTS_JSON: "${PLUGIN_PERMISSION_GRANTS_JSON:-{}}"
+    volumes:
+      - ./backend:/app:ro
+      - ./data/r8_isolated:/app/data/r8_isolated
+      - ./plugins:/app/plugins:ro
+    tmpfs:
+      - /app/data
+      - /app/logs
+    depends_on:
+      - ollama
+    restart: unless-stopped
+
+  r8-isolated-orchestration-worker:
+    <<: *isolated-worker
+    command: ["python", "-m", "app.workers.orchestration_worker"]
+    environment:
+      <<: *isolated-worker-env
+      NOVELFORGE_WORKFLOW_EXECUTION_MODE: external
+      NOVELFORGE_ORCHESTRATION_WORKER_ENABLED: "true"
+      NOVELFORGE_ORCHESTRATION_WORKER_POLL_SECONDS: "5"
+      NOVELFORGE_ORCHESTRATION_WORKER_BATCH_SIZE: "25"
 
   book-revision-worker:
     profiles:
@@ -80,6 +177,8 @@ services:
       NOVELFORGE_BOOK_REVISION_COORDINATOR_POLL_SECONDS: "5"
       NOVELFORGE_BOOK_REVISION_COORDINATOR_BATCH_SIZE: "10"
       NOVELFORGE_BOOK_REVISION_COORDINATOR_WORKER_ID: "${NOVELFORGE_BOOK_REVISION_COORDINATOR_WORKER_ID:-}"
+      DEEPSEEK_ONLY: "true"
+      QWEN_CHAT_ENABLED: "false"
       NOVELFORGE_NOVEL_DB_PATH: /app/data/novels.db
       PYTHONUNBUFFERED: "1"
     volumes:

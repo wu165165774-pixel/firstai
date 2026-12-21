@@ -649,6 +649,37 @@ class BookRevisionAssessmentPlanResponse(BaseModel):
     data: BookRevisionAssessmentPlan
 
 
+class BookEditorialCitation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    chapter_number: int = Field(strict=True, ge=1)
+    paragraph: int = Field(strict=True, ge=1)
+    quote: str = Field(min_length=8, max_length=240, pattern=r"^[^\r\n]+$")
+
+
+class BookEditorialRevisionRequest(BaseModel):
+    """A source-bound editorial observation, separate from automated Book Review findings."""
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    snapshot_token: str = Field(min_length=1, max_length=128)
+    expected_project_revision: int = Field(strict=True, ge=1)
+    chapter_number: int = Field(strict=True, ge=1)
+    observation: str = Field(min_length=8, max_length=800)
+    citations: list[BookEditorialCitation] = Field(min_length=2, max_length=8)
+    title: str = Field(default="", max_length=256)
+    instruction: str = Field(min_length=4, max_length=2000)
+    idempotency_key: str = Field(min_length=1, max_length=256)
+
+    @model_validator(mode="after")
+    def check_scope(self):
+        positions = [(c.chapter_number, c.paragraph) for c in self.citations]
+        chapters = {n for n, _ in positions}
+        if (self.chapter_number not in chapters or len(chapters) < 2 or positions != sorted(set(positions))
+                or any(c.quote != c.quote.strip() for c in self.citations)):
+            raise ValueError("Cite distinct ordered passages from the target and at least one other chapter.")
+        return self
+
+
 class BookRevisionBranchCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
@@ -725,10 +756,23 @@ class BookRevisionTask(BaseModel):
     source_content_hash: str = Field(min_length=64, max_length=64)
     finding_ids: list[str] = Field(default_factory=list)
     finding_codes: list[str] = Field(default_factory=list)
+    editorial_paragraphs: list[int] = Field(default_factory=list)
     instruction: str = Field(min_length=1, max_length=8000)
     status: BookRevisionTaskStatus
     blockers: list[BookRevisionTaskBlocker] = Field(default_factory=list)
     workflow_metadata: dict[str, Any] = Field(default_factory=dict)
+
+    def matches_editorial_scope(self, metadata: dict[str, Any]) -> bool:
+        if "editorial_cross_chapter" not in self.finding_codes:
+            return True
+        from app.workflows.book_passages import PASSAGES, BookPassages
+
+        try:
+            spec = BookPassages.model_validate(metadata[PASSAGES])
+        except (KeyError, ValueError):
+            return False
+        return (spec.task_id == self.task_id and spec.sha256 == self.source_content_hash
+                and [(s.start, s.end) for s in spec.spans] == [(n, n) for n in self.editorial_paragraphs])
 
 
 class BookRevisionExecutionPlan(BaseModel):

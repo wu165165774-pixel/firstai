@@ -5,61 +5,58 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-function Assert-ExternalCommand {
-    param([string]$Message)
-    if ($LASTEXITCODE -ne 0) {
-        throw $Message
-    }
-}
+. (Join-Path $PSScriptRoot "sprint09c_writer_window.ps1")
 
 $originalLocation = (Get-Location).Path
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$workerStopped = $false
-$backendStopped = $false
 $backupPath = "/app/data/backups/$BackupId"
 $rehearsalRoot = "/app/data/migration-drills/$BackupId"
 
+function Get-VerifiedVersion {
+    param([string]$DataRoot, [switch]$Live)
+    $command = if ($Live) { @("exec", "-T", "backend") } else { @("run", "--rm", "--no-deps", "backend") }
+    $output = docker-compose @composeArgs @command python -m app.schema_migrations.cli verify --data-root $DataRoot
+    Assert-ExternalCommand "Schema verification failed for $DataRoot."
+    $report = ($output -join "`n") | ConvertFrom-Json
+    if ($report -is [array] -or $report.result -cne "ok" -or $report.operation -cne "verify" -or
+        $report.ready -isnot [bool] -or -not $report.ready -or
+        ($report.target_version -isnot [int] -and $report.target_version -isnot [long]) -or
+        $report.target_version -lt 1) {
+        throw "Schema verification did not confirm readiness for $DataRoot."
+    }
+    Write-Host ($output -join "`n")
+    return $report.target_version
+}
+
 try {
-    Set-Location $repoRoot
+    Set-Location -LiteralPath $repoRoot
 
     Write-Host "[1/12] Inspect production schema before maintenance"
-    docker-compose exec -T backend `
+    $window = Get-NovelForgeWriterWindow
+    docker-compose @composeArgs exec -T backend `
         python -m app.schema_migrations.cli status `
         --data-root /app/data
     Assert-ExternalCommand "Pre-maintenance schema status failed."
 
-    Write-Host "[2/12] Stop Worker writers"
-    docker-compose `
-        -f .\docker-compose.yml `
-        -f .\docker-compose.worker.yml `
-        stop worker
-    Assert-ExternalCommand "Unable to stop Worker."
-    $workerStopped = $true
-
-    Write-Host "[3/12] Stop Backend writers"
-    docker-compose stop backend
-    Assert-ExternalCommand "Unable to stop Backend."
-    $backendStopped = $true
-
+    $upgradeStarted = $false
+    $offlineVerified = $false
     try {
+        Write-Host "[2-3/12] Stop active Workers and Backend"
+        Stop-NovelForgeWriters $window
+
         Write-Host "[4/12] Create verified offline backup: $BackupId"
-        docker-compose run --rm --no-deps backend `
-            python -m app.backup.cli create `
-            --data-root /app/data `
-            --output-root /app/data/backups `
-            --backup-id $BackupId `
-            --confirm-offline
-        Assert-ExternalCommand "Migration backup creation failed."
+        New-NovelForgeOfflineBackup $window $BackupId
 
         Write-Host "[5/12] Restore backup to isolated rehearsal root"
-        docker-compose run --rm --no-deps backend `
+        docker-compose @composeArgs run --rm --no-deps backend `
             python -m app.backup.cli restore $backupPath `
             --target-root $rehearsalRoot `
             --execute
         Assert-ExternalCommand "Migration rehearsal restore failed."
 
         Write-Host "[6/12] Upgrade isolated rehearsal copy"
-        docker-compose run --rm --no-deps backend `
+        Assert-WritersOffline
+        docker-compose @composeArgs run --rm --no-deps backend `
             python -m app.schema_migrations.cli upgrade `
             --data-root $rehearsalRoot `
             --backup-dir $backupPath `
@@ -67,13 +64,12 @@ try {
         Assert-ExternalCommand "Isolated schema migration failed."
 
         Write-Host "[7/12] Verify isolated rehearsal copy"
-        docker-compose run --rm --no-deps backend `
-            python -m app.schema_migrations.cli verify `
-            --data-root $rehearsalRoot
-        Assert-ExternalCommand "Isolated schema verification failed."
+        $expectedVersion = Get-VerifiedVersion -DataRoot $rehearsalRoot
 
         Write-Host "[8/12] Upgrade production authorities"
-        docker-compose run --rm --no-deps backend `
+        Assert-WritersOffline
+        $upgradeStarted = $true
+        docker-compose @composeArgs run --rm --no-deps backend `
             python -m app.schema_migrations.cli upgrade `
             --data-root /app/data `
             --backup-dir $backupPath `
@@ -81,32 +77,21 @@ try {
         Assert-ExternalCommand "Production schema migration failed."
 
         Write-Host "[9/12] Verify production authorities"
-        docker-compose run --rm --no-deps backend `
-            python -m app.schema_migrations.cli verify `
-            --data-root /app/data
-        Assert-ExternalCommand "Production schema verification failed."
+        $offlineVersion = Get-VerifiedVersion -DataRoot /app/data
+        if ($offlineVersion -ne $expectedVersion) {
+            throw "Production schema version differs from the isolated rehearsal."
+        }
+        $offlineVerified = $true
     }
     finally {
-        Write-Host "[10/12] Restart Backend and Worker"
-        if ($backendStopped) {
-            docker-compose up -d --no-deps backend
-            if ($LASTEXITCODE -ne 0) {
-                Write-Warning "Backend restart failed; restart it manually."
-            }
-            else {
-                $backendStopped = $false
-            }
+        if ($upgradeStarted -and -not $offlineVerified) {
+            Write-Warning "Production upgrade unverified. No services restarted. Inspect all databases and backup $BackupId before recovery."
         }
-        if ($workerStopped) {
-            docker-compose `
-                -f .\docker-compose.yml `
-                -f .\docker-compose.worker.yml `
-                up -d --no-deps worker
-            if ($LASTEXITCODE -ne 0) {
-                Write-Warning "Worker restart failed; restart it manually."
-            }
-            else {
-                $workerStopped = $false
+        else {
+            Write-Host "[10/12] Start existing Backend"
+            Start-NovelForgeBackend $window
+            if (-not $upgradeStarted) {
+                Start-NovelForgeWorkers $window
             }
         }
     }
@@ -130,27 +115,18 @@ try {
         throw "Backend health check failed after schema migration."
     }
 
-    Write-Host "[12/12] Verify live v1 schema"
-    docker-compose exec -T backend `
-        python -m app.schema_migrations.cli verify `
-        --data-root /app/data
-    Assert-ExternalCommand "Live schema verification failed."
+    Write-Host "[12/12] Verify live schema before resuming Workers"
+    $liveVersion = Get-VerifiedVersion -DataRoot /app/data -Live
+    if ($liveVersion -ne $offlineVersion) {
+        throw "Live schema version differs from the offline verification. Workers remain stopped."
+    }
+    Start-NovelForgeWorkers $window
 
     Write-Host "SCHEMA_MIGRATION=OK"
     Write-Host "BACKUP_ID=$BackupId"
-    Write-Host "SCHEMA_VERSION=1"
+    Write-Host "SCHEMA_VERSION=$liveVersion"
     Write-Host "BACKEND_STATUS=$($health.StatusCode)"
 }
 finally {
-    Set-Location $repoRoot
-    if ($backendStopped) {
-        docker-compose up -d --no-deps backend
-    }
-    if ($workerStopped) {
-        docker-compose `
-            -f .\docker-compose.yml `
-            -f .\docker-compose.worker.yml `
-            up -d --no-deps worker
-    }
-    Set-Location $originalLocation
+    Set-Location -LiteralPath $originalLocation
 }

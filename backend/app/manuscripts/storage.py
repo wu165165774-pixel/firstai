@@ -777,7 +777,7 @@ class ManuscriptStorage:
                 """
                 SELECT 1 FROM manuscript_fact_projections
                 WHERE manuscript_chapter_id = ?
-                  AND status IN ('pending', 'failed')
+                  AND status IN ('pending', 'processing', 'failed')
                 LIMIT 1
                 """,
                 (manuscript_chapter_id,),
@@ -1012,6 +1012,7 @@ class ManuscriptStorage:
                 a.source_story_bible_revision AS arc_bible_revision,
                 a.source_novel_plan_revision AS arc_plan_revision,
                 cp.chapter_number AS chapter_number,
+                cp.continuity_dependencies_json AS continuity_dependencies_json,
                 cp.revision AS chapter_plan_revision,
                 cp.source_project_revision AS chapter_project_revision,
                 cp.source_story_bible_revision AS chapter_bible_revision,
@@ -1130,6 +1131,58 @@ class ManuscriptStorage:
             )
         return row
 
+    @staticmethod
+    def _assert_state_reassessment_source(
+        conn: sqlite3.Connection, novel_id: str, binding: dict[str, Any],
+        *, target: sqlite3.Row | None = None,
+    ) -> None:
+        """Recheck same-database CAS sources while holding the write lock."""
+        request = binding["request"]
+        plan = conn.execute(
+            "SELECT plan_id,plan_revision,plan_digest FROM story_state_plans WHERE novel_id=? AND is_current=1",
+            (novel_id,),
+        ).fetchone()
+        if plan is None or tuple(plan) != (
+            request["state_plan_id"], request["state_plan_revision"], request["state_plan_digest"],
+        ):
+            raise ManuscriptConflictError("State reassessment plan changed inside the write transaction.")
+        source = conn.execute(
+            """SELECT r.*,c.accepted_revision FROM manuscript_revisions r
+               JOIN manuscript_chapters c ON c.manuscript_chapter_id=r.manuscript_chapter_id
+               WHERE r.novel_id=? AND r.manuscript_chapter_id=? AND r.revision=?""",
+            (novel_id, request["manuscript_chapter_id"], request["manuscript_revision"]),
+        ).fetchone()
+        if (source is None or source["content_hash"] != request["content_sha256"]
+            or source["accepted_revision"] != binding["source_accepted_revision"]):
+            raise ManuscriptConflictError("State reassessment source changed inside the write transaction.")
+        if target is not None and (
+            target["content"] != source["content"]
+            or json.loads(target["candidate_facts_json"]) != json.loads(source["candidate_facts_json"])
+        ):
+            raise ManuscriptConflictError("State reassessment target changed source prose or facts.")
+
+    @staticmethod
+    def _assert_dependency_sources(conn: sqlite3.Connection, novel_id: str, planning: sqlite3.Row,
+                                   expected: list[dict[str, Any]] | None) -> None:
+        # Intentionally run within the same BEGIN IMMEDIATE as the write. A
+        # later candidate for a dependency is harmless until it is accepted.
+        if expected is None:
+            return  # Historical workflows did not bind explicit source excerpts.
+        from app.workflows.continuity_sources import references
+
+        numbers = references(json.loads(planning["continuity_dependencies_json"]), planning["chapter_number"])
+        actual = []
+        for row in ManuscriptStorage._accepted_before(
+            conn, novel_id, planning["chapter_number"], len(numbers), tuple(numbers),
+        ):
+            digest = hashlib.sha256(row["content"].encode()).hexdigest()
+            if digest != row["content_hash"]:
+                raise ManuscriptConflictError("Accepted dependency content hash mismatch.")
+            actual.append(dict(chapter_number=row["chapter_number"], revision=row["accepted_revision"],
+                               manuscript_chapter_id=row["manuscript_chapter_id"], content_sha256=digest))
+        if actual != expected:
+            raise ManuscriptConflictError("Accepted dependency sources changed since chapter review.")
+
     def import_workflow_candidate(
         self,
         candidate: dict[str, Any],
@@ -1178,6 +1231,8 @@ class ManuscriptStorage:
                     deduplicated=True,
                 )
 
+            if candidate.get("state_reassessment_source") is not None:
+                self._assert_state_reassessment_source(conn, novel_id, candidate["state_reassessment_source"])
             planning = self._assert_fresh_sources(
                 conn,
                 novel_id,
@@ -1185,6 +1240,7 @@ class ManuscriptStorage:
                 candidate,
             )
             chapter_number = int(planning["chapter_number"])
+            self._assert_dependency_sources(conn, novel_id, planning, candidate.get("accepted_dependency_sources"))
             chapter_row = conn.execute(
                 """
                 SELECT * FROM manuscript_chapters
@@ -1367,6 +1423,8 @@ class ManuscriptStorage:
         revision: int,
         *,
         expected_manuscript_revision: int,
+        state_reassessment_source: dict[str, Any] | None = None,
+        accepted_dependency_sources: list[dict[str, Any]] | None = None,
     ) -> ManuscriptAcceptResult:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -1423,6 +1481,10 @@ class ManuscriptStorage:
                     ),
                 )
 
+            if state_reassessment_source is not None:
+                self._assert_state_reassessment_source(
+                    conn, novel_id, state_reassessment_source, target=revision_row,
+                )
             processing = conn.execute(
                 """
                 SELECT projection_id FROM (
@@ -1463,12 +1525,13 @@ class ManuscriptStorage:
                     "source_chapter_plan_revision"
                 ],
             }
-            self._assert_fresh_sources(
+            planning = self._assert_fresh_sources(
                 conn,
                 novel_id,
                 revision_row["source_chapter_plan_id"],
                 expected,
             )
+            self._assert_dependency_sources(conn, novel_id, planning, accepted_dependency_sources)
 
             now = _utc_now()
             previous_accepted_revision = (
@@ -1691,28 +1754,33 @@ class ManuscriptStorage:
         chapter_number: int,
         *,
         limit: int = 2,
+        chapter_numbers: tuple[int, ...] | None = None,
     ) -> list[dict[str, Any]]:
         with self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT
-                    c.manuscript_chapter_id,
-                    c.chapter_number,
-                    c.accepted_revision,
-                    r.content,
-                    r.content_hash,
-                    r.source_chapter_plan_id,
-                    r.source_chapter_plan_revision
-                FROM manuscript_chapters AS c
-                JOIN manuscript_revisions AS r
-                  ON r.manuscript_chapter_id = c.manuscript_chapter_id
-                 AND r.revision = c.accepted_revision
-                WHERE c.novel_id = ? AND c.chapter_number < ?
-                ORDER BY c.chapter_number DESC
-                LIMIT ?
-                """,
-                (novel_id, chapter_number, limit),
-            ).fetchall()
-        values = [dict(row) for row in rows]
-        values.reverse()
-        return values
+            return self._accepted_before(conn, novel_id, chapter_number, limit, chapter_numbers)
+
+    @staticmethod
+    def _accepted_before(
+        conn: sqlite3.Connection, novel_id: str, chapter_number: int,
+        limit: int, chapter_numbers: tuple[int, ...] | None,
+    ) -> list[dict[str, Any]]:
+        numbers = chapter_numbers or ()
+        if chapter_numbers is not None and not numbers:
+            return []
+        clause = " AND c.chapter_number IN (" + ",".join("?" for _ in numbers) + ")" if numbers else ""
+        rows = conn.execute(
+            f"""
+            SELECT c.manuscript_chapter_id, c.chapter_number, c.accepted_revision,
+                   r.content, r.content_hash, r.source_chapter_plan_id, r.source_chapter_plan_revision
+            FROM manuscript_chapters AS c
+            JOIN manuscript_revisions AS r
+              ON r.manuscript_chapter_id = c.manuscript_chapter_id
+             AND r.revision = c.accepted_revision
+            WHERE c.novel_id = ? AND c.chapter_number < ?
+            {clause}
+            ORDER BY c.chapter_number DESC
+            LIMIT ?
+            """,
+            (novel_id, chapter_number, *numbers, limit),
+        ).fetchall()
+        return [dict(row) for row in reversed(rows)]

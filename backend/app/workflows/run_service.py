@@ -10,6 +10,8 @@ from app.workflows.grounding import (
     ChapterWorkflowGroundingService,
     chapter_workflow_grounding_service,
 )
+from app.workflows.length_edit import reject_unbound_length_resume
+from app.workflows.rejected_review import checkpoint_rejection
 from app.workflows.run_schemas import (
     WorkflowRunDetail,
     WorkflowRunSummary,
@@ -70,6 +72,7 @@ class CheckpointAgentManager:
         checkpoint_content: str,
         source_run_id: str,
         enabled: bool = True,
+        rejected_review: str | None = None,
     ) -> None:
 
         self._delegate = delegate
@@ -85,6 +88,11 @@ class CheckpointAgentManager:
         self._enabled = bool(enabled)
 
         self._checkpoint_used = False
+        self._rejected_review = rejected_review
+
+    @property
+    def has_full_chapter_checkpoint(self) -> bool:
+        return self._enabled
 
     async def execute(
         self,
@@ -93,22 +101,18 @@ class CheckpointAgentManager:
         context: Any,
     ) -> Any:
 
-        if (
-            self._enabled
-            and
-            agent_name == "chapter"
-            and not self._checkpoint_used
-        ):
-
-            self._checkpoint_used = True
+        chapter = self._enabled and agent_name == "chapter" and not self._checkpoint_used
+        rejection = agent_name == "review" and self._checkpoint_used and self._rejected_review
+        if chapter or rejection:
+            if chapter:
+                self._checkpoint_used = True
+            else:
+                self._rejected_review = None
 
             return SimpleNamespace(
-                agent="checkpoint",
+                agent="checkpoint" if chapter else "review",
                 success=True,
-                content=(
-                    self
-                    ._checkpoint_content
-                ),
+                content=self._checkpoint_content if chapter else rejection,
                 provider=(
                     "workflow_checkpoint"
                 ),
@@ -124,6 +128,7 @@ class CheckpointAgentManager:
                 latency_ms=0.0,
                 metadata={
                     "checkpoint": True,
+                    **({"replayed_rejection": True} if rejection else {}),
                     "source_run_id": (
                         self
                         ._source_run_id
@@ -245,6 +250,9 @@ class WorkflowRunService:
             )
         )
 
+        if parent.get("workflow_type") == "state_reassessment":
+            raise ValueError("State reassessment must use its bounded review-only attempts, not resume.")
+
         if not parent["resumable"]:
 
             raise ValueError(
@@ -252,6 +260,7 @@ class WorkflowRunService:
                 "resumable."
             )
 
+        reject_unbound_length_resume(parent)
         resume_overrides = dict(request_overrides)
         requested_scene_id = resume_overrides.pop(
             "scene_checkpoint_scene_id",
@@ -414,6 +423,8 @@ class WorkflowRunService:
             )
         )
 
+        prior_rejection = (checkpoint_rejection(parent, resume_request, self._storage.get_run)
+                           if scene_checkpoint is None else None)
         created = (
             self._storage.create_run(
                 resume_request,
@@ -446,6 +457,7 @@ class WorkflowRunService:
                 grounding_service=self._grounding_service,
                 consistency_service=self._consistency_service,
                 scene_checkpoint=scene_checkpoint,
+                prior_rejection=prior_rejection,
             ).run(
                 resume_request
             )
@@ -471,6 +483,11 @@ class WorkflowRunService:
             )
 
             raise
+
+    async def reassess_state(self, run_id: str, payload: Any) -> WorkflowRunDetail:
+        from app.workflows.state_reassessment import reassess_state
+
+        return await reassess_state(self, run_id, payload)
 
     def get(
         self,

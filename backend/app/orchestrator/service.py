@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import math
+import os
 from typing import Any
 
+from app.chapter_length import character_count
 from app.manuscripts.schemas import ManuscriptAcceptRequest, ManuscriptImportRequest
 from app.manuscripts.service import ManuscriptService
 from app.manuscripts.storage import (
@@ -12,6 +15,11 @@ from app.manuscripts.storage import (
 )
 from app.novels.service import NovelProjectService
 from app.novels.storage import NovelProjectNotFoundError
+from app.planner.constraints import validate_adjacent_chapter_plan_contract
+from app.story_state.storage import StoryStateNotFoundError
+from app.workflows.attempts import (
+    LineageAttempts, balance_stop, lineage_attempts, nonretryable_workflow_blocker,
+)
 from app.workflows.async_queue import WorkflowAsyncQueue
 from app.workflows.grounding import (
     ChapterWorkflowGroundingConflictError,
@@ -20,6 +28,7 @@ from app.workflows.grounding import (
 )
 from app.workflows.schemas import ChapterWorkflowRequest
 
+from .projections import accepted_step_issue
 from .schemas import (
     NovelOrchestrationCreateRequest,
     NovelOrchestrationCreateResult,
@@ -35,6 +44,26 @@ from .storage import (
     NovelOrchestrationNotFoundError,
     NovelOrchestrationStorage,
 )
+
+
+def _workflow_run_has_insufficient_balance_blocker(
+    run: dict[str, Any] | None,
+    control: dict[str, Any] | None = None,
+) -> bool:
+    if run is None:
+        return False
+    result = run.get("result")
+    result = result if isinstance(result, dict) else {}
+    metadata = result.get("metadata")
+    metadata = metadata if isinstance(metadata, dict) else {}
+    termination_reason = str(metadata.get("termination_reason") or "")
+    provider_error = str(
+        metadata.get("error")
+        or run.get("error")
+        or ((control or {}).get("last_error"))
+        or ""
+    )
+    return balance_stop(termination_reason, provider_error)
 
 
 class NovelOrchestrationService:
@@ -79,6 +108,7 @@ class NovelOrchestrationService:
             ChapterWorkflowGroundingService(
                 self.novel_service,
                 manuscript_storage=self.manuscript_service.storage,
+                workflow_storage=self.workflow_queue.run_storage,
             )
         )
 
@@ -130,6 +160,7 @@ class NovelOrchestrationService:
                 "orchestration_id": detail.orchestration_id,
                 "orchestration_sequence_no": step.sequence_no,
                 "orchestration_revision": detail.revision,
+                "max_chapter_attempts": detail.queue.max_chapter_attempts,
                 "critic_routing": policy.critic_routing,
                 "critic_routing_selected": list(critic_names),
                 "production_authorization": {
@@ -169,7 +200,10 @@ class NovelOrchestrationService:
             review_temperature=policy.review_temperature,
             rewrite_temperature=policy.rewrite_temperature,
             chapter_max_tokens=policy.chapter_max_tokens,
-            review_max_tokens=policy.review_max_tokens,
+            # Legacy orchestrations persisted the old 1200-token default.
+            # Keep explicit larger budgets intact while ensuring retries of
+            # those records use the current review contract.
+            review_max_tokens=max(policy.review_max_tokens, 3600),
             rewrite_max_tokens=policy.rewrite_max_tokens,
             rewrite_on_severities=policy.rewrite_on_severities,
             critic_mode=policy.critic_mode,
@@ -238,6 +272,110 @@ class NovelOrchestrationService:
                 "Novel Plan, Story Arc, and Chapter Plan before retrying."
             )
 
+    def _requires_story_state(self, detail: NovelOrchestrationDetail) -> bool:
+        if detail.workflow.production_mode != "authorized_auto":
+            return False
+        try:
+            self.grounding_service.story_state_storage.get_current_plan(detail.novel_id)
+        except StoryStateNotFoundError:
+            return False
+        return True
+
+    def assert_accepted_projections(
+        self, detail: NovelOrchestrationDetail, *, require_state: bool = False,
+    ) -> None:
+        """Every enqueue path must see the same accepted revision and settled facts."""
+        accepted = [step for step in detail.steps if step.status == "accepted"]
+        if not accepted:
+            return
+        state = self.grounding_service.story_state_storage
+        require_state = require_state or self._requires_story_state(detail)
+        for step in accepted:
+            issue = accepted_step_issue(
+                self.manuscript_service, state, detail.novel_id, step, require_state=require_state,
+            )
+            if issue:
+                raise NovelOrchestrationConflictError(
+                    f"Unsettled accepted projections: chapter={step.chapter_number}, {issue}"
+                )
+
+    @staticmethod
+    def _chapter_run_ids(detail: NovelOrchestrationDetail, step: NovelOrchestrationStep) -> set[str]:
+        run_ids = {
+            event.payload["workflow_run_id"] for event in detail.events
+            if event.chapter_sequence_no == step.sequence_no
+            and event.event_type in {"chapter_workflow_queued", "chapter_workflow_retried"}
+            and event.payload.get("workflow_run_id")
+        }
+        if step.workflow_run_id:
+            run_ids.add(step.workflow_run_id)
+        return run_ids
+
+    def _chapter_attempts(
+        self, detail: NovelOrchestrationDetail, step: NovelOrchestrationStep,
+        *, pending_key: str | None = None,
+    ) -> LineageAttempts:
+        from .plan_rebind import verify_bound_history
+
+        run_ids = self._chapter_run_ids(detail, step)
+        try:
+            with self.workflow_queue.run_storage._connect() as conn:
+                verify_bound_history(self, conn, detail)
+                return lineage_attempts(conn, run_ids, pending_key=pending_key)
+        except ValueError as exc:
+            raise NovelOrchestrationConflictError(str(exc)) from exc
+
+    def _remaining_job_attempts(
+        self, detail: NovelOrchestrationDetail, step: NovelOrchestrationStep,
+        *, pending_key: str | None = None,
+    ) -> int:
+        if detail.workflow.production_mode != "authorized_auto":
+            return detail.queue.max_attempts
+        attempts = self._chapter_attempts(detail, step, pending_key=pending_key)
+        if attempts.active:
+            raise NovelOrchestrationConflictError("Current chapter lineage is still active.")
+        return min(detail.queue.max_attempts, detail.queue.max_chapter_attempts - attempts.charged)
+
+    def _previous_arc_review(
+        self, detail: NovelOrchestrationDetail, current: NovelOrchestrationStep,
+        *, crossing_only: bool,
+    ) -> dict[str, Any] | None:
+        """Review the last completed arc at its own horizon, before the next draft."""
+        if detail.workflow.production_mode != "authorized_auto":
+            return None
+        previous = max(
+            (step for step in detail.steps if step.sequence_no < current.sequence_no
+             and step.arc_id != current.arc_id),
+            key=lambda step: step.sequence_no, default=None,
+        )
+        if previous is None or (crossing_only and previous.sequence_no != current.sequence_no - 1):
+            return None
+        if any(step.status != "accepted" for step in detail.steps if step.arc_id == previous.arc_id):
+            return None
+        from app.arc_review.service import ArcReviewRevisionConflictError, ArcReviewService
+
+        try:
+            report = ArcReviewService(
+                novel_service=self.novel_service, manuscript_service=self.manuscript_service,
+                workflow_storage=self.workflow_queue.run_storage,
+                story_state_service=self.grounding_service.story_state_service,
+            ).review(detail.novel_id, previous.arc_id, expected_arc_revision=previous.arc_revision)
+        except (ArcReviewRevisionConflictError, NovelProjectNotFoundError) as exc:
+            raise NovelOrchestrationConflictError(str(exc)) from exc
+        # A selected range may only include part of an arc. Never treat its
+        # unwritten chapters as completed or its future obligations as late.
+        if report.summary.missing_acceptance_chapters:
+            return None
+        return {
+            "arc_id": report.arc_id, "arc_revision": report.arc_revision,
+            "through_chapter": report.chapter_range_end, "status": report.status,
+            "accepted_revisions": [c.accepted_revision for c in report.chapters],
+            "actual_word_count": report.summary.actual_word_count,
+            "review_required_chapters": report.summary.review_required_chapters,
+            "findings": [{"code": f.code, "path": f.path, "blocking": f.blocking}
+                         for f in report.findings],
+        }
+
     def _enqueue_current(
         self,
         detail: NovelOrchestrationDetail,
@@ -257,7 +395,13 @@ class NovelOrchestrationService:
             raise NovelOrchestrationConflictError(
                 "Current orchestration state cannot enqueue a chapter."
             )
+        self.assert_accepted_projections(detail)
         step = self._current_step(detail)
+        previous_arc = self._previous_arc_review(detail, step, crossing_only=True)
+        if previous_arc and previous_arc["status"] == "not_ready":
+            raise NovelOrchestrationConflictError(
+                f"Previous Story Arc is not ready: {previous_arc['arc_id']}"
+            )
         request = self._workflow_request(detail, step)
         try:
             self._validate_grounding(request)
@@ -272,18 +416,38 @@ class NovelOrchestrationService:
             raise
 
         attempt = workflow_attempt or max(step.workflow_attempt + 1, 1)
+        resume_from_run_id: str | None = None
+        if retry and step.workflow_run_id:
+            try:
+                previous_run = self.workflow_queue.run_storage.get_run(
+                    step.workflow_run_id
+                )
+            except KeyError:
+                previous_run = None
+            if previous_run and previous_run.get("resumable"):
+                resume_from_run_id = step.workflow_run_id
         key = (
             f"orchestrator:{detail.orchestration_id}:"
             f"step:{step.sequence_no}:attempt:{attempt}"
         )
+        remaining = self._remaining_job_attempts(detail, step, pending_key=key)
+        if remaining <= 0:
+            error = f"chapter_attempt_limit_reached: chapter={step.chapter_number}"
+            if detail.status != "waiting_for_workflow":
+                raise NovelOrchestrationConflictError(error)
+            return self.storage.mark_failed(
+                detail.novel_id, detail.orchestration_id,
+                expected_revision=detail.revision, error=error,
+            )
         try:
             run_id, _ = self.workflow_queue.enqueue(
                 request,
+                resume_from_run_id=resume_from_run_id,
                 idempotency_key=key,
                 priority=detail.queue.priority,
-                max_attempts=detail.queue.max_attempts,
+                max_attempts=remaining,
                 retry_base_seconds=detail.queue.retry_base_seconds,
-                timeout_seconds=detail.queue.timeout_seconds,
+                timeout_seconds=self._effective_timeout_seconds(detail),
             )
         except Exception as exc:
             if detail.status != "failed":
@@ -301,7 +465,32 @@ class NovelOrchestrationService:
             workflow_run_id=run_id,
             workflow_attempt=attempt,
             retry=retry,
+            previous_arc_review=previous_arc,
         )
+
+    @staticmethod
+    def _effective_timeout_seconds(
+        detail: NovelOrchestrationDetail,
+    ) -> float:
+        """Adopt a longer deployment default for legacy 900-second policies.
+
+        Older orchestrations persisted the schema default of 900 seconds.
+        Local Qwen chapter production now advertises a larger worker timeout;
+        using that value for the legacy default prevents an explicit retry from
+        silently reintroducing the old timeout. Non-default queue policies are
+        kept unchanged.
+        """
+
+        configured = float(detail.queue.timeout_seconds)
+        try:
+            deployment_default = float(
+                os.getenv("NOVELFORGE_WORKFLOW_TIMEOUT_SECONDS", "900")
+            )
+        except (TypeError, ValueError):
+            deployment_default = 900.0
+        if configured == 900.0 and deployment_default > configured:
+            return deployment_default
+        return configured
 
     def _accepted_snapshot(
         self,
@@ -387,6 +576,25 @@ class NovelOrchestrationService:
         if not selected:
             raise NovelOrchestrationConflictError(
                 "No Chapter Plans match the orchestration selection."
+            )
+
+        chapters_by_number = {
+            chapter.chapter_number: chapter for chapter in chapters
+        }
+        planning_violations: list[str] = []
+        for chapter in selected:
+            previous = chapters_by_number.get(chapter.chapter_number - 1)
+            if previous is None:
+                continue
+            planning_violations.extend(
+                validate_adjacent_chapter_plan_contract(previous, chapter)
+            )
+        if planning_violations:
+            raise NovelOrchestrationConflictError(
+                "Chapter Plan preflight failed: "
+                + ", ".join(dict.fromkeys(planning_violations))
+                + ". Revise the authoritative Chapter Plans before "
+                "orchestration."
             )
 
         accepted = self._accepted_snapshot(novel_id)
@@ -741,6 +949,13 @@ class NovelOrchestrationService:
                     for key, value in vector.items()
                     if key in required_dimensions
                 }
+                if any(
+                    isinstance(vector[key], bool)
+                    or not math.isfinite(value)
+                    or not 0 <= value <= 100
+                    for key, value in {"overall": overall, **dimensions}.items()
+                ):
+                    raise ValueError("quality scores must be finite numbers from 0 to 100")
                 evidence["quality_overall"] = overall
                 evidence["quality_dimensions"] = dimensions
                 if overall < policy.auto_accept_minimum_overall_score:
@@ -750,8 +965,9 @@ class NovelOrchestrationService:
                     for value in dimensions.values()
                 ):
                     blockers.append("dimension_score_below_auto_threshold")
-            except (KeyError, TypeError, ValueError):
+            except (KeyError, TypeError, ValueError, OverflowError):
                 blockers.append("quality_vector_invalid")
+                evidence["quality_vector"] = None
 
         request = self._workflow_request(detail, step)
         current_sources: dict[str, Any] = {}
@@ -946,47 +1162,27 @@ class NovelOrchestrationService:
         checkpoint: NovelOrchestrationRecoveryCheckpoint | None = None
         prior_blockers: list[int] = []
         if current_sequence is not None:
+            require_state = self._requires_story_state(detail) if current_sequence > 1 else False
             for step in sorted(detail.steps, key=lambda item: item.sequence_no):
                 if step.sequence_no >= current_sequence:
                     break
-                valid = step.status == "accepted" and bool(
-                    step.manuscript_chapter_id and step.accepted_revision
+                issue = accepted_step_issue(
+                    self.manuscript_service, self.grounding_service.story_state_storage,
+                    novel_id, step, require_state=require_state,
                 )
-                manuscript_detail = None
-                if valid:
-                    try:
-                        manuscript_detail = self.manuscript_service.get_chapter(
-                            novel_id,
-                            str(step.manuscript_chapter_id),
-                        )
-                    except (ManuscriptConflictError, ManuscriptNotFoundError):
-                        valid = False
-                accepted = manuscript_detail.accepted if manuscript_detail else None
-                valid = bool(
-                    valid
-                    and accepted is not None
-                    and accepted.is_accepted
-                    and accepted.revision == step.accepted_revision
-                    and (
-                        not step.workflow_run_id
-                        or accepted.source_workflow_run_id == step.workflow_run_id
-                    )
-                    and accepted.source_chapter_plan_id == step.chapter_plan_id
-                    and accepted.source_chapter_plan_revision
-                    == step.chapter_plan_revision
-                    and accepted.source_story_arc_id == step.arc_id
-                    and accepted.source_story_arc_revision == step.arc_revision
-                )
-                if not valid:
+                if issue:
                     prior_blockers.append(step.sequence_no)
+                    missing = issue == "prior_chapter_not_accepted"
+                    reasons.append(issue if missing else "prior_chapter_projection_incomplete")
                     findings.append(
                         NovelOrchestrationRecoveryFinding(
-                            code="prior_chapter_not_accepted",
+                            code=issue if missing else "prior_chapter_projection_incomplete",
                             severity="critical",
-                            message="前置章节没有与当前编排快照精确匹配的 accepted Manuscript。",
+                            message=("前置章节的已接受版本与编排快照不符。" if missing
+                                     else "前置章节的事实或故事状态尚未同步完成。"),
                             sequence_no=step.sequence_no,
-                            observed=step.status,
-                            expected="accepted",
+                            observed=step.status if missing else issue,
+                            expected="accepted" if missing else "completed",
                         )
                     )
                     # A later accepted step cannot be reused across a gap;
@@ -1076,6 +1272,7 @@ class NovelOrchestrationService:
         run: dict[str, Any] | None = None
         control: dict[str, Any] | None = None
         committee: dict[str, Any] = {}
+        termination = None
         if current_step is not None and current_step.workflow_run_id:
             try:
                 control = self.workflow_queue.get_control(
@@ -1099,12 +1296,45 @@ class NovelOrchestrationService:
             result = result if isinstance(result, dict) else {}
             candidate = result.get("committee_report")
             committee = candidate if isinstance(candidate, dict) else {}
+            termination = nonretryable_workflow_blocker(result.get("metadata") or {})
+            if termination:
+                reasons.append(termination)
+                evidence["draft_non_whitespace_characters"] = character_count(run.get("latest_content") or "")
+                if termination == "continuity_edit_quality_regression":
+                    evidence["continuity_edit_regressions"] = [
+                        reason for reason in (result.get("quality_gate_reasons") or [])
+                        if isinstance(reason, str) and reason.startswith("continuity:")
+                    ]
+                    findings.append(NovelOrchestrationRecoveryFinding(
+                        code=termination, severity="major", sequence_no=current_step.sequence_no,
+                        message="前文校订稿有评分下降，已保留两稿和逐项评分。此委托不能重试。",
+                        observed=evidence["continuity_edit_regressions"], expected=[],
+                    ))
+                if termination == "length_edit_quality_regression":
+                    evidence["length_edit_regressions"] = [
+                        reason for reason in (result.get("quality_gate_reasons") or [])
+                        if isinstance(reason, str) and reason.startswith("length_edit:")
+                    ]
+                    for reason in result.get("quality_gate_reasons") or []:
+                        if isinstance(reason, str) and reason.startswith("chapter_boundary:content_length_above_boundary:"):
+                            ceiling = reason.rsplit(":", 1)[-1]
+                            if ceiling.isdecimal() and len(ceiling) <= 8:
+                                evidence["chapter_hard_maximum"] = int(ceiling)
+                    findings.append(NovelOrchestrationRecoveryFinding(
+                        code=termination, severity="major", sequence_no=current_step.sequence_no,
+                        message="精简稿未达到原稿的质量要求，已保留原稿与复审记录。请复核退步项，不能直接重试。",
+                        observed=evidence["length_edit_regressions"], expected=[],
+                    ))
             evidence.update(
                 {
                     "queue_status": control.get("queue_status") if control else None,
                     "execution_status": run.get("execution_status"),
                     "workflow_status": run.get("workflow_status"),
                     "quality_gate_passed": run.get("quality_gate_passed"),
+                    "draft_resumable": bool(run.get("resumable")),
+                    "draft_characters": len(
+                        str(run.get("latest_content") or "")
+                    ),
                     "committee_decision": committee.get("decision"),
                     "committee_findings": len(committee.get("findings", []))
                     if isinstance(committee.get("findings"), list)
@@ -1113,6 +1343,28 @@ class NovelOrchestrationService:
                     if isinstance(committee.get("critic_failures"), list)
                     else None,
                 }
+            )
+        provider_balance_blocked = (
+            _workflow_run_has_insufficient_balance_blocker(run, control)
+        )
+        if provider_balance_blocked:
+            reasons.append("provider_insufficient_balance")
+            findings.append(
+                NovelOrchestrationRecoveryFinding(
+                    code="provider_insufficient_balance",
+                    severity="major",
+                    message=(
+                        "LLM 提供方返回 HTTP 402；当前草稿已保留但质量门未通过。"
+                        "补足额度后，可显式 retry 并从该草稿继续。"
+                    ),
+                    sequence_no=(
+                        current_step.sequence_no
+                        if current_step is not None
+                        else None
+                    ),
+                    observed="provider_insufficient_balance",
+                    expected="provider balance restored before retry",
+                )
             )
 
         manuscript_detail = None
@@ -1164,6 +1416,13 @@ class NovelOrchestrationService:
                 ).review(novel_id, current_step.arc_id)
                 arc_review_status = arc_report.status
                 evidence["arc_review_status"] = arc_report.status
+                previous_arc = self._previous_arc_review(detail, current_step, crossing_only=False)
+                if previous_arc:
+                    evidence["previous_arc_review"] = previous_arc
+                    if previous_arc["status"] != "pass":
+                        reasons.append("previous_arc_review_required")
+                    if previous_arc["status"] == "not_ready":
+                        arc_review_status = "unavailable"
                 if arc_report.status == "review_required":
                     reasons.append("arc_review_required")
                     findings.append(
@@ -1277,7 +1536,58 @@ class NovelOrchestrationService:
             status = "ready_to_retry"
             recommended_action = "retry"
 
-        retry_allowed = status == "ready_to_retry" and recommended_action == "retry"
+        if (detail.workflow.production_mode == "authorized_auto"
+                and current_step is not None and run is not None
+                and not workflow_ready_for_advance):
+            attempts = self._chapter_attempts(detail, current_step)
+            limit = detail.queue.max_chapter_attempts
+            evidence.update(chapter_attempts_spent=attempts.charged, chapter_attempt_limit=limit)
+            if not attempts.active and attempts.charged >= limit:
+                reasons.append("chapter_attempt_limit_reached")
+                if recommended_action == "retry":
+                    status, recommended_action = "blocked_by_review", "none"
+                findings.append(NovelOrchestrationRecoveryFinding(
+                    code="chapter_attempt_limit_reached", severity="major",
+                    message="本章累计尝试次数已达授权上限，已保留全部运行记录。",
+                    sequence_no=current_step.sequence_no, observed=attempts.charged, expected=limit,
+                ))
+        review_stop = termination is not None
+        if detail.status == "failed" and current_step and current_step.workflow_run_id:
+            from .plan_rebind import HEAD, active_authorization
+
+            if HEAD in detail.metadata and (run is None or
+                    run["request"].get("chapter_plan_revision") != current_step.chapter_plan_revision):
+                if run is None or not active_authorization(detail):
+                    review_stop = True
+                    if run is not None:
+                        reasons.append("plan_rebind_authorization_required")
+                        findings.append(NovelOrchestrationRecoveryFinding(
+                            code="plan_rebind_authorization_required", severity="major",
+                            message="改纲后原自动授权已撤销或到期，不能重新起稿。",
+                            sequence_no=current_step.sequence_no,
+                        ))
+                else:
+                    evidence["replanned_draft"] = {
+                        "from_revision": run["request"]["chapter_plan_revision"],
+                        "to_revision": current_step.chapter_plan_revision,
+                        "remaining_attempts": max(0, evidence["chapter_attempt_limit"]
+                                                  - evidence["chapter_attempts_spent"]),
+                    }
+                    evidence["draft_resumable"] = False
+                    review_stop = review_stop or review_blocked
+        if review_stop and recommended_action == "retry":
+            status, recommended_action = "blocked_by_review", "none"
+        retry_allowed = (
+            status == "ready_to_retry" and recommended_action == "retry"
+        ) or bool(
+            provider_balance_blocked
+            and not review_stop
+            and "chapter_attempt_limit_reached" not in reasons
+            and detail.status == "failed"
+            and not plan_stale
+            and not prior_blockers
+            and arc_review_status not in {"review_required", "unavailable"}
+        )
         advance_allowed = bool(
             (
                 detail.status == "waiting_for_acceptance"
@@ -1457,6 +1767,33 @@ class NovelOrchestrationService:
                 if control["queue_status"] in self.ACTIVE_QUEUE_STATUSES:
                     return detail
                 if run["execution_status"] == "resumable":
+                    # A retained draft permits explicit recovery. Background
+                    # advance must respect the committee's review-only stop.
+                    result = run.get("result") or {}
+                    reason = nonretryable_workflow_blocker(result.get("metadata") or {})
+                    if reason:
+                        return self.storage.mark_failed(
+                            novel_id,
+                            orchestration_id,
+                            expected_revision=detail.revision,
+                            error=f"{reason}: draft retained for explicit review resolution.",
+                        )
+                    if _workflow_run_has_insufficient_balance_blocker(
+                        run,
+                        control,
+                    ):
+                        return self.storage.mark_failed(
+                            novel_id,
+                            orchestration_id,
+                            expected_revision=detail.revision,
+                            error=(
+                                "The LLM provider returned HTTP 402 "
+                                "(insufficient balance). The quality gate "
+                                "did not pass; the draft checkpoint is retained. "
+                                "Restore provider balance, then explicitly retry "
+                                "to resume from this draft."
+                            ),
+                        )
                     return self._enqueue_current(
                         detail,
                         retry=True,
@@ -1514,7 +1851,10 @@ class NovelOrchestrationService:
                     if detail.workflow.production_mode == "authorized_auto":
                         detail = self._try_auto_accept(detail, step)
                         if detail.status == "ready":
-                            continue
+                            # Leave the next chapter durable and unqueued.
+                            # Background orchestration recovery first settles
+                            # accepted-state projections before advancing it.
+                            return detail
                         return detail
                     return detail
                 detail = self.storage.mark_accepted(
@@ -1592,6 +1932,9 @@ class NovelOrchestrationService:
     ) -> NovelOrchestrationDetail:
         detail = self.storage.get(novel_id, orchestration_id)
         self._assert_owner(detail, user_id)
+        from .state_rebind import assert_rebind_projections
+
+        assert_rebind_projections(self, detail)
         resumed = self.storage.resume(
             novel_id,
             orchestration_id,
@@ -1643,12 +1986,34 @@ class NovelOrchestrationService:
                     step.workflow_run_id
                 )
             except KeyError:
+                from .plan_rebind import HEAD
+
+                if HEAD in detail.metadata:
+                    raise NovelOrchestrationConflictError("Replanned chapter workflow is missing.")
                 control = None
                 run = None
+            if run:
+                reason = nonretryable_workflow_blocker((run.get("result") or {}).get("metadata") or {})
+                if reason:
+                    raise NovelOrchestrationConflictError(f"{reason}: explicit review resolution required.")
+                if run["request"].get("chapter_plan_revision") != step.chapter_plan_revision:
+                    from .plan_rebind import retry_rebound_plan
+
+                    return retry_rebound_plan(self, detail, step, run)
             if control and control["queue_status"] in {"failed", "dead_letter"}:
+                self.assert_accepted_projections(detail)
+                remaining = self._remaining_job_attempts(detail, step)
+                if remaining <= 0:
+                    raise NovelOrchestrationConflictError(
+                        f"chapter_attempt_limit_reached: chapter={step.chapter_number}"
+                    )
+                automatic = detail.workflow.production_mode == "authorized_auto"
                 self.workflow_queue.retry_run(
                     step.workflow_run_id,
-                    reset_attempts=reset_attempts,
+                    reset_attempts=False if automatic else reset_attempts,
+                    max_attempts=(min(10, control["attempt_count"] + remaining) if automatic else None),
+                    request=request,
+                    timeout_seconds=self._effective_timeout_seconds(detail),
                 )
                 return self.storage.attach_workflow(
                     novel_id,

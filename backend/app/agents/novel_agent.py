@@ -87,12 +87,15 @@ class NovelAgent(BaseAgent):
             """
         ).strip()
 
+    def _system_prompt_for_context(self, context: AgentContext) -> str:
+        return self._system_prompt()
+
     async def run(
         self,
         context: AgentContext,
     ) -> AgentResult:
 
-        system_prompt = self._system_prompt()
+        system_prompt = self._system_prompt_for_context(context)
         system_provenance = prompt_registry.provenance(
             f"agent.{self.name}.system",
             system_prompt,
@@ -126,9 +129,13 @@ class NovelAgent(BaseAgent):
                     str(pov_character_id)
                 )
 
+            grounded_chapter = context.task_mode == "grounded" and any(
+                m.metadata.get("source") == "chapter_plan_grounding" for m in context.messages
+            )
             canon_context = await canon_context_builder.build(
                 novel_id=context.novel_id,
                 active_entity_ids=active_entity_ids,
+                **({"grounded_chapter": True} if grounded_chapter else {}),
             )
             if canon_context:
                 messages.append(
@@ -144,6 +151,9 @@ class NovelAgent(BaseAgent):
 
         authoritative_sources = {
             "chapter_plan_grounding",
+            "chapter_registry_targets",
+            "chapter_narration",
+            "chapter_scene_details",
             "consistency_constraints",
         }
         authoritative_messages = [
@@ -339,6 +349,7 @@ class NovelAgent(BaseAgent):
             temperature=context.temperature,
             max_tokens=context.max_tokens,
             reasoning_effort=context.reasoning_effort,
+            response_format=context.response_format,
             stream=False,
             metadata=request_metadata,
         )

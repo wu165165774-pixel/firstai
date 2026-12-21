@@ -6,6 +6,8 @@ services:
     build:
       context: ./frontend
       dockerfile: Dockerfile
+      args:
+        NOVELFORGE_NGINX_BASE_IMAGE: "${NOVELFORGE_NGINX_BASE_IMAGE:-nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10}"
 
     container_name: novelforge-frontend
 
@@ -36,8 +38,8 @@ services:
       DEBUG: "${DEBUG:-false}"
       NOVELFORGE_BIND_HOST: "${NOVELFORGE_BIND_HOST:-127.0.0.1}"
       ALLOW_INSECURE_NETWORK_EXPOSURE: "${ALLOW_INSECURE_NETWORK_EXPOSURE:-false}"
-      QWEN_BASE_URL: http://ollama:11434
-      QWEN_MODEL: qwen3:8b
+      DEEPSEEK_ONLY: "true"
+      QWEN_CHAT_ENABLED: "false"
       OLLAMA_BASE_URL: http://ollama:11434
       OLLAMA_EMBEDDING_MODEL: qwen3-embedding:0.6b
       OLLAMA_EMBEDDING_DIMENSION: "1024"

@@ -7,11 +7,21 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
+from app.chapter_length import character_count, review_tolerance
 from app.manuscripts.service import ManuscriptService
 from app.manuscripts.storage import ManuscriptStorage
 from app.novels.service import NovelProjectService
+from app.novels.storage import NovelProjectNotFoundError
 from app.story_state.service import StoryStateService
 from app.story_state.storage import StoryStateNotFoundError
+from app.workflows.continuity_sources import (
+    playback_period_change, quoted_count_conflict, registered_slot_change, visible_operation_conflict,
+)
+from app.workflows.quality_evidence import (
+    MINIMUM_DIMENSION,
+    MINIMUM_OVERALL,
+    chapter_quality_evidence,
+)
 from app.workflows.storage import WorkflowRunStorage
 
 from .finding_storage import BookReviewFindingStorage
@@ -29,19 +39,6 @@ from .schemas import (
 )
 
 
-QUALITY_DIMENSIONS = (
-    "continuity",
-    "character_consistency",
-    "world_consistency",
-    "plot_logic",
-    "prose_quality",
-    "pacing",
-    "emotion",
-    "originality",
-    "overall",
-)
-MINIMUM_OVERALL = 80.0
-MINIMUM_DIMENSION = 70.0
 REPETITION_MIN_CHARACTERS = 80
 
 
@@ -103,60 +100,6 @@ class BookReviewService:
             expected=expected,
             blocking=blocking,
         )
-
-    @staticmethod
-    def _quality_vector(
-        revision_quality: dict[str, Any],
-        committee: dict[str, Any],
-    ) -> dict[str, float]:
-        raw = committee.get("quality_vector")
-        raw = raw if isinstance(raw, dict) else revision_quality
-        result: dict[str, float] = {}
-        for key in QUALITY_DIMENSIONS:
-            try:
-                value = raw.get(key) if isinstance(raw, dict) else None
-                if value is not None:
-                    result[key] = round(float(value), 4)
-            except (TypeError, ValueError):
-                continue
-        return result
-
-    def _workflow_evidence(
-        self,
-        workflow_run_id: str | None,
-        revision_quality: dict[str, Any],
-    ) -> tuple[dict[str, Any], dict[str, float], list[str], int, bool]:
-        committee: dict[str, Any] = {}
-        workflow_status: str | None = None
-        if workflow_run_id:
-            try:
-                run = self.workflow_storage.get_run(workflow_run_id)
-            except KeyError:
-                run = None
-            if run:
-                workflow_status = str(run.get("workflow_status") or "")
-                result = run.get("result")
-                result = result if isinstance(result, dict) else {}
-                candidate = result.get("committee_report")
-                committee = candidate if isinstance(candidate, dict) else {}
-        vector = self._quality_vector(revision_quality, committee)
-        failures = committee.get("critic_failures")
-        failures = (
-            [str(item) for item in failures]
-            if isinstance(failures, list)
-            else []
-        )
-        findings = committee.get("findings")
-        finding_count = len(findings) if isinstance(findings, list) else 0
-        review_required = bool(
-            workflow_status == "review_required"
-            or committee.get("decision") not in (None, "pass")
-            or finding_count
-            or failures
-            or committee.get("hard_gate_failures")
-        )
-        committee["workflow_status"] = workflow_status
-        return committee, vector, failures, finding_count, review_required
 
     @staticmethod
     def _normalized(value: str) -> str:
@@ -238,6 +181,69 @@ class BookReviewService:
             ).encode("utf-8")
         ).hexdigest()
 
+    def _accepted_source_matches_current_plan(
+        self, novel_id: str, accepted: Any, plan: Any, arc: Any
+    ) -> bool:
+        """Accept a superseded source only when its immutable chapter contract survives.
+
+        Later arc-wide replanning can refresh a chapter's source revisions without
+        changing that chapter.  The original plan and arc must still exist and
+        agree with the accepted revision; missing or changed chapter content
+        remains a blocking mismatch.
+        """
+        if (
+            accepted.source_chapter_plan_id != plan.chapter_plan_id
+            or accepted.source_story_arc_id != plan.arc_id
+            or arc is None
+            or accepted.source_chapter_plan_revision > plan.revision
+            or accepted.source_story_arc_revision > arc.revision
+        ):
+            return False
+        if (
+            accepted.source_chapter_plan_revision == plan.revision
+            and accepted.source_story_arc_revision == arc.revision
+        ):
+            return True
+        try:
+            original_plan = self.novel_service.get_chapter_plan_revision(
+                novel_id, plan.chapter_plan_id,
+                accepted.source_chapter_plan_revision,
+            ).snapshot
+            original_arc = self.novel_service.get_story_arc_revision(
+                novel_id, plan.arc_id,
+                accepted.source_story_arc_revision,
+            ).snapshot
+        except (NovelProjectNotFoundError, ValueError):
+            return False
+        if (
+            original_plan.arc_id != plan.arc_id
+            or original_plan.chapter_number != plan.chapter_number
+            or original_plan.source_story_arc_revision
+            != accepted.source_story_arc_revision
+            or original_arc.volume_number != arc.volume_number
+            or original_arc.arc_number != arc.arc_number
+        ):
+            return False
+        chapter_contract = (
+            "title", "objective", "summary", "pov_character_id",
+            "pov_character_name", "opening_state", "closing_state",
+            "conflict", "reveal", "hook", "scene_beats",
+            "continuity_dependencies",
+        )
+        if any(
+            getattr(original_plan, field) != getattr(plan, field)
+            for field in chapter_contract
+        ):
+            return False
+        # This marker records a source-only refresh; all creative metadata
+        # remains part of the chapter contract.
+        def creative_metadata(value: Any) -> dict[str, Any]:
+            return {
+                key: item for key, item in value.items()
+                if key != "source_revision_refresh_round"
+            }
+        return creative_metadata(original_plan.metadata) == creative_metadata(plan.metadata)
+
     def review(
         self,
         novel_id: str,
@@ -298,6 +304,7 @@ class BookReviewService:
         chapter_reports: list[BookReviewChapter] = []
         accepted_pairs: list[tuple[Any, Any]] = []
         accepted_contents: dict[int, str] = {}
+        dependencies_by_chapter = {item.chapter_number: item.continuity_dependencies for item in chapter_plans}
         missing: list[int] = []
         quality_missing: list[int] = []
         review_required_chapters: list[int] = []
@@ -315,6 +322,7 @@ class BookReviewService:
             for arc in arcs
         }
 
+        arc_by_id = {arc.arc_id: arc for arc in arcs}
         for plan in chapter_plans:
             target = int(plan.target_word_count or 0)
             target_total += target
@@ -341,7 +349,9 @@ class BookReviewService:
             is_accepted = bool(accepted and accepted.is_accepted)
             if not is_accepted:
                 missing.append(plan.chapter_number)
-            actual = len(accepted.content) if accepted else 0
+            # Chapter length contracts and the generation quality gate count
+            # non-whitespace characters, not layout whitespace/newlines.
+            actual = character_count(accepted.content) if accepted else 0
             actual_total += actual
             if is_accepted:
                 accepted_pairs.append((manuscript, accepted))
@@ -349,31 +359,41 @@ class BookReviewService:
                 arc_totals[plan.arc_id]["accepted"] += 1
                 arc_totals[plan.arc_id]["actual"] += actual
             workflow_id = accepted.source_workflow_run_id if accepted else None
-            committee, vector, failures, finding_count, chapter_review = (
-                self._workflow_evidence(
-                    workflow_id,
-                    accepted.quality_scores if accepted else {},
-                )
+            evidence = chapter_quality_evidence(
+                self.workflow_storage, workflow_id, accepted.quality_scores if accepted else {},
             )
-            if is_accepted and not vector:
+            vector = evidence.vector
+            failures = evidence.failures
+            finding_count = evidence.finding_count
+            chapter_review = evidence.review_required
+            if is_accepted and not evidence.complete:
                 quality_missing.append(plan.chapter_number)
+                chapter_review = True
+            if is_accepted:
+                for key, value in vector.items():
+                    threshold = MINIMUM_OVERALL if key == "overall" else MINIMUM_DIMENSION
+                    if value < threshold:
+                        chapter_review = True
+                        findings.append(self._finding(
+                            "chapter_quality_dimension_below_threshold",
+                            f"chapters[{plan.chapter_number}].quality_vector.{key}",
+                            "major",
+                            f"accepted 章节 {key} 低于书级验收门槛，不能由其他章节的高分抵消。",
+                            observed=value, expected=threshold,
+                        ))
             for key, value in vector.items():
                 quality_values.setdefault(key, []).append(value)
             if chapter_review:
-                review_required_chapters.append(plan.chapter_number)
                 findings.append(self._finding(
                     "chapter_review_required",
                     f"chapters[{plan.chapter_number}].quality",
                     "major",
                     "accepted 章节的 Workflow 或委员会结果仍要求复核。",
-                    observed={"workflow_status": committee.get("workflow_status"), "decision": committee.get("decision")},
+                    observed={"workflow_status": evidence.workflow_status, "decision": evidence.decision},
                     expected="pass",
                 ))
-            if is_accepted and (
-                accepted.source_chapter_plan_id != plan.chapter_plan_id
-                or accepted.source_chapter_plan_revision != plan.revision
-                or accepted.source_story_arc_id != plan.arc_id
-                or accepted.source_story_arc_revision != self._arc_revision(arcs, plan.arc_id)
+            if is_accepted and not self._accepted_source_matches_current_plan(
+                novel_id, accepted, plan, arc_by_id.get(plan.arc_id)
             ):
                 findings.append(self._finding(
                     "accepted_source_mismatch",
@@ -386,8 +406,9 @@ class BookReviewService:
                 ))
             if is_accepted and target:
                 delta = actual - target
-                threshold = max(100, int(target * 0.2))
+                threshold = review_tolerance(target)
                 if abs(delta) > threshold:
+                    chapter_review = True
                     findings.append(self._finding(
                         "chapter_word_count_out_of_range",
                         f"chapters[{plan.chapter_number}].actual_word_count",
@@ -396,6 +417,61 @@ class BookReviewService:
                         observed=actual,
                         expected=target,
                     ))
+            if is_accepted:
+                if count_error := quoted_count_conflict(accepted.content):
+                    chapter_review = True
+                    findings.append(self._finding(
+                        "quoted_character_count",
+                        f"chapters[{plan.chapter_number}].quotation",
+                        "moderate",
+                        f"第{count_error['paragraph']}段的引文字数与原文不符，核对“{count_error['excerpt']}”。"
+                        "保留准确的原话，避免无意义的字数说明。",
+                        expected=count_error["actual"], observed=count_error,
+                    ))
+                conflict = visible_operation_conflict(
+                    (beat.summary for beat in plan.scene_beats), accepted.content,
+                )
+                if conflict:
+                    required, observed = conflict
+                    chapter_review = True
+                    findings.append(self._finding(
+                        "visible_device_operation",
+                        f"chapters[{plan.chapter_number}].device_visibility",
+                        "major",
+                        f"第{observed['paragraph']}段的设备操作位置与章纲的避开视线要求冲突。"
+                        "核对谁能看见操作过程与屏幕，以及能否听见声音。",
+                        expected=required, observed=observed,
+                    ))
+                playback = playback_period_change(plan.continuity_dependencies, accepted_contents, plan.chapter_number)
+                if playback:
+                    earlier, later = playback
+                    chapter_review = True
+                    findings.append(self._finding(
+                        "single_playback_period_changed",
+                        f"chapters[{plan.chapter_number}].playback",
+                        "major",
+                        f"章纲明确承接前章的一次播放。前章第{earlier['paragraph']}段登记在{earlier['period']}，"
+                        f"本章第{later['paragraph']}段回顾时却写成{later['period']}。请核查时间、行程与后续约定。",
+                        expected=earlier, observed=later,
+                    ))
+                change = registered_slot_change(
+                    plan.continuity_dependencies, accepted_contents, plan.chapter_number,
+                    previous_dependencies=dependencies_by_chapter.get(plan.chapter_number - 1, ()),
+                )
+                if change:
+                    earlier, later = change
+                    chapter_review = True
+                    findings.append(self._finding(
+                        "registered_schedule_changed",
+                        f"chapters[{plan.chapter_number}].schedule",
+                        "major",
+                        f"章纲要求沿用已登记场次。第{earlier['chapter']}章第{earlier['paragraph']}段"
+                        f"为{earlier['slot']}，本章第{later['paragraph']}段为{later['slot']}。"
+                        "请核对是否同场、是否有改期依据及通知，保留实际登记与口头约定的区别。",
+                        expected=earlier, observed=later,
+                    ))
+            if chapter_review:
+                review_required_chapters.append(plan.chapter_number)
             chapter_reports.append(BookReviewChapter(
                 chapter_number=plan.chapter_number,
                 title=plan.title,
@@ -412,8 +488,8 @@ class BookReviewService:
                 actual_word_count=actual,
                 word_count_delta=actual - target,
                 quality_vector=vector,
-                workflow_status=committee.get("workflow_status"),
-                committee_decision=committee.get("decision"),
+                workflow_status=evidence.workflow_status,
+                committee_decision=evidence.decision,
                 critic_failures=failures,
                 committee_findings_count=finding_count,
                 review_required=chapter_review,
@@ -443,7 +519,7 @@ class BookReviewService:
             ))
         if project.target_word_count and target_total:
             delta = target_total - project.target_word_count
-            threshold = max(100, int(project.target_word_count * 0.2))
+            threshold = review_tolerance(project.target_word_count)
             if abs(delta) > threshold:
                 findings.append(self._finding(
                     "planned_book_word_count_mismatch",
@@ -486,7 +562,9 @@ class BookReviewService:
                 expected=[],
             ))
 
-        as_of = max(numbers) if numbers else 1
+        # Future plans cannot make a setup overdue in the current manuscript.
+        # Missing acceptances still block freezing independently.
+        as_of = max((item.chapter_number for item in chapter_reports if item.accepted), default=1)
         try:
             obligation = self.story_state_service.obligation_report(
                 novel_id, as_of_chapter=as_of
