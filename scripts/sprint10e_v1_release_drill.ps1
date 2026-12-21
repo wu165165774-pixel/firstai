@@ -798,6 +798,30 @@ function Format-WorkflowRetryBrief {
         ) -join ", "
         [void]$lines.Add("Previous review scores were $scoreText.")
     }
+    $previousFinalCharacters = 0
+    $characterValue = $WorkflowResult.metadata.content_non_whitespace_chars
+    if ([int]::TryParse([string]$characterValue, [ref]$previousFinalCharacters)) {
+        if ($previousFinalCharacters -lt $chapterTargetMinimum) {
+            [void]$lines.Add(
+                "The previous final revision contained $previousFinalCharacters non-whitespace characters, " +
+                "below the hard minimum of $chapterTargetMinimum. This attempt must retain at least " +
+                "$chapterTargetMinimum non-whitespace characters after every review correction. " +
+                "Build toward $chapterTargetAim with distinct grounded actions, consequences, and dialogue, " +
+                "then end at the exact planned closing sentence. Do not repeat material to recover length."
+            )
+        }
+    }
+    $gateReasons = @(
+        $WorkflowResult.quality_gate_reasons |
+            Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) }
+    )
+    if ($gateReasons.Count -gt 0) {
+        $gateSummary = ($gateReasons | Select-Object -First 6) -join " | "
+        if ($gateSummary.Length -gt 600) {
+            $gateSummary = $gateSummary.Substring(0, 600)
+        }
+        [void]$lines.Add("Previous machine quality-gate reasons: $gateSummary")
+    }
     $report = $WorkflowResult.review_report
     $issues = @()
     if ($null -ne $report -and $null -ne $report.issues) {
