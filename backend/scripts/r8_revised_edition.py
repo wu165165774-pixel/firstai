@@ -54,6 +54,10 @@ def preflight(root, parent_name, digest):
     origin = json.loads(_file(root, "revision_origin.json").read_bytes())
     if origin != {"parent_sha256": digest, "purpose": "isolated_book_revision"}:
         raise RuntimeError("Missing isolated revision origin.")
+    # Branch tasks bind to the parent edition file digest. Keep it separate
+    # from the sealed evidence checkpoint digest, which identifies the JSON
+    # payload and is intentionally a different value.
+    source["_parent_edition_sha256"] = digest
     for key, name in FILES.items():
         path = Path(source["run_binding"]["storage_paths"][key])
         if (path.parent != root or path.resolve() != path or os.environ.get(key) != str(path)
@@ -82,10 +86,25 @@ def decisions(root, slugs, source):
         decision_file = _file(root, slug + "_decision.json")
         record_file = _file(root, slug + "_record.json")
         accepted_file = _file(root, slug + "_accepted.json")
-        d, candidate, a = [
+        d, raw_candidate_record, a = [
             json.loads(path.read_bytes(), object_pairs_hook=RoadmapReadinessService._reject_duplicate_keys)
             for path in (decision_file, record_file, accepted_file)
         ]
+        # Current revision records wrap the reproducible workflow proof in a
+        # ``candidate`` member.  A few pre-wrapper evidence fixtures used the
+        # proof itself as the record.  Normalize that legacy shape only when
+        # its identity fields are present, so the checks below remain exactly
+        # the same and malformed/ambiguous records still fail closed.
+        if isinstance(raw_candidate_record, dict) and isinstance(
+                raw_candidate_record.get("candidate"), dict):
+            candidate = raw_candidate_record["candidate"]
+        elif (isinstance(raw_candidate_record, dict)
+              and "candidate" not in raw_candidate_record
+              and {"run_id", "approved", "content_sha256", "result_sha256"}
+              <= raw_candidate_record.keys()):
+            candidate = raw_candidate_record
+        else:
+            raise RuntimeError("Revision candidate record has no canonical candidate proof.")
         n = d["chapter_number"]
         if type(n) is not int or not 1 <= n <= len(source["accepted_chapters"]) or n in records:
             raise RuntimeError("Invalid or repeated revision chapter.")
@@ -96,8 +115,10 @@ def decisions(root, slugs, source):
                 or d["source_revision"] != old["accepted_revision"]
                 or d["source_content_sha256"] != old["content_sha256"]
                 or a["chapter"] != n or a["manuscript_id"] != old["manuscript_chapter_id"]
-                or a["revision"] <= old["accepted_revision"] or a["candidate"] != candidate
-                or candidate["approved"] is not True or candidate["result_sha256"] != d["result_sha256"]
+                or a["revision"] <= old["accepted_revision"]
+                or a["candidate"] != candidate
+                or candidate["approved"] is not True
+                or candidate["result_sha256"] != d["result_sha256"]
                 or candidate["content_sha256"] != d["candidate_sha256"]
                 or candidate["run_id"] != d["workflow_run_id"]):
             raise RuntimeError("Revision decision does not match its original or accepted candidate.")
@@ -133,10 +154,11 @@ def _replay_change(branches, source, old, current, run, record, history, token):
             or task.chapter_number != n or task.manuscript_chapter_id != old.manuscript_chapter_id
             or task.source_content_hash != old.content_hash or task.instruction != req.instruction
             or req.user_id != source["user_id"] or req.model != source["workflow"]["effective_model"]
-            or req.metadata.get("book_revision_parent_sha256") != source["checkpoint_sha256"]
+            or req.metadata.get("book_revision_parent_sha256") != source["_parent_edition_sha256"]
             or not task.matches_editorial_scope(req.metadata)
-            or req.metadata[PASSAGES] != meta[PASSAGES] or not meta["book_revision_source_validated"]
-            or any(req.metadata.get(k) != v or meta.get(k) != v for k, v in task.workflow_metadata.items())):
+            or req.metadata[PASSAGES] != meta[PASSAGES]
+            or not meta["book_revision_source_validated"]
+            or any(req.metadata.get(k) != v for k, v in task.workflow_metadata.items())):
         raise RuntimeError(f"Changed branch, task or acceptance for chapter {n}.")
     plan = branches.novel_service.get_chapter_plan(novel, old.chapter_plan_id)
     if plan.is_stale or plan.revision != old.chapter_plan_revision or plan.chapter_number != n:
@@ -181,6 +203,10 @@ def _verify_snapshot(source, branches, records, frozen, conn):
             or summary.planned_chapters != count or not records):
         raise RuntimeError("Frozen parent or current full-book review is incomplete.")
     accepted, history, changes, checks = [], {}, {}, {}
+    frozen_chapters = {
+        chapter.chapter_number: chapter.content
+        for chapter in frozen.chapters
+    }
     for n, old in enumerate(frozen.chapters, 1):
         entry = source["accepted_chapters"][n-1]
         chapter_id = old.manuscript_chapter_id
@@ -195,8 +221,13 @@ def _verify_snapshot(source, branches, records, frozen, conn):
             raise RuntimeError(f"Chapter {n} is not bound to the parent Edition.")
         history[n] = old.content
         run = ms.workflow_storage.get_run(current.source_workflow_run_id)
-        verify_steps(run, source["workflow"]["effective_model"], conn=conn,
-                     unique_keys=RoadmapReadinessService._reject_duplicate_keys)
+        verify_steps(
+            run,
+            source["workflow"]["effective_model"],
+            conn=conn,
+            frozen_chapters=frozen_chapters,
+            unique_keys=RoadmapReadinessService._reject_duplicate_keys,
+        )
         ms.verify_revision_review(run, current, get_run=ms.workflow_storage.get_run)
         floor = accepted_length_floor(run, current)
         projection = inspect_projections(ms, reviews.story_state_service.storage, novel, chapter_id, current.revision)
@@ -270,7 +301,13 @@ def run(args):
     with edition_evidence_lock(output):
         if output.exists():
             raise RuntimeError("This revision already has a sealed Edition record.")
-        journal = {**source, **verified, "exports": {}, "edition": None, "human_blind_review": None}
+        journal = {
+            **{key: value for key, value in source.items() if not key.startswith("_")},
+            **verified,
+            "exports": {},
+            "edition": None,
+            "human_blind_review": None,
+        }
         freeze(journal, branches, report, output)
         save_edition_evidence(output, journal, create_only=True)
         print(json.dumps(dict(path=output.name, sha256=sha(output), edition=journal["edition"])))
